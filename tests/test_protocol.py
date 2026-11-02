@@ -5,7 +5,12 @@
 heartbeat закрыт с обеих сторон, а barge-in снимает блокировку кнопки чата.
 """
 
+import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -84,47 +89,12 @@ class ProtocolContractTests(unittest.TestCase):
         # Заголовок ставится до connect_to_url.
         self.assertRegex(self.preview, r'handshake_headers = PackedStringArray\(\["X-Kara-Token: " \+ token\]\)')
 
-    def test_defect_bridge_host_and_port_env_names_differ(self):
-        """ДЕФЕКТ D6: окно и ядро читают РАЗНЫЕ переменные для хоста/порта моста.
-
-        core/config.py:18-19 читает BRIDGE_HOST/BRIDGE_PORT, а
-        preview/preview.gd:198-201 — KARA_BRIDGE_HOST/KARA_BRIDGE_PORT.
-        Значения по умолчанию совпадают (127.0.0.1:9876), поэтому в проде без
-        переменных всё работает; но если задать любую из пар, окно и ядро
-        разъедутся: окно будет стучаться не на тот порт (или ядро слушать не
-        там). Воспроизведение: KARA_BRIDGE_PORT=9999 + `python -m core.main
-        --console` → ядро всё равно слушает 9876.
-        Ожидается: обе стороны читают одно имя (проще всего в core/config.py
-        принять KARA_BRIDGE_PORT/KARA_BRIDGE_HOST с fallback на старые имена).
-        """
-        core_port = re.search(r'os\.getenv\("([A-Z_]*BRIDGE_PORT)"', self.core_sources["config.py"])
-        gui_port = re.search(r'OS\.get_environment\("([A-Z_]*BRIDGE_PORT)"\)', self.preview)
-        core_host = re.search(r'os\.getenv\("([A-Z_]*BRIDGE_HOST)"', self.core_sources["config.py"])
-        gui_host = re.search(r'OS\.get_environment\("([A-Z_]*BRIDGE_HOST)"\)', self.preview)
-        self.assertIsNotNone(core_port)
-        self.assertIsNotNone(gui_port)
-        self.assertEqual(
-            core_port.group(1), gui_port.group(1),
-            "порт моста: ядро читает %s, окно — %s" % (core_port.group(1), gui_port.group(1)),
-        )
-        self.assertEqual(
-            core_host.group(1), gui_host.group(1),
-            "хост моста: ядро читает %s, окно — %s" % (core_host.group(1), gui_host.group(1)),
-        )
-
-    def test_bridge_defaults_match_on_both_sides(self):
-        # Даже при рассинхронизации имён переменных дефолты обязаны совпадать,
-        # иначе прод сломался бы «из коробки».
-        gui_port = re.search(r'const BRIDGE_PORT_DEFAULT\s*:=\s*"(\d+)"', self.preview)
-        gui_host = re.search(r'const BRIDGE_HOST_DEFAULT\s*:=\s*"([^"]+)"', self.preview)
-        self.assertIsNotNone(gui_port)
-        self.assertIsNotNone(gui_host)
-        core_port = re.search(r'BRIDGE_PORT = int\(os\.getenv\("[A-Z_]*BRIDGE_PORT", "(\d+)"\)', self.core_sources["config.py"])
-        core_host = re.search(r'BRIDGE_HOST = os\.getenv\("[A-Z_]*BRIDGE_HOST", "([^"]+)"\)', self.core_sources["config.py"])
-        self.assertIsNotNone(core_port)
-        self.assertIsNotNone(core_host)
-        self.assertEqual(core_port.group(1), gui_port.group(1))
-        self.assertEqual(core_host.group(1), gui_host.group(1))
+    def test_window_reads_kara_bridge_env_names(self):
+        # Окно обязано читать именно KARA_BRIDGE_*: эти имена теперь понимает
+        # и ядро (core/config.py:41-42), поэтому пара переменных управляет
+        # обеими сторонами.
+        self.assertIn('OS.get_environment("KARA_BRIDGE_HOST")', self.preview)
+        self.assertIn('OS.get_environment("KARA_BRIDGE_PORT")', self.preview)
 
     # --- barge-in ---------------------------------------------------------
     def test_barge_in_unlocks_chat_button(self):
@@ -172,6 +142,87 @@ class ProtocolContractTests(unittest.TestCase):
         apikey = self.core_sources["apikey.py"]
         self.assertRegex(apikey, r"def save_key[\s\S]{0,200}secret\.store_key\(")
         self.assertRegex(apikey, r'out\.append\(KEY_NAME \+ "="\)')
+
+
+class BridgeEnvContractTests(unittest.TestCase):
+    """D6/регресс: фактические значения config против ожиданий preview.gd.
+
+    Сравниваем не текст исходника, а реальные значения модуля в подпроцессе —
+    тест не ломается от рефакторинга констант.
+    """
+
+    ENV_NAMES = (
+        "BRIDGE_HOST", "BRIDGE_PORT", "KARA_BRIDGE_HOST", "KARA_BRIDGE_PORT",
+        "SEARCH_MAX_TURNS", "VISION_TTL", "VISION_MAX_WIDTH", "VISION_JPEG_QUALITY",
+    )
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="kara_env_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.preview = _read(PREVIEW)
+
+    def _probe(self, extra_env, expr):
+        env = {k: v for k, v in os.environ.items() if k not in self.ENV_NAMES}
+        env.update(extra_env)
+        env["KARA_DATA_DIR"] = str(self.tmp / "data")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        proc = subprocess.run(
+            [sys.executable, "-c", "import core.config as c; " + expr],
+            cwd=str(PROJECT_ROOT), env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+    def _value(self, extra_env, expr):
+        code, out, err = self._probe(extra_env, expr)
+        self.assertEqual(code, 0, "импорт core.config упал: %s" % err)
+        return out
+
+    def test_core_accepts_kara_bridge_names(self):
+        self.assertEqual(self._value({"KARA_BRIDGE_PORT": "9999"}, "print(c.BRIDGE_PORT)"), "9999")
+        self.assertEqual(self._value({"KARA_BRIDGE_HOST": "10.0.0.5"}, "print(c.BRIDGE_HOST)"), "10.0.0.5")
+
+    def test_core_still_accepts_legacy_bridge_names(self):
+        self.assertEqual(self._value({"BRIDGE_PORT": "9998"}, "print(c.BRIDGE_PORT)"), "9998")
+        self.assertEqual(self._value({"BRIDGE_HOST": "10.0.0.6"}, "print(c.BRIDGE_HOST)"), "10.0.0.6")
+
+    def test_kara_names_win_over_legacy(self):
+        self.assertEqual(
+            self._value({"KARA_BRIDGE_PORT": "9999", "BRIDGE_PORT": "9998"},
+                        "print(c.BRIDGE_PORT)"),
+            "9999",
+        )
+
+    def test_bridge_defaults_match_window_constants(self):
+        gui_port = re.search(r'const BRIDGE_PORT_DEFAULT\s*:=\s*"(\d+)"', self.preview)
+        gui_host = re.search(r'const BRIDGE_HOST_DEFAULT\s*:=\s*"([^"]+)"', self.preview)
+        self.assertIsNotNone(gui_port)
+        self.assertIsNotNone(gui_host)
+        self.assertEqual(
+            self._value({}, "print(c.BRIDGE_HOST, c.BRIDGE_PORT)"),
+            "%s %s" % (gui_host.group(1), gui_port.group(1)),
+        )
+
+    def test_garbage_bridge_and_search_env_do_not_break_import(self):
+        self.assertEqual(self._value({"BRIDGE_PORT": "abc"}, "print(c.BRIDGE_PORT)"), "9876")
+        self.assertEqual(self._value({"KARA_BRIDGE_PORT": "не число"}, "print(c.BRIDGE_PORT)"), "9876")
+        self.assertEqual(self._value({"SEARCH_MAX_TURNS": "abc"}, "print(c.SEARCH_MAX_TURNS)"), "2")
+
+    def test_garbage_vision_env_uses_defaults(self):
+        """Мусор в VISION_* не роняет импорт и подменяется значением по умолчанию.
+
+        Раньше здесь были сырые int()/float(): опечатка в .env (VISION_MAX_WIDTH=abc)
+        роняла импорт core.config с ValueError, и ядро не стартовало вообще.
+        Теперь разбор идёт через _env_int/_env_float, как у BRIDGE_PORT.
+        Значения сравниваются численно: float-настройка печатается как «120.0».
+        """
+        for name, default in (("VISION_TTL", 120), ("VISION_MAX_WIDTH", 1280),
+                              ("VISION_JPEG_QUALITY", 80)):
+            with self.subTest(name=name):
+                code, out, err = self._probe({name: "abc"}, "print(c.%s)" % name)
+                self.assertEqual(code, 0, "импорт упал на мусорном %s: %s" % (name, err))
+                self.assertEqual(float(out), float(default))
 
 
 if __name__ == "__main__":

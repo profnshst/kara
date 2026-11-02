@@ -28,6 +28,18 @@ def _env_int(default: int, *names: str) -> int:
     return default
 
 
+def _env_float(default: float, *names: str) -> float:
+    for name in names:
+        raw = (os.getenv(name) or "").strip()
+        if not raw:
+            continue
+        try:
+            return float(raw)
+        except ValueError:
+            continue
+    return default
+
+
 # Ключ: сначала зашифрованный DPAPI-файл, затем переменная окружения/.env.
 ZVENOAI_API_KEY = secret.load_key() or os.getenv("ZVENOAI_API_KEY", "")
 ZVENOAI_BASE_URL = os.getenv("ZVENOAI_BASE_URL", "https://api.zveno.ai/v1")
@@ -46,9 +58,10 @@ SEARCH_MODEL = os.getenv("SEARCH_MODEL", "perplexity/sonar")
 SEE_HOTKEY = os.getenv("SEE_HOTKEY", "f10")
 CLIP_HOTKEY = os.getenv("CLIP_HOTKEY", "f8")
 HIDE_HOTKEY = os.getenv("HIDE_HOTKEY", "ctrl+alt+k")
-VISION_TTL = float(os.getenv("VISION_TTL", "120"))
-VISION_MAX_WIDTH = int(os.getenv("VISION_MAX_WIDTH", "1280"))
-VISION_JPEG_QUALITY = int(os.getenv("VISION_JPEG_QUALITY", "80"))
+# Разбор чисел устойчив к мусору в .env: опечатка не должна ронять импорт ядра.
+VISION_TTL = _env_float(120.0, "VISION_TTL")
+VISION_MAX_WIDTH = _env_int(1280, "VISION_MAX_WIDTH")
+VISION_JPEG_QUALITY = _env_int(80, "VISION_JPEG_QUALITY")
 WELCOME_TEXT = os.getenv(
     "WELCOME_TEXT",
     "Привет! Я Кара, твой голосовой ассистент. Зажми F9 и говори — я услышу и отвечу. "

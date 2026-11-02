@@ -45,7 +45,7 @@ if (-not $Iscc -and -not $SkipInstaller) {
   if (-not $Iscc) { throw "Не найден ISCC.exe (Inno Setup 6). Укажите -Iscc" }
 }
 
-Step "Kara $version: подготовка"
+Step "Kara ${version}: подготовка"
 & (Join-Path $root 'scripts\stop_kara.ps1') | Out-Null
 Start-Sleep -Milliseconds 500
 
@@ -76,9 +76,13 @@ Copy-Item (Join-Path $root 'installer\app_scripts\*') (Join-Path $stage 'scripts
 if (-not $SkipExport) {
   Step "Экспорт Godot в стенд ($Godot)"
   $target = Join-Path $stage 'preview\Kara.exe'
-  & $Godot --headless --path $root --export-release 'Windows' $target
-  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $target)) {
-    throw "Экспорт Godot не удался (код $LASTEXITCODE)"
+  if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+  # Start-Process -Wait -PassThru: код возврата берём у процесса, а не из
+  # $LASTEXITCODE (он не выставляется, когда скрипт работает в конвейере).
+  $export = Start-Process -FilePath $Godot -Wait -PassThru -NoNewWindow `
+    -ArgumentList @('--headless', '--path', $root, '--export-release', 'Windows', $target)
+  if ($export.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $target)) {
+    throw "Экспорт Godot не удался (код $($export.ExitCode))"
   }
   Write-Host ("Kara.exe: {0:N0} МБ" -f ((Get-Item -LiteralPath $target).Length / 1MB))
 }

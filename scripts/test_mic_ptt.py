@@ -29,7 +29,7 @@ async def run() -> None:
     mic = Mic()
     phrase = "Проверка микрофона. Я Кара, твой голосовой ассистент."
     print("1) Синтез фразы:", phrase)
-    mp3 = await tts.synth(phrase)
+    mp3, _words = await tts.synth_cued(phrase)
 
     events = []
     keyboard.on_press_key(PTT_KEY, lambda e: events.append("press"))
@@ -57,6 +57,8 @@ async def run() -> None:
     print("4) Распознавание через faster-whisper (base)...")
     stt = Stt("base", WHISPER_DEVICE, WHISPER_COMPUTE)
     heard = stt.transcribe(path)
+    tts.remove(mp3)
+    mic.remove(path)
     print("   распознано:", heard or "(пусто)")
 
     ok = ok_keys and ok_len

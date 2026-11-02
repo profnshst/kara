@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import secrets
+import time
 
 import websockets
 from websockets.exceptions import ConnectionClosed
@@ -107,13 +108,18 @@ class Bridge:
         self._clients.add(ws)
         try:
             async for raw in ws:
-                if self.on_message is None:
-                    continue
                 try:
                     payload = json.loads(raw)
                 except Exception:
                     continue
                 if not isinstance(payload, dict):
+                    continue
+                if payload.get("type") == "ping":
+                    # Служебный heartbeat окна: отвечаем сразу, минуя on_message,
+                    # иначе в простое Godot рвёт и пересоздаёт соединение.
+                    await self.send_to(ws, {"type": "pong", "ts": time.time()})
+                    continue
+                if self.on_message is None:
                     continue
                 self._current = ws
                 try:

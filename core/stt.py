@@ -2,6 +2,10 @@ import numpy
 
 from faster_whisper import WhisperModel
 
+from . import log
+
+_log = log.get("kara.stt")
+
 _WARMUP = numpy.zeros(16000, dtype="float32")
 
 
@@ -18,10 +22,10 @@ class Stt:
                 model.transcribe(_WARMUP, language="ru")
                 self._model = model
                 self.device = dev
-                print(f"STT готов: {dev}/{comp}")
+                _log.info("STT готов: %s/%s", dev, comp)
                 break
             except Exception as e:
-                print(f"STT {dev}/{comp} не работает ({e}); пробую запасной вариант")
+                _log.warning("STT %s/%s не работает (%s); пробую запасной вариант", dev, comp, e)
         if self._model is None:
             raise RuntimeError("STT не инициализирован")
 

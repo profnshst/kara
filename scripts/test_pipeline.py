@@ -16,13 +16,16 @@ async def run() -> None:
     tts = Tts(TTS_VOICE)
     phrase = "Привет! Я Кара, твой голосовой ассистент."
     print("1) Синтез речи:", phrase)
-    mp3 = await tts.synth(phrase)
-    print("   готово:", mp3, os.path.getsize(mp3), "байт")
-    print("2) Воспроизведение (вы должны услышать голос)...")
-    await asyncio.to_thread(play, mp3)
-    print("3) Распознавание через faster-whisper (base)...")
-    stt = Stt("base", WHISPER_DEVICE, WHISPER_COMPUTE)
-    heard = stt.transcribe(mp3)
+    mp3, words = await tts.synth_cued(phrase)
+    print("   готово:", mp3, os.path.getsize(mp3), "байт,", len(words), "слов")
+    try:
+        print("2) Воспроизведение (вы должны услышать голос)...")
+        await asyncio.to_thread(play, mp3)
+        print("3) Распознавание через faster-whisper (base)...")
+        stt = Stt("base", WHISPER_DEVICE, WHISPER_COMPUTE)
+        heard = stt.transcribe(mp3)
+    finally:
+        tts.remove(mp3)
     print("   распознано:", heard or "(пусто)")
     ok = bool(heard) and "кара" in heard.lower()
     print("ИТОГ:", "OK" if ok else "ПРОВЕРЬ ВРУЧНУЮ")

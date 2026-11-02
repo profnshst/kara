@@ -20,6 +20,14 @@ def _env_key_line(line: str) -> bool:
     return stripped.split("=", 1)[0].strip() == KEY_NAME
 
 
+def _clean_value(raw: str) -> str:
+    """Снимает пробелы и обрамляющие кавычки: '  sk-x  ' -> 'sk-x'."""
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    return value.strip()
+
+
 def _read_env_key() -> str:
     """Legacy: ключ открытым текстом в .env (для переноса в DPAPI)."""
     try:
@@ -28,7 +36,7 @@ def _read_env_key() -> str:
         return ""
     for line in lines:
         if _env_key_line(line):
-            return line.split("=", 1)[1].strip().strip('"').strip("'")
+            return _clean_value(line.split("=", 1)[1])
     return ""
 
 

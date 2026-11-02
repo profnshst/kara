@@ -1,22 +1,33 @@
 import asyncio
 import base64
-import os
 import subprocess
 import threading
 import winreg
-from pathlib import Path
 
+from . import log
 from .apikey import prompt_and_apply
+from .paths import PROJECT_ROOT
+from .version import VERSION
+
+_log = log.get("kara.tray")
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_NAME = "Kara"
 AUTHOR_EMAIL = "usershst@yandex.ru"
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-AUTOSTART_CMD = (
-    "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
-    '-File "' + str(PROJECT_ROOT / "scripts" / "start_kara.ps1") + '"'
-)
 ABOUT_TITLE = "О программе — Кара"
+
+
+def autostart_command() -> str:
+    """Команда автозапуска считается от текущего расположения проекта.
+
+    Путь не зашит в реестр: при переносе папки пункт «Автозапуск» надо
+    переключить заново, но в реестр попадёт актуальный путь.
+    """
+    script = PROJECT_ROOT / "scripts" / "start_kara.ps1"
+    return (
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
+        '-File "' + str(script) + '"'
+    )
 
 
 def build_about_text(s: dict | None = None) -> str:
@@ -29,7 +40,7 @@ def build_about_text(s: dict | None = None) -> str:
     clip = str(s.get("clip_hotkey", "f8")).upper()
     chat = str(s.get("chat_key", "c")).upper()
     return (
-        "Кара — голосовой ассистент в стиле Detroit: Become Human.\n\n"
+        "Кара, версия %s — голосовой ассистент в стиле Detroit: Become Human.\n\n"
         "Аватар-андроид живёт на рабочем столе: слушает голос и отвечает вслух,\n"
         "смотрит на экран, ищет в интернете, читает файлы, ссылки и буфер обмена,\n"
         "ставит напоминания и ведёт текстовый диалог.\n\n"
@@ -37,13 +48,16 @@ def build_about_text(s: dict | None = None) -> str:
         "  %s (удерживать) — говорить с Карой\n"
         "  %s — показать экран (снимок приложится к следующему вопросу)\n"
         "  %s — объяснить то, что скопировано в буфер обмена\n"
-        "  %s — открыть или закрыть окно диалога\n"
         "  Ctrl+Alt+K — показать или скрыть аватар\n\n"
+        "Клавиша диалога (%s) работает, только когда окно Кары активно —\n"
+        "чтобы не перехватывать набор текста в других приложениях.\n\n"
         "Меню в трее:\n"
         "  «Показать» / «Скрыть» — управляют аватаром.\n"
-        "  «Диалог с Карой…» — окно чата: текст, ссылки, картинки и\n"
-        "  текстовые файлы (перетащить или вставить картинку по Ctrl+V).\n"
+        "  «Диалог с Карой…» — открыть окно чата в любой момент (глобально).\n"
+        "  В окне чата: текст, ссылки, картинки и текстовые файлы\n"
+        "  (перетащить или вставить картинку по Ctrl+V).\n"
         "  Ответы приходят в окно аватара, озвучку можно отключить.\n"
+        "  «Очистить историю» — Кара забывает предыдущий диалог.\n"
         "  «Автозапуск» — стартовать Кару вместе с Windows.\n"
         "  «API-ключ…» — подключение к ZvenoAI.\n"
         "  «Настройка…» — клавиши и громкость голоса.\n"
@@ -60,9 +74,10 @@ def build_about_text(s: dict | None = None) -> str:
         "Файлы настроек:\n"
         "  .env — ключ API, модели, голос\n"
         "  preview\\settings.cfg — окно, яркость, бледность\n"
-        "  settings.json — клавиши и громкость (редактируется в «Настройке…»)\n\n"
+        "  settings.json — клавиши и громкость (редактируется в «Настройке…»)\n"
+        "  история диалога и логи — в каталоге данных пользователя\n\n"
         "По всем вопросам пишите автору:"
-    ) % (ptt, see, clip, chat)
+    ) % (VERSION, ptt, see, clip, chat)
 
 
 def show_about(s: dict | None = None) -> None:
@@ -106,7 +121,7 @@ def open_settings(kara, loop) -> None:
         ("Голос (удерживать)", "ptt_key", fkeys),
         ("Показать экран", "see_hotkey", fkeys),
         ("Объяснить буфер", "clip_hotkey", fkeys),
-        ("Окно диалога", "chat_key", letters),
+        ("Диалог (в окне Кары)", "chat_key", letters),
     ]
 
     root = tk.Tk()
@@ -232,14 +247,14 @@ def set_autostart(enabled: bool) -> None:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
-                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, AUTOSTART_CMD)
+                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, autostart_command())
             else:
                 try:
                     winreg.DeleteValue(key, APP_NAME)
                 except FileNotFoundError:
                     pass
     except OSError as e:
-        print("Автозапуск:", e)
+        _log.warning("Автозапуск: %s", e)
 
 
 def start_tray(kara, loop) -> None:
@@ -253,19 +268,38 @@ def start_tray(kara, loop) -> None:
             kara.bridge.send({"type": "command", "command": cmd}), loop
         )
 
-    async def shutdown() -> None:
-        await kara.bridge.send({"type": "command", "command": "quit"})
-        await asyncio.sleep(0.7)
-        os._exit(0)
+    def request_quit() -> None:
+        """Просит цикл событий завершиться штатно (микрофон, история, мост)."""
+        events = getattr(kara, "_events", None)
+        if events is None:
+            _log.warning("Очередь событий недоступна — штатный выход невозможен")
+            return
+        loop.call_soon_threadsafe(events.put_nowait, "quit")
 
     def do_exit(icon, item) -> None:
-        asyncio.run_coroutine_threadsafe(shutdown(), loop)
+        request_quit()
         icon.stop()
+
+    def do_clear_history(icon, item) -> None:
+        """Чистит историю диалога в потоке цикла — без гонок с текущим ходом."""
+
+        async def clear() -> None:
+            try:
+                await asyncio.to_thread(kara.llm.clear_history)
+            except Exception as e:
+                _log.warning("Не удалось очистить историю: %s", e)
+                return
+            await kara.bridge.send(
+                {"type": "chat_note", "text": "История диалога очищена."}
+            )
+
+        asyncio.run_coroutine_threadsafe(clear(), loop)
 
     menu = pystray.Menu(
         pystray.MenuItem("Показать", lambda icon, item: send("show")),
         pystray.MenuItem("Скрыть", lambda icon, item: send("hide")),
         pystray.MenuItem("Диалог с Карой…", lambda icon, item: send("chat_open")),
+        pystray.MenuItem("Очистить историю", do_clear_history),
         pystray.MenuItem(
             "Автозапуск",
             lambda icon, item: set_autostart(not autostart_enabled()),

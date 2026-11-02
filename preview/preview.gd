@@ -14,11 +14,20 @@ const CAM_RANGES: Array[Vector3] = [
 ]
 const HEAD_BONES: Array[String] = ["Head", "mixamorig:Head", "J_Bip_C_Head", "Bip01 Head"]
 const CHEST_BONES: Array[String] = ["Bip01 Spine2", "Spine2", "mixamorig:Spine2", "J_Bip_C_Spine2", "Bip01 Spine1", "Spine1"]
-const HINT := "\nG — андроид-стиль · -/= — бледность · [/] — яркость · M — режим · H — скрыть · %s — диалог · Ctrl+Alt+тащи — переместить · Ctrl+Alt+колесо — зум · B — подложка · Esc — выход · %s — экран · %s — буфер"
+const HINT := "\nG — андроид-стиль · -/= — бледность · [/] — яркость · M — режим · H — скрыть · %s — диалог (когда окно активно) · Ctrl+Alt+тащи — переместить · Ctrl+Alt+колесо — зум · B — подложка · Esc ×2 — выход · %s — экран · %s — буфер"
 const ANDROID_SHADER := preload("res://preview/android_skin.gdshader")
 const ANDROID_ALPHA_SHADER := preload("res://preview/android_skin_alpha.gdshader")
-const BRIDGE_URL := "ws://127.0.0.1:9876"
+const BRIDGE_HOST_DEFAULT := "127.0.0.1"
+const BRIDGE_PORT_DEFAULT := "9876"
+# Дефолты настроек — только чтение: в экспортированной сборке res:// недоступен для записи.
 const SETTINGS_PATH := "res://preview/settings.cfg"
+# Пользовательский слой настроек: сюда реально пишет save().
+const USER_SETTINGS_PATH := "user://settings.cfg"
+const HEARTBEAT_S := 10.0
+const BRIDGE_TIMEOUT_S := 25.0
+const SLEEP_POLL_S := 0.25
+const QUIT_CONFIRM_MS := 3000
+const BACKOFF_STEPS: Array[float] = [1.0, 2.0, 4.0, 8.0, 30.0]
 const VRM_SHAPES := {
 	"blink": 13,
 	"blink_l": 15,
@@ -109,8 +118,18 @@ var state_color := Color(0.1, 0.35, 1.0)
 var white_tex: ImageTexture
 var title_text := ""
 var ws := WebSocketPeer.new()
+var bridge_host := BRIDGE_HOST_DEFAULT
+var bridge_port := BRIDGE_PORT_DEFAULT
 var reconnect_wait := 0.0
 var conn_wait := 0.0
+var backoff_i := 0
+var ping_wait := HEARTBEAT_S
+var last_packet_ms := 0
+var sleep_poll_wait := 0.0
+var quit_armed_ms := 0
+var model_error := ""
+var passthrough_dirty := true
+var passthrough_block := false
 var ui_mode := "dialog"
 var win_visible := false
 var win_alpha := 0.0
@@ -173,6 +192,15 @@ const CHAT_MAX_FILES := 8
 const CHAT_TIMEOUT_MS := 180_000
 
 func _ready() -> void:
+	# Ограничиваем FPS: анимации плавные, лишняя нагрузка не нужна.
+	Engine.max_fps = 60
+	# Порт/хост ядра настраиваются через окружение (по умолчанию 9876/127.0.0.1).
+	bridge_host = OS.get_environment("KARA_BRIDGE_HOST").strip_edges()
+	if bridge_host.is_empty():
+		bridge_host = BRIDGE_HOST_DEFAULT
+	bridge_port = OS.get_environment("KARA_BRIDGE_PORT").strip_edges()
+	if bridge_port.is_empty():
+		bridge_port = BRIDGE_PORT_DEFAULT
 	var img := Image.create(1, 1, false, Image.FORMAT_RGBA8)
 	img.fill(Color.WHITE)
 	white_tex = ImageTexture.create_from_image(img)
@@ -185,15 +213,23 @@ func _ready() -> void:
 	win_visible = ui_mode == "manual"
 	win_alpha = 1.0 if win_visible else 0.0
 	_apply_passthrough(win_visible)
-	ws.connect_to_url(BRIDGE_URL)
+	_connect_bridge()
 	_load_model(saved_model)
 
 func _exit_tree() -> void:
 	_save_settings()
+	# Закрываем мост, чтобы ядро не ждало оборванный сокет.
+	ws.close()
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		var ev := event as InputEventKey
+		# Невидимое окно не должно ловить клавиши: иначе «спящая» Кара
+		# перехватывает горячие клавиши поверх всех окон. Чат — отдельное окно.
+		if win_alpha <= 0.001 and (chat_win == null or not chat_win.visible):
+			return
+		if ev.keycode != KEY_ESCAPE:
+			quit_armed_ms = 0
 		var chat_code := _letter_key(chat_key)
 		if chat_code != KEY_NONE and (ev.keycode == chat_code or ev.physical_keycode == chat_code):
 			_chat_toggle()
@@ -201,6 +237,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			match ev.keycode:
 				KEY_B:
 					backdrop.visible = not backdrop.visible
+					passthrough_dirty = true
 				KEY_G:
 					android_mode = not android_mode
 					_refresh_look()
@@ -230,39 +267,67 @@ func _unhandled_input(event: InputEvent) -> void:
 						_update_hint()
 				KEY_F1:
 					hint_shown = not hint_shown
+					passthrough_dirty = true
 					_update_hint()
 				KEY_ESCAPE:
 					if chat_win != null and chat_win.visible:
 						_chat_hide()
-					else:
+					elif quit_armed_ms > 0 and Time.get_ticks_msec() - quit_armed_ms <= QUIT_CONFIRM_MS:
 						get_tree().quit()
+					else:
+						# Молчаливый выход запрещён: просим подтвердить повторным Esc
+						# (полноценный выход — через трей ядра).
+						quit_armed_ms = Time.get_ticks_msec()
+						hint_shown = true
+						passthrough_dirty = true
+						_update_hint()
+						push_warning("[ui] Esc — нажми ещё раз в течение 3 с, чтобы выйти")
 	elif event is InputEventMouseButton and drag_mode:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_LEFT:
 			if mb.pressed:
 				drag_active = true
-				drag_off = DisplayServer.mouse_get_position() - DisplayServer.window_get_position()
+				drag_off = Vector2i(get_viewport().get_mouse_position())
 			elif drag_active:
 				drag_active = false
 				_save_settings()
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_UP:
 			camera.position.z = maxf(camera.position.z - cam_step, cam_min)
+			passthrough_dirty = true
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
 			camera.position.z = minf(camera.position.z + cam_step, cam_max)
+			passthrough_dirty = true
 	elif event is InputEventMouseMotion and drag_active:
-		DisplayServer.window_set_position(DisplayServer.mouse_get_position() - drag_off)
+		DisplayServer.window_set_position(DisplayServer.window_get_position() + Vector2i(get_viewport().get_mouse_position()) - drag_off)
+		passthrough_dirty = true
 
 func _process(delta: float) -> void:
+	if win_alpha <= 0.001:
+		# «Спящий» режим: окно скрыто. Анимации и лицо не считаем, но мост
+		# всё равно опрашиваем редко — иначе напоминания от ядра не дойдут.
+		sleep_poll_wait -= delta
+		if sleep_poll_wait <= 0.0:
+			sleep_poll_wait = SLEEP_POLL_S
+			_poll_bridge(SLEEP_POLL_S)
+		_update_window_fade(delta)
+		_check_chat_timeout()
+		return
+	sleep_poll_wait = 0.0
 	bob_time += delta
 	avatar_root.position.y = sin(bob_time * 1.3) * 0.005 + sin(bob_time * 0.9 + 1.7) * 0.002
 	_poll_bridge(delta)
 	_update_window_fade(delta)
+	if passthrough_dirty:
+		_update_passthrough()
 	_animate_led()
 	_animate_face(delta)
 	_animate_mouth(delta)
 	_animate_emotion(delta)
 	_animate_gaze(delta)
 	_animate_breath(delta)
+	_check_chat_timeout()
+
+func _check_chat_timeout() -> void:
 	if chat_pending and chat_unlock_at > 0 and Time.get_ticks_msec() > chat_unlock_at:
 		_chat_unlock()
 		_chat_append("[color=#8b93a2][i]Ядро не ответило — проверь, что Kara core запущен.[/i][/color]")
@@ -278,12 +343,24 @@ func _load_model(index: int) -> void:
 	blink_shape2 = -1
 	blink_time = -1.0
 	surface_cache.clear()
+	face_idx.clear()
+	viseme_shapes.clear()
+	model_error = ""
+	if index < 0 or index >= MODELS.size():
+		push_warning("[model] индекс %d вне диапазона — беру 0" % index)
+		index = 0
 	var packed: PackedScene = load(MODELS[index])
 	if packed == null:
-		push_error("Не удалось загрузить: " + MODELS[index])
+		_model_error("не удалось загрузить " + MODELS[index])
+		return
+	var inst: Node = packed.instantiate()
+	if not (inst is Node3D):
+		if inst != null:
+			inst.queue_free()
+		_model_error("сцена модели не Node3D: " + MODELS[index])
 		return
 	model_index = index
-	avatar = packed.instantiate() as Node3D
+	avatar = inst as Node3D
 	avatar_root.add_child(avatar)
 	_normalize(avatar)
 	_build_surface_cache(avatar)
@@ -299,10 +376,34 @@ func _load_model(index: int) -> void:
 	gaze_wait = randf_range(2.0, 6.0)
 	gaze_init = false
 	avatar_root.rotation.y = 0.0
-	title_text = TITLES[index]
+	title_text = TITLES[index] if index < TITLES.size() else ""
+	_update_hint()
+
+func _model_error(text: String) -> void:
+	# Провал загрузки не должен оставлять приложение невидимым и молчащим:
+	# показываем ошибку в UI и оставляем окно перехватывающим мышь.
+	push_error("[model] " + text)
+	model_error = text
+	fade_mats.clear()
+	avatar = null
+	face_mesh = null
+	led_ring = null
+	led_mat = null
+	win_visible = true
+	win_alpha = 1.0
+	_apply_window_alpha()
+	_apply_passthrough(true)
 	_update_hint()
 
 func _apply_camera(index: int) -> void:
+	if index < 0 or index >= CAM_RANGES.size():
+		push_warning("[camera] нет диапазона для модели %d — беру дефолтный" % index)
+		cam_min = 1.0
+		cam_max = 5.5
+		cam_step = 0.25
+		camera.rotation = Vector3.ZERO
+		camera.position = CAM_DEFAULT
+		return
 	var rng := CAM_RANGES[index]
 	cam_min = rng.x
 	cam_max = rng.y
@@ -334,9 +435,15 @@ func _setup_glow() -> void:
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_ADDITIVE
 
 func _load_settings() -> void:
+	# Двухслойно: дефолты из res:// (только чтение), поверх — пользовательский user://.
 	var cfg := ConfigFile.new()
 	if cfg.load(SETTINGS_PATH) != OK:
-		return
+		push_warning("[settings] дефолты %s не найдены — работаю со встроенными значениями" % SETTINGS_PATH)
+	var user := ConfigFile.new()
+	if user.load(USER_SETTINGS_PATH) == OK:
+		for section: String in user.get_sections():
+			for key: String in user.get_section_keys(section):
+				cfg.set_value(section, key, user.get_value(section, key))
 	light_scale = clampf(float(cfg.get_value("view", "light_scale", light_scale)), 0.25, 1.2)
 	pale_mix = clampf(float(cfg.get_value("view", "pale_mix", pale_mix)), 0.0, 1.0)
 	if str(cfg.get_value("view", "ui_mode", ui_mode)) == "manual":
@@ -351,30 +458,37 @@ func _save_settings() -> void:
 	if not settings_writes:
 		return
 	var cfg := ConfigFile.new()
-	cfg.load(SETTINGS_PATH)
+	# res:// в экспортированной сборке только для чтения — пишем в user://.
 	cfg.set_value("view", "light_scale", light_scale)
 	cfg.set_value("view", "pale_mix", pale_mix)
 	cfg.set_value("view", "ui_mode", ui_mode)
 	cfg.set_value("view", "model", model_index)
 	cfg.set_value("view", "window_pos", Vector2(DisplayServer.window_get_position()))
-	cfg.save(SETTINGS_PATH)
+	var err := cfg.save(USER_SETTINGS_PATH)
+	if err != OK:
+		push_warning("[settings] не удалось сохранить %s (код %d)" % [USER_SETTINGS_PATH, err])
 
 func _place_window(pos: Vector2) -> void:
 	if DisplayServer.get_screen_count() == 0:
 		return
 	var size := Vector2(DisplayServer.window_get_size())
-	var target := 0
+	# Экран по умолчанию — тот, на котором окно сейчас, а не всегда нулевой.
+	var target := DisplayServer.window_get_current_screen()
+	if target < 0 or target >= DisplayServer.get_screen_count():
+		target = 0
 	for i in DisplayServer.get_screen_count():
 		var rr := DisplayServer.screen_get_usable_rect(i)
 		if rr.has_point(pos + size * 0.5):
 			target = i
 			break
+	# Клампим позицию в рабочую область выбранного экрана.
 	var bounds := DisplayServer.screen_get_usable_rect(target)
 	var clamped := Vector2(
 		clampf(pos.x, bounds.position.x - size.x + 140.0, bounds.end.x - 140.0),
 		clampf(pos.y, bounds.position.y, bounds.end.y - 140.0)
 	)
 	DisplayServer.window_set_position(Vector2i(clamped))
+	passthrough_dirty = true
 
 func _set_fade_alpha(m: Material, a: float) -> void:
 	if m is ShaderMaterial:
@@ -445,10 +559,61 @@ func _apply_window_alpha() -> void:
 		_set_fade_alpha(m as Material, win_alpha)
 
 func _apply_passthrough(block: bool) -> void:
-	if block:
+	passthrough_block = block
+	passthrough_dirty = true
+	_update_passthrough()
+
+func _update_passthrough() -> void:
+	# Пересчитывается не каждый кадр, а по флагу passthrough_dirty:
+	# смена видимости, зума, позиции окна или режима перетаскивания.
+	passthrough_dirty = false
+	if not model_error.is_empty():
+		# Модель не загрузилась — окно должно оставаться полностью интерактивным.
 		DisplayServer.window_set_mouse_passthrough(PackedVector2Array())
-	else:
+		return
+	if drag_mode:
+		# В режиме перетаскивания ловим мышь всем окном.
+		DisplayServer.window_set_mouse_passthrough(PackedVector2Array())
+		return
+	if backdrop.visible or hint_shown:
+		# Подложка/подсказка — полноэкранные наложения, а SetWindowRgn обрезает
+		# и отрисовку тоже: в этих режимах ловим (и рисуем) окно целиком.
+		DisplayServer.window_set_mouse_passthrough(PackedVector2Array())
+		return
+	if not passthrough_block:
+		# Окно скрыто: трюк с формой вне окна — мышь проходит сквозь.
 		DisplayServer.window_set_mouse_passthrough(PackedVector2Array([Vector2(-100, -100), Vector2(-98, -100), Vector2(-100, -98)]))
+		return
+	var r := _silhouette_rect()
+	DisplayServer.window_set_mouse_passthrough(PackedVector2Array([
+		r.position,
+		Vector2(r.end.x, r.position.y),
+		r.end,
+		Vector2(r.position.x, r.end.y),
+	]))
+
+func _silhouette_rect() -> Rect2:
+	# Прямоугольник вокруг головы и груди. Координаты — локальные для окна:
+	# на Windows window_set_mouse_passthrough идёт в SetWindowRgn, а он
+	# ожидает координаты клиентской области, не экранные.
+	var win_size := Vector2(DisplayServer.window_get_size())
+	var center := Vector2(win_size.x * 0.5, win_size.y * 0.42)
+	var cam := get_viewport().get_camera_3d()
+	if cam != null and avatar != null:
+		var p := _silhouette_center_3d()
+		if not cam.is_position_behind(p):
+			center = cam.unproject_position(p)
+	# Запас в треть окна, чтобы клики рядом с силуэтом тоже попадали в Кару.
+	var half := Vector2(win_size.x * 0.36, win_size.y * 0.34)
+	var pos := (center - half).clamp(Vector2.ZERO, win_size)
+	var endp := (center + half).clamp(Vector2.ZERO, win_size)
+	return Rect2(pos, (endp - pos).max(Vector2(32.0, 32.0)))
+
+func _silhouette_center_3d() -> Vector3:
+	if face_sk != null and head_bone >= 0:
+		# Чуть ниже головы — середина «голова + грудь».
+		return face_sk.get_bone_global_pose(head_bone).origin + Vector3(0.0, -0.28, 0.0)
+	return Vector3(0.0, 1.25, 0.0)
 
 func _set_drag_mode(on: bool) -> void:
 	if drag_mode == on:
@@ -579,16 +744,24 @@ func _setup_face(root_node: Node3D) -> void:
 		spine_bone = face_sk.find_bone("Bip01 Spine")
 	var mesh := face_mesh.mesh as ArrayMesh
 	for key: String in FACE_NAMES:
-		for i in mesh.get_blend_shape_count():
-			if mesh.get_blend_shape_name(i) == FACE_NAMES[key]:
-				face_idx[key] = i
-				break
-	for v: String in VISEME_NAMES:
-		for i in mesh.get_blend_shape_count():
-			if mesh.get_blend_shape_name(i) == v:
-				viseme_shapes.append(i)
-				break
+		var fi := _find_shape_index(mesh, FACE_NAMES[key])
+		if fi >= 0:
+			face_idx[key] = fi
+	# Виземы заполняем по имени в слоты 0..N-1: если морфа нет, слот остаётся -1
+	# и индексы остальных не сдвигаются (иначе артикуляция врёт).
+	viseme_shapes.resize(VISEME_NAMES.size())
+	viseme_shapes.fill(-1)
+	for i in VISEME_NAMES.size():
+		var vi := _find_shape_index(mesh, VISEME_NAMES[i])
+		if vi >= 0:
+			viseme_shapes[i] = vi
 	_pick_emotions()
+
+func _find_shape_index(mesh: ArrayMesh, shape_name: String) -> int:
+	for i in mesh.get_blend_shape_count():
+		if mesh.get_blend_shape_name(i) == shape_name:
+			return i
+	return -1
 
 func _pick_emotions() -> void:
 	for key: String in FACE_NAMES:
@@ -677,20 +850,25 @@ func _animate_mouth(delta: float) -> void:
 		viseme_wait -= delta
 		if viseme_wait <= 0.0:
 			viseme_wait = randf_range(0.09, 0.16)
-			viseme_idx = viseme_shapes[randi() % viseme_shapes.size()]
+			# viseme_idx — номер слота виземы (0..N-1), а не индекс морфа.
+			viseme_idx = randi() % viseme_shapes.size()
 			viseme_amp = randf_range(0.45, 1.0)
-		if viseme_idx >= 0:
-			for i in viseme_shapes.size():
-				if viseme_shapes[i] == viseme_idx:
-					slot = i
-					amp = viseme_amp
+		if viseme_idx >= 0 and viseme_shapes[viseme_idx] >= 0:
+			slot = viseme_idx
+			amp = viseme_amp
 	else:
 		viseme_idx = -1
 	var k := 1.0 - exp(-14.0 * delta)
 	for i in viseme_shapes.size():
+		var idx := viseme_shapes[i]
+		if idx < 0:
+			continue
 		var tgt := amp if i == slot else 0.0
-		var cur := face_mesh.get_blend_shape_value(viseme_shapes[i])
-		face_mesh.set_blend_shape_value(viseme_shapes[i], lerpf(cur, tgt, k))
+		var cur := face_mesh.get_blend_shape_value(idx)
+		if absf(cur - tgt) < 0.0015:
+			# Уже на цели — не пишем блендшейп каждый кадр.
+			continue
+		face_mesh.set_blend_shape_value(idx, lerpf(cur, tgt, k))
 
 func _animate_emotion(delta: float) -> void:
 	if face_mesh == null or face_idx.is_empty():
@@ -698,8 +876,11 @@ func _animate_emotion(delta: float) -> void:
 	var k := 1.0 - exp(-4.0 * delta)
 	for key: String in face_idx:
 		var idx := int(face_idx[key])
-		var cur := face_mesh.get_blend_shape_value(idx)
 		var tgt := float(emot_tgt.get(key, 0.0))
+		var cur := face_mesh.get_blend_shape_value(idx)
+		if absf(cur - tgt) < 0.0015:
+			# Эмоция не меняется — запись в морф не нужна.
+			continue
 		face_mesh.set_blend_shape_value(idx, lerpf(cur, tgt, k))
 
 func _animate_gaze(delta: float) -> void:
@@ -786,7 +967,7 @@ func _cursor_direction(head_pos: Vector3) -> Vector3:
 	var cam := get_viewport().get_camera_3d()
 	if cam == null:
 		return Vector3.ZERO
-	var mouse := Vector2(DisplayServer.mouse_get_position() - DisplayServer.window_get_position())
+	var mouse := get_viewport().get_mouse_position()
 	var o := cam.project_ray_origin(mouse)
 	var d := cam.project_ray_normal(mouse)
 	var hit: Variant = Plane(Vector3(0, 0, 1), 0.0).intersects_ray(o, d)
@@ -846,12 +1027,14 @@ func _animate_face(delta: float) -> void:
 		face_mesh.set_blend_shape_value(blink_shape, 0.0)
 		if blink_shape2 >= 0:
 			face_mesh.set_blend_shape_value(blink_shape2, 0.0)
-			if blink_double:
-				blink_double = false
-				blink_time = 0.0
-			else:
-				blink_time = -1.0
-				blink_wait = randf_range(2.0, 6.0)
+		# Сброс состояния — вне условия blink_shape2: у моделей без правого
+		# морфа моргание иначе исчезает навсегда после первого цикла.
+		if blink_double:
+			blink_double = false
+			blink_time = 0.0
+		else:
+			blink_time = -1.0
+			blink_wait = randf_range(2.0, 6.0)
 	else:
 		blink_wait -= delta
 		if blink_wait <= 0.0:
@@ -915,18 +1098,94 @@ func _attach_led(root_node: Node3D) -> void:
 		led_ring.position = Vector3(0.0946, -0.0101, 0.079)
 	_apply_state(bridge_state)
 
+func _bridge_url() -> String:
+	return "ws://%s:%s" % [bridge_host, bridge_port]
+
+func _bridge_token() -> String:
+	# Ядро получает токен из окружения (его выставляет start_kara.ps1),
+	# а если переменной нет — генерирует свой и пишет в %LOCALAPPDATA%\Kara\bridge.token.
+	var token := OS.get_environment("KARA_BRIDGE_TOKEN").strip_edges()
+	if not token.is_empty():
+		return token
+	var base := OS.get_environment("LOCALAPPDATA").strip_edges()
+	if base.is_empty():
+		push_warning("[bridge] токен: LOCALAPPDATA не задан, файл bridge.token недоступен")
+		return ""
+	var path := base.path_join("Kara").path_join("bridge.token")
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		push_warning("[bridge] токен не найден: " + path)
+		return ""
+	token = f.get_as_text().trim_prefix(String.chr(0xFEFF)).strip_edges()
+	f.close()
+	if token.is_empty():
+		push_warning("[bridge] файл токена пуст: " + path)
+	return token
+
+func _new_bridge_peer() -> WebSocketPeer:
+	var peer := WebSocketPeer.new()
+	var token := _bridge_token()
+	if token.is_empty():
+		push_warning("[bridge] X-Kara-Token пуст — ядро отклонит соединение (close 1008)")
+	else:
+		# Заголовок обязан быть задан до connect_to_url().
+		peer.handshake_headers = PackedStringArray(["X-Kara-Token: " + token])
+	return peer
+
+func _connect_bridge() -> void:
+	ws = _new_bridge_peer()
+	conn_wait = 0.0
+	ping_wait = HEARTBEAT_S
+	last_packet_ms = Time.get_ticks_msec()
+	var err := ws.connect_to_url(_bridge_url())
+	if err != OK:
+		push_warning("[bridge] connect_to_url(%s) вернул код %d" % [_bridge_url(), err])
+
+func _backoff_next() -> float:
+	var wait: float = BACKOFF_STEPS[clampi(backoff_i, 0, BACKOFF_STEPS.size() - 1)]
+	backoff_i = mini(backoff_i + 1, BACKOFF_STEPS.size() - 1)
+	return wait
+
+func _drop_bridge() -> void:
+	# Считаем соединение мёртвым: закрываем сокет и пересоздаём peer целиком.
+	ws.close()
+	if bridge_online:
+		bridge_online = false
+		print("[bridge] CLOSED (таймаут)")
+		_apply_state("idle")
+		_update_hint()
+	ws = _new_bridge_peer()
+	conn_wait = 0.0
+	ping_wait = HEARTBEAT_S
+	last_packet_ms = Time.get_ticks_msec()
+	reconnect_wait = _backoff_next()
+
 func _poll_bridge(delta: float) -> void:
 	ws.poll()
+
+	# Пауза перед переподключением: экспоненциальный backoff 1/2/4/8/30 с.
+	if reconnect_wait > 0.0:
+		reconnect_wait -= delta
+		if reconnect_wait <= 0.0:
+			reconnect_wait = 0.0
+			print("[bridge] retry connect")
+			_connect_bridge()
+		return
+
 	var rs := ws.get_ready_state()
 	if rs == WebSocketPeer.STATE_OPEN:
-		reconnect_wait = 0.0
+		backoff_i = 0
 		conn_wait = 0.0
 		if not bridge_online:
 			bridge_online = true
-			print("[bridge] OPEN")
+			ping_wait = HEARTBEAT_S
+			last_packet_ms = Time.get_ticks_msec()
+			print("[bridge] OPEN " + _bridge_url())
 			ws.send_text(JSON.stringify({"type": "get_settings"}))
 			_update_hint()
+		var got_packet := false
 		while ws.get_available_packet_count() > 0:
+			got_packet = true
 			var data := ws.get_packet().get_string_from_utf8()
 			var msg: Variant = JSON.parse_string(data)
 			if msg is Dictionary and msg.get("type") == "state":
@@ -949,25 +1208,32 @@ func _poll_bridge(delta: float) -> void:
 			elif msg is Dictionary and msg.get("type") == "reminder":
 				_chat_open(false)
 				_chat_append("[b][color=#ffd350]Напоминание:[/color][/b] " + _chat_esc(str(msg.get("text", ""))))
+		if got_packet:
+			last_packet_ms = Time.get_ticks_msec()
+		# Хартбит: раз в 10 с отправляем ping, чтобы ядро подтверждало жизнь.
+		ping_wait -= delta
+		if ping_wait <= 0.0:
+			ping_wait = HEARTBEAT_S
+			ws.send_text(JSON.stringify({"type": "ping"}))
+		# Пакетов нет дольше 25 с — ядро умерло жёстко, окно не должно
+		# оставаться bridge_online=true и ждать ответа 180 с.
+		if Time.get_ticks_msec() - last_packet_ms > int(BRIDGE_TIMEOUT_S * 1000.0):
+			print("[bridge] нет пакетов > %d с — пересоздаю peer" % int(BRIDGE_TIMEOUT_S))
+			_drop_bridge()
 	elif rs == WebSocketPeer.STATE_CONNECTING:
 		conn_wait += delta
 		if conn_wait > 8.0:
 			print("[bridge] connect timeout, recreating peer")
-			conn_wait = 0.0
-			reconnect_wait = 2.0
-			ws = WebSocketPeer.new()
-			ws.connect_to_url(BRIDGE_URL)
+			_drop_bridge()
 	elif rs == WebSocketPeer.STATE_CLOSED:
 		if bridge_online:
 			bridge_online = false
 			print("[bridge] CLOSED")
 			_apply_state("idle")
 			_update_hint()
-		reconnect_wait -= delta
-		if reconnect_wait <= 0.0:
-			reconnect_wait = 2.0
-			print("[bridge] retry connect")
-			ws.connect_to_url(BRIDGE_URL)
+		# В закрытом состоянии тоже пересоздаём peer, а не переиспользуем сокет.
+		ws = _new_bridge_peer()
+		reconnect_wait = _backoff_next()
 
 func _handle_command(msg: Dictionary) -> void:
 	match str(msg.get("command", "")):
@@ -1017,6 +1283,10 @@ func _apply_state(state: String) -> void:
 		speech_active = false
 	if STATE_COLORS.has(state):
 		state_color = STATE_COLORS[state]
+	# Лицо и подсказка обновляются всегда, в том числе в ручном режиме:
+	# раньше ранний return при ui_mode != "dialog" замораживал их.
+	_pick_emotions()
+	_update_hint()
 	if ui_mode != "dialog":
 		return
 	if state == "idle":
@@ -1025,11 +1295,6 @@ func _apply_state(state: String) -> void:
 	else:
 		autohide_wait = -1.0
 		_set_win_visible(true)
-		if led_mat != null:
-			led_mat.albedo_color = state_color
-			led_mat.emission = state_color
-	_pick_emotions()
-	_update_hint()
 
 func _animate_led() -> void:
 	if led_mat == null:
@@ -1079,12 +1344,19 @@ func _animate_led() -> void:
 	led_mat.emission = c
 
 func _update_hint() -> void:
+	if not model_error.is_empty():
+		# Ошибка загрузки модели должна быть видна, а не теряться в логе.
+		hint.visible = true
+		hint.text = "⚠ Не удалось загрузить модель: " + model_error
+		return
 	hint.visible = hint_shown
 	if not hint_shown:
 		return
 	var mode_name := "ручной" if ui_mode == "manual" else "диалоговый"
 	var keys_line := HINT % [chat_key.to_upper(), see_hotkey.to_upper(), clip_hotkey.to_upper()]
 	hint.text = "%s%s\nЯркость: %.2f · Бледность: %.2f\nРежим: %s · Состояние: %s" % [title_text, keys_line, light_scale, pale_mix, mode_name, bridge_state]
+	if quit_armed_ms > 0 and Time.get_ticks_msec() - quit_armed_ms <= QUIT_CONFIRM_MS:
+		hint.text += "\nEsc ещё раз в течение 3 с — выйти"
 
 func _build_chat_window() -> void:
 	if chat_win != null:

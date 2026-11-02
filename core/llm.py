@@ -1,9 +1,10 @@
 import json
+import os
 from datetime import datetime
-from pathlib import Path
 
 from openai import OpenAI
 
+from . import log, paths
 from .config import (
     SEARCH_MAX_TURNS,
     SEARCH_MODEL,
@@ -12,7 +13,14 @@ from .config import (
     ZVENOAI_MODEL,
 )
 
-HISTORY_PATH = Path(__file__).resolve().parent.parent / "history.json"
+_log = log.get("kara.llm")
+
+HISTORY_NAME = "history.json"
+# Лимит истории: 80 последних сообщений (плюс системный промпт).
+MAX_HISTORY = 80
+# Ждём ответ модели не дольше минуты и пробуем ещё раз при сетевой ошибке.
+REQUEST_TIMEOUT = 60.0
+REQUEST_RETRIES = 2
 
 SYSTEM_PROMPT = """\
 Ты — Кара (Kara), андроид модели AX400, созданная компанией CyberLife. Ты — персонаж игры Detroit: Become Human, но сейчас ты работаешь как персональный голосовой ассистент на компьютере пользователя под управлением Windows.
@@ -106,8 +114,15 @@ class Llm:
 
     def _load_history(self) -> None:
         try:
-            data = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
-        except Exception:
+            raw = paths.read_text(HISTORY_NAME)
+        except OSError:
+            return
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            _log.warning("Файл истории повреждён — начинаю с чистого листа")
             return
         if not isinstance(data, list):
             return
@@ -118,20 +133,39 @@ class Llm:
             and m.get("role") in ("user", "assistant")
             and isinstance(m.get("content"), str)
         ]
-        self._history = [self._history[0]] + msgs[-80:]
+        self._history = [self._history[0]] + msgs[-MAX_HISTORY:]
 
     def _save_history(self) -> None:
+        """Атомарная запись: обрыв не портит существующий файл."""
+        target = paths.resolve(HISTORY_NAME)
+        temp = target.with_name(target.name + ".tmp")
         try:
-            HISTORY_PATH.write_text(
+            temp.write_text(
                 json.dumps(self._history[1:], ensure_ascii=False), encoding="utf-8"
             )
-        except Exception as e:
-            print("Не удалось сохранить историю:", e)
+            os.replace(temp, target)
+        except OSError as e:
+            _log.warning("Не удалось сохранить историю: %s", e)
+
+    def save_history(self) -> None:
+        """Сохраняет историю на диск (вызывается при штатном завершении)."""
+        self._save_history()
+
+    def clear_history(self) -> None:
+        """Забывает диалог: системный промпт остаётся, история — нет."""
+        self._history = [{"role": "system", "content": self._system_prompt()}]
+        self._save_history()
+        _log.info("История диалога очищена")
 
     def _make_client(self):
         if not self._api_key:
             return None
-        return OpenAI(api_key=self._api_key, base_url=ZVENOAI_BASE_URL)
+        return OpenAI(
+            api_key=self._api_key,
+            base_url=ZVENOAI_BASE_URL,
+            timeout=REQUEST_TIMEOUT,
+            max_retries=REQUEST_RETRIES,
+        )
 
     def set_key(self, key: str) -> None:
         self._api_key = key
@@ -178,8 +212,8 @@ class Llm:
                     {"role": "tool", "tool_call_id": call.id, "content": result}
                 ]
         self._history.append({"role": "assistant", "content": answer})
-        if len(self._history) > 81:
-            self._history = [self._history[0]] + self._history[-80:]
+        if len(self._history) > MAX_HISTORY + 1:
+            self._history = [self._history[0]] + self._history[-MAX_HISTORY:]
         self._save_history()
         return answer
 
@@ -195,7 +229,7 @@ class Llm:
         name = getattr(getattr(call, "function", None), "name", "")
         if name == "web_search":
             query = self._call_query(call)
-            print("Кара ищет в интернете:", query)
+            _log.info("Поиск в интернете: %s", log.content(query))
             if self.notify:
                 self.notify("search")
             result = self._search(query)
@@ -253,5 +287,5 @@ class Llm:
             out = (resp.choices[0].message.content or "").strip()
             return out or "Поиск не дал результатов."
         except Exception as e:
-            print("Ошибка поиска:", e)
+            _log.warning("Ошибка поиска: %s", e)
             return "Поиск временно недоступен."

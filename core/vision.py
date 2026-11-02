@@ -6,6 +6,10 @@ import time
 
 from PIL import Image, ImageGrab
 
+from . import log
+
+_log = log.get("kara.vision")
+
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 dwmapi = ctypes.windll.dwmapi
@@ -136,7 +140,7 @@ def grab_clipboard(max_width: int, quality: int) -> Snapshot:
     try:
         obj = ImageGrab.grabclipboard()
     except Exception as e:
-        print("Буфер недоступен:", e)
+        _log.warning("Буфер недоступен: %s", e)
         return None
     if isinstance(obj, Image.Image):
         return _encode_snapshot(obj, max_width, quality, "буфер обмена")

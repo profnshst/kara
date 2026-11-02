@@ -100,22 +100,43 @@ TEMP_PATTERNS = ("kara_*.mp3", "kara_ptt_*.wav", "kara_*.jpg", "kara_*.tmp")
 def cleanup_temp(max_age_seconds: float = 3600.0) -> int:
     """Удаляет временные файлы Kara старше max_age_seconds.
 
-    Чистит и наш каталог, и прежние места: %TEMP% и %TEMP%\\kara_paste.
+    Чистит и наш каталог, и прежние места: %TEMP% и %TEMP%\\kara_paste,
+    а также недописанные *.tmp в каталоге данных (например history.json.tmp,
+    оставшийся после аварийного завершения между записью и os.replace).
+    max_age_seconds <= 0 означает «удалить все подходящие файлы независимо от
+    возраста» (на Windows часы имеют гранулярность ~15 мс, поэтому сравнение
+    строго «моложе нуля секунд» иначе не удаляло бы ничего).
     Возвращает число удалённых файлов.
     """
     now = time.time()
     removed = 0
-    folders = [TEMP_DIR, Path(tempfile.gettempdir()), Path(tempfile.gettempdir()) / "kara_paste"]
-    for folder in folders:
+    seen = set()
+
+    def sweep(folder: Path, patterns, min_age: float) -> None:
+        nonlocal removed
         if not folder.is_dir():
-            continue
-        for pattern in TEMP_PATTERNS:
+            return
+        for pattern in patterns:
             for item in folder.glob(pattern):
                 try:
-                    if now - item.stat().st_mtime < max_age_seconds:
+                    resolved = str(item.resolve()).lower()
+                except OSError:
+                    resolved = str(item).lower()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                try:
+                    if min_age > 0 and now - item.stat().st_mtime < min_age:
                         continue
                     item.unlink()
                     removed += 1
                 except OSError:
                     continue
+
+    temp_folders = [TEMP_DIR, Path(tempfile.gettempdir()), Path(tempfile.gettempdir()) / "kara_paste"]
+    for folder in temp_folders:
+        sweep(folder, TEMP_PATTERNS, max_age_seconds)
+    # Промежуточные файлы записываются и живут секунды: в каталоге данных
+    # используем безопасный минимум, чтобы не задеть активную запись.
+    sweep(DATA_DIR, ("*.tmp",), max(max_age_seconds, 300.0))
     return removed

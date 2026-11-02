@@ -7,6 +7,27 @@ from . import paths, secret
 
 load_dotenv(paths.PROJECT_ROOT / ".env")
 
+
+def _env_str(*names: str, default: str = "") -> str:
+    for name in names:
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return value
+    return default
+
+
+def _env_int(default: int, *names: str) -> int:
+    for name in names:
+        raw = (os.getenv(name) or "").strip()
+        if not raw:
+            continue
+        try:
+            return int(raw)
+        except ValueError:
+            continue
+    return default
+
+
 # Ключ: сначала зашифрованный DPAPI-файл, затем переменная окружения/.env.
 ZVENOAI_API_KEY = secret.load_key() or os.getenv("ZVENOAI_API_KEY", "")
 ZVENOAI_BASE_URL = os.getenv("ZVENOAI_BASE_URL", "https://api.zveno.ai/v1")
@@ -15,10 +36,12 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto")
 WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "auto")
 TTS_VOICE = os.getenv("TTS_VOICE", "ru-RU-SvetlanaNeural")
-BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1")
-BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "9876"))
+# Имена переменных моста должны совпадать с окном (preview.gd читает KARA_BRIDGE_*);
+# старые имена BRIDGE_* поддерживаются для совместимости с уже созданными .env.
+BRIDGE_HOST = _env_str("KARA_BRIDGE_HOST", "BRIDGE_HOST", default="127.0.0.1")
+BRIDGE_PORT = _env_int(9876, "KARA_BRIDGE_PORT", "BRIDGE_PORT")
 PTT_KEY = os.getenv("PTT_KEY", "f9")
-SEARCH_MAX_TURNS = int(os.getenv("SEARCH_MAX_TURNS", "2"))
+SEARCH_MAX_TURNS = _env_int(2, "SEARCH_MAX_TURNS")
 SEARCH_MODEL = os.getenv("SEARCH_MODEL", "perplexity/sonar")
 SEE_HOTKEY = os.getenv("SEE_HOTKEY", "f10")
 CLIP_HOTKEY = os.getenv("CLIP_HOTKEY", "f8")
@@ -90,12 +113,14 @@ def apply_settings(patch, base=None):
                     errors[field] = "%s: число от 0 до 1" % FIELD_NAMES[field]
     seen = {}
     for field in ("ptt_key", "see_hotkey", "clip_hotkey"):
-        seen.setdefault(s[field], []).append(field)
+        # s.get(...) вместо s[...]: apply_settings вызывается и с неполным base
+        seen.setdefault(s.get(field, DEFAULTS[field]), []).append(field)
     for fields in seen.values():
         if len(fields) > 1:
             for field in fields:
                 errors[field] = "%s: клавиша занята другой функцией" % FIELD_NAMES[field]
-                s[field] = (base if base is not None else DEFAULTS)[field]
+                source = base if base is not None else DEFAULTS
+                s[field] = source.get(field, DEFAULTS[field])
     return s, errors
 
 

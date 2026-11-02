@@ -1,6 +1,7 @@
 import base64
 import fnmatch
 import io
+import re
 from pathlib import Path
 
 from PIL import Image
@@ -20,6 +21,10 @@ SECRET_PATTERNS = (
     ".env*", "*.env", "id_rsa*", "id_ed25519*", "*.pem", "*.key", "*.pfx",
     "*.p12", "credentials*", "*token*", "*secret*",
 )
+# Ключ внутри обычного текстового файла (жёсткая ссылка на .env, вставка в
+# заметку) — тоже не отправляем. Левая граница обязательна: иначе «risk-
+# management-frameworks-and-tools» ловится как ключ (sk- внутри слова).
+KEY_PATTERN = re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\-]{16,}")
 MAX_TEXT_BYTES = 60_000
 MAX_IMAGES = 4
 MAX_FILES = 8
@@ -29,6 +34,24 @@ def looks_secret(path: Path) -> bool:
     """Имя файла похоже на секрет — такой файл в чат не уходит."""
     name = path.name.lower()
     return any(fnmatch.fnmatch(name, pattern) for pattern in SECRET_PATTERNS)
+
+
+def decode_text(data: bytes) -> str:
+    """UTF-8, при явной не-UTF8 кодировке — cp1251.
+
+    Срез по MAX_TEXT_BYTES может разорвать многобайтовый символ: тогда ошибка
+    у самого конца данных, и испорчен только обрезанный хвост — его отбрасываем,
+    а остальное читаем как UTF-8 (иначе весь русский текст уехал бы в cp1251).
+    """
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        truncated_tail = (
+            len(data) >= MAX_TEXT_BYTES and e.end >= len(data) - 3
+        )
+        if truncated_tail:
+            return data[: e.start].decode("utf-8", "replace")
+        return data.decode("cp1251", "replace")
 
 
 def image_to_b64(img: Image.Image, max_width: int, quality: int) -> str:
@@ -72,13 +95,14 @@ def build_attachments(paths) -> tuple:
         if ext in TEXT_EXTS:
             try:
                 data = p.read_bytes()[:MAX_TEXT_BYTES]
-                try:
-                    content = data.decode("utf-8")
-                except UnicodeDecodeError:
-                    content = data.decode("cp1251", "replace")
-                texts.append("Файл %s:\n%s" % (p.name, content))
             except Exception:
                 notes.append("Не смогла прочитать файл: %s" % p.name)
+                continue
+            content = decode_text(data)
+            if KEY_PATTERN.search(content):
+                notes.append("В файле %s найден ключ API — не отправляю" % p.name)
+                continue
+            texts.append("Файл %s:\n%s" % (p.name, content))
             continue
         notes.append("Такой формат пока не читаю: %s" % p.name)
     return texts, images, notes

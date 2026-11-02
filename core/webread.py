@@ -10,6 +10,8 @@ except ImportError:
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Kara/1.0"
 URL_RE = re.compile(r"https?://[^\s<>\"'\]]+")
+# Объявлено до первого использования в fetch_text (иначе NameError).
+TAG_STRICT = re.compile(r"<[^>]+>")
 MAX_CHARS = 9000
 
 
@@ -59,6 +61,3 @@ def fetch_text(url: str) -> str:
     if not text:
         return "Страница пустая или не содержит текста."
     return text[:MAX_CHARS]
-
-
-TAG_STRICT = re.compile(r"<[^>]+>")

@@ -611,18 +611,35 @@ async def hotkey_mode() -> None:
                 last = on
                 await kara.bridge.send({"type": "command", "command": "drag", "on": on})
 
-    async def welcome() -> None:
+    async def ensure_api_key() -> bool:
+        """Ключ проверяется при каждом запуске, а не только при первом.
+
+        Раньше окно ввода открывалось лишь до появления файла .welcomed, поэтому
+        пропавший ключ (переустановка, чистка каталога данных) приводил к тихой
+        поломке: Кара запускалась и не отвечала, ничего не объясняя.
+        """
+        if read_key():
+            return True
+        if not await kara.bridge.wait_client(45):
+            _log.warning("Окно не подключилось — ввод ключа отложен до следующего запуска")
+            return False
+        _log.info("Ключ API не задан — открываю окно ввода")
+        await asyncio.to_thread(prompt_and_apply, kara, loop)
+        if not read_key():
+            _log.warning("Ключ так и не задан — Кара не сможет отвечать")
+            await kara.bridge.send(
+                {
+                    "type": "chat_note",
+                    "text": "Нет API-ключа: трей → «API-ключ…». Без него Кара не отвечает.",
+                }
+            )
+            return False
+        _log.info("Ключ API задан")
+        return True
+
+    async def first_run_welcome() -> None:
         marker = welcome_marker()
         if marker.exists():
-            return
-        if not await kara.bridge.wait_client(45):
-            _log.info("Превью не подключилось — приветствие отложено до следующего запуска")
-            return
-        if not read_key():
-            _log.info("Ключ API не задан — открываю окно ввода")
-            await asyncio.to_thread(prompt_and_apply, kara, loop)
-        if not read_key():
-            _log.info("Ключ так и не задан — приветствие пропущено")
             return
         try:
             _log.info("Первый запуск — приветствие")
@@ -631,7 +648,12 @@ async def hotkey_mode() -> None:
         except Exception as e:
             _log.warning("Не удалось проиграть приветствие: %s", e)
 
-    welcome_task = asyncio.create_task(welcome())
+    async def startup_checks() -> None:
+        if not await ensure_api_key():
+            return
+        await first_run_welcome()
+
+    welcome_task = asyncio.create_task(startup_checks())
     drag_task = asyncio.create_task(drag_watch())
     try:
         start_tray(kara, loop)
@@ -755,7 +777,13 @@ async def hotkey_mode() -> None:
             elif kind == "release" and recording:
                 recording = False
                 hold = time.monotonic() - press_at
-                path, duration = kara.mic.stop()
+                try:
+                    path, duration = kara.mic.stop()
+                except Exception as e:
+                    # Сбой звуковой карты не должен ронять ядро: сообщаем и в покой.
+                    _log.warning("Не удалось остановить микрофон: %s", e)
+                    await kara.notify_user("Микрофон недоступен — запись прервана.", voice=False)
+                    continue
                 if hold < PTT_DEBOUNCE:
                     # Дребезг клавиши: молча выбрасываем, это не попытка говорить.
                     _log.debug("Дребезг PTT (%.0f мс) — игнорирую", hold * 1000)

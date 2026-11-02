@@ -84,15 +84,6 @@ begin
     DeleteFile(TempFile);
 end;
 
-procedure RemoveStoredKey();
-var
-  ResultCode: Integer;
-begin
-  if FileExists(KeyHelperScript()) then
-    Exec(PythonExe(), '"' + KeyHelperScript() + '" --clear',
-      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
-end;
-
 function ReadEnvKey(const EnvPath: String): String;
 var
   Lines: TArrayOfString;
@@ -190,6 +181,11 @@ begin
   begin
     Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}') + '\scripts\stop_kara.ps1"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppName}');
-    RemoveStoredKey();
+    { Ключ API и данные пользователя НЕ удаляем. Раньше здесь вызывался
+      RemoveStoredKey(), и при обновлении поверх старой версии Inno запускает
+      прежний деинсталлятор — ключ пропадал, а Кара после этого молча не
+      отвечала. Историю и настройки мы и так сохраняем, ключ ведём так же.
+      Удалить ключ вручную можно так:
+        <app>\python\python.exe <app>\scripts\set_key.py --clear }
   end;
 end;

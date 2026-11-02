@@ -12,9 +12,9 @@ import keyboard
 
 from core.audio import play
 from core.config import PTT_KEY, TTS_VOICE, WHISPER_COMPUTE, WHISPER_DEVICE
-from core.mic import Mic
+from core.mic import Mic, remove as remove_wav
 from core.stt import Stt
-from core.tts import Tts
+from core.tts import Tts, remove as remove_mp3
 
 
 def vk(key: str) -> int:
@@ -57,8 +57,8 @@ async def run() -> None:
     print("4) Распознавание через faster-whisper (base)...")
     stt = Stt("base", WHISPER_DEVICE, WHISPER_COMPUTE)
     heard = stt.transcribe(path)
-    tts.remove(mp3)
-    mic.remove(path)
+    remove_mp3(mp3)
+    remove_wav(path)
     print("   распознано:", heard or "(пусто)")
 
     ok = ok_keys and ok_len

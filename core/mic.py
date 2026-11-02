@@ -36,20 +36,37 @@ class Mic:
         if self._stream is not None:
             return
         self._queue = queue.Queue()
-        self._stream = sd.InputStream(
+        stream = sd.InputStream(
             samplerate=self._rate,
             channels=CHANNELS,
             dtype="float32",
             callback=lambda indata, frames, t, status: self._queue.put(indata.copy()),
         )
-        self._stream.start()
+        try:
+            stream.start()
+        except BaseException:
+            # Поток не поднялся (устройство занято/недоступно): нельзя оставлять
+            # его в self._stream. Иначе is_active навсегда врёт, следующий
+            # start() ничего не открывает, и микрофон «залипает» до перезапуска
+            # Кары, а каждая запись выходит пустой (0.00 с).
+            try:
+                stream.close()
+            except Exception:
+                pass
+            raise
+        self._stream = stream
 
     def stop(self) -> tuple:
         if self._stream is None:
             raise RuntimeError("запись не была запущена")
-        self._stream.stop()
-        self._stream.close()
+        stream = self._stream
+        # Снимаем признак активности ДО остановки: если stop() упадёт, микрофон
+        # не останется «активным» навсегда, а следующий start() сработает.
         self._stream = None
+        try:
+            stream.stop()
+        finally:
+            stream.close()
         chunks = []
         while True:
             try:

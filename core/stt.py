@@ -19,7 +19,13 @@ class Stt:
         for dev, comp in candidates:
             try:
                 model = WhisperModel(model_size, device=dev, compute_type=comp)
-                model.transcribe(_WARMUP, language="ru")
+                # faster-whisper отдаёт ленивый генератор: без итерации модель
+                # не проверяется вообще, и сбой вылезает только на первой фразе
+                # пользователя — уже без запасного варианта. Поэтому прогреваем
+                # по-настоящему, до конца.
+                segments, _info = model.transcribe(_WARMUP, language="ru")
+                for _segment in segments:
+                    pass
                 self._model = model
                 self.device = dev
                 _log.info("STT готов: %s/%s", dev, comp)

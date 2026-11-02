@@ -4,9 +4,8 @@ import subprocess
 import threading
 import winreg
 
-from . import log
+from . import log, paths
 from .apikey import prompt_and_apply
-from .paths import PROJECT_ROOT
 from .version import VERSION
 
 _log = log.get("kara.tray")
@@ -23,7 +22,7 @@ def autostart_command() -> str:
     Путь не зашит в реестр: при переносе папки пункт «Автозапуск» надо
     переключить заново, но в реестр попадёт актуальный путь.
     """
-    script = PROJECT_ROOT / "scripts" / "start_kara.ps1"
+    script = paths.PROJECT_ROOT / "scripts" / "start_kara.ps1"
     return (
         "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
         '-File "' + str(script) + '"'
@@ -261,7 +260,7 @@ def start_tray(kara, loop) -> None:
     import pystray
     from PIL import Image
 
-    icon_path = PROJECT_ROOT / "assets" / "icon" / "tray_icon.png"
+    icon_path = paths.PROJECT_ROOT / "assets" / "icon" / "tray_icon.png"
 
     def send(cmd: str) -> None:
         asyncio.run_coroutine_threadsafe(

@@ -9,7 +9,7 @@ os.environ["WHISPER_MODEL"] = "base"
 from core.audio import play
 from core.config import TTS_VOICE, WHISPER_COMPUTE, WHISPER_DEVICE
 from core.stt import Stt
-from core.tts import Tts
+from core.tts import Tts, remove as remove_mp3
 
 
 async def run() -> None:
@@ -25,7 +25,7 @@ async def run() -> None:
         stt = Stt("base", WHISPER_DEVICE, WHISPER_COMPUTE)
         heard = stt.transcribe(mp3)
     finally:
-        tts.remove(mp3)
+        remove_mp3(mp3)
     print("   распознано:", heard or "(пусто)")
     ok = bool(heard) and "кара" in heard.lower()
     print("ИТОГ:", "OK" if ok else "ПРОВЕРЬ ВРУЧНУЮ")

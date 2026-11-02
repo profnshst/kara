@@ -141,6 +141,11 @@ var drag_off := Vector2i.ZERO
 var drag_mode := false
 var pinned := false
 var hint_shown := false
+# Было ли взаимодействие с момента запуска. Нужно, чтобы Кара не исчезала от
+# первого же idle: ядро присылает его сразу при подключении, и окно уходило в
+# прозрачность через 4 секунды после запуска — со стороны это выглядело как
+# «у Кары нет визуализации».
+var wake_seen := false
 var saved_model := 0
 var fade_mats: Dictionary = {}
 var settings_writes := true
@@ -210,8 +215,12 @@ func _ready() -> void:
 	_apply_light_scale()
 	_setup_glow()
 	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_ALWAYS_ON_TOP, true)
-	win_visible = ui_mode == "manual"
-	win_alpha = 1.0 if win_visible else 0.0
+	# Показываем Кару при запуске. В диалоговом режиме раньше окно стартовало
+	# полностью прозрачным и оставалось таким до первого события ядра — со стороны
+	# это выглядело как «у Кары нет визуализации». Дальше автозатухание по idle
+	# работает как прежде.
+	win_visible = true
+	win_alpha = 1.0
 	_apply_passthrough(win_visible)
 	_connect_bridge()
 	_load_model(saved_model)
@@ -225,9 +234,13 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		var ev := event as InputEventKey
 		# Невидимое окно не должно ловить клавиши: иначе «спящая» Кара
-		# перехватывает горячие клавиши поверх всех окон. Чат — отдельное окно.
+		# перехватывает горячие клавиши поверх всех окон. Но клавиши возврата
+		# (M — режим, H — показать, F1 — подсказка) обязаны работать, иначе
+		# Кару нельзя вернуть из самого окна.
 		if win_alpha <= 0.001 and (chat_win == null or not chat_win.visible):
-			return
+			var wake_code := (event as InputEventKey).keycode
+			if wake_code != KEY_M and wake_code != KEY_H and wake_code != KEY_F1:
+				return
 		if ev.keycode != KEY_ESCAPE:
 			quit_armed_ms = 0
 		var chat_code := _letter_key(chat_key)
@@ -378,6 +391,8 @@ func _load_model(index: int) -> void:
 	avatar_root.rotation.y = 0.0
 	title_text = TITLES[index] if index < TITLES.size() else ""
 	_update_hint()
+	# Модель появилась — область захвата мыши считаем заново по её габаритам.
+	passthrough_dirty = true
 
 func _model_error(text: String) -> void:
 	# Провал загрузки не должен оставлять приложение невидимым и молчащим:
@@ -593,27 +608,50 @@ func _update_passthrough() -> void:
 	]))
 
 func _silhouette_rect() -> Rect2:
-	# Прямоугольник вокруг головы и груди. Координаты — локальные для окна:
-	# на Windows window_set_mouse_passthrough идёт в SetWindowRgn, а он
-	# ожидает координаты клиентской области, не экранные.
+	# Область окна, которую занимает Кара. Координаты локальные для окна:
+	# на Windows window_set_mouse_passthrough идёт в SetWindowRgn, который ждёт
+	# координаты клиентской области.
+	#
+	# ВАЖНО: SetWindowRgn обрезает не только ввод, но и отрисовку. Ошибка в
+	# прямоугольнике = невидимая Кара. Именно это и произошло: вместо мировой
+	# точки бралась локальная поза кости, проекция оказалась за пределами окна,
+	# прямоугольник выродился в полоску 32 px — и окно обрезалось до 2.6% площади.
+	# Поэтому прямоугольник считаем по проекции габаритов модели, а при любой
+	# неопределённости отдаём заведомо валидную область.
 	var win_size := Vector2(DisplayServer.window_get_size())
-	var center := Vector2(win_size.x * 0.5, win_size.y * 0.42)
+	var safe := _safe_rect(win_size)
 	var cam := get_viewport().get_camera_3d()
-	if cam != null and avatar != null:
-		var p := _silhouette_center_3d()
-		if not cam.is_position_behind(p):
-			center = cam.unproject_position(p)
-	# Запас в треть окна, чтобы клики рядом с силуэтом тоже попадали в Кару.
-	var half := Vector2(win_size.x * 0.36, win_size.y * 0.34)
-	var pos := (center - half).clamp(Vector2.ZERO, win_size)
-	var endp := (center + half).clamp(Vector2.ZERO, win_size)
-	return Rect2(pos, (endp - pos).max(Vector2(32.0, 32.0)))
+	if cam == null or avatar == null:
+		return safe
+	var aabb := _combined_aabb(avatar)
+	if aabb.size.length() <= 0.0:
+		return safe
+	var min_p := Vector2(INF, INF)
+	var max_p := Vector2(-INF, -INF)
+	for i in 8:
+		var point: Vector3 = avatar.global_transform * aabb.get_endpoint(i)
+		if cam.is_position_behind(point):
+			return safe
+		var projected := cam.unproject_position(point)
+		if not (is_finite(projected.x) and is_finite(projected.y)):
+			return safe
+		min_p = min_p.min(projected)
+		max_p = max_p.max(projected)
+	var rect := Rect2(min_p, max_p - min_p).grow(16.0)
+	if hint.visible:
+		# Подсказка — часть того же окна, отрезать её нельзя.
+		rect = rect.merge(Rect2(hint.position, hint.size).grow(8.0))
+	rect = rect.intersection(Rect2(Vector2.ZERO, win_size))
+	if rect.size.x < win_size.x * 0.15 or rect.size.y < win_size.y * 0.15:
+		return safe
+	return rect
 
-func _silhouette_center_3d() -> Vector3:
-	if face_sk != null and head_bone >= 0:
-		# Чуть ниже головы — середина «голова + грудь».
-		return face_sk.get_bone_global_pose(head_bone).origin + Vector3(0.0, -0.28, 0.0)
-	return Vector3(0.0, 1.25, 0.0)
+
+func _safe_rect(win_size: Vector2) -> Rect2:
+	# Заведомо валидная область: 70% окна по центру. Лучше занять лишнее
+	# место, чем обрезать аватар до невидимости.
+	var size := Vector2(win_size.x * 0.7, win_size.y * 0.7)
+	return Rect2((win_size - size) * 0.5, size)
 
 func _set_drag_mode(on: bool) -> void:
 	if drag_mode == on:
@@ -1290,9 +1328,12 @@ func _apply_state(state: String) -> void:
 	if ui_mode != "dialog":
 		return
 	if state == "idle":
-		if win_visible and not pinned and autohide_wait < 0.0:
+		# Затухание только после первого настоящего взаимодействия (см. wake_seen):
+		# иначе Кара исчезает сразу после запуска, не успев появиться.
+		if wake_seen and win_visible and not pinned and autohide_wait < 0.0:
 			autohide_wait = autohide_delay
 	else:
+		wake_seen = true
 		autohide_wait = -1.0
 		_set_win_visible(true)
 

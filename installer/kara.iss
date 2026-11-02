@@ -1,5 +1,7 @@
-﻿#define MyAppName "Kara"
-#define MyAppVersion "1.0.0"
+#define MyAppName "Kara"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.1.0"
+#endif
 
 [Setup]
 AppId={{D4A91C0E-8B7F-4E52-9C3A-1F6B5E0A2D77}
@@ -48,6 +50,49 @@ var
 const
   EnvKeyPrefix = 'ZVENOAI_API_KEY=';
 
+function PythonExe(): String;
+begin
+  Result := ExpandConstant('{app}\python\pythonw.exe');
+  if not FileExists(Result) then
+    Result := ExpandConstant('{app}\python\python.exe');
+end;
+
+function KeyHelperScript(): String;
+begin
+  Result := ExpandConstant('{app}\scripts\set_key.py');
+end;
+
+{ Ключ шифруется Windows DPAPI. Ключ никогда не передаётся аргументом
+  командной строки: он пишется во временный файл, а помощник читает его сам. }
+procedure StoreKeyViaDpapi(const AKey: String);
+var
+  ResultCode: Integer;
+  TempFile: String;
+begin
+  if AKey = '' then
+    Exit;
+  if not FileExists(KeyHelperScript()) then
+    Exit;
+  TempFile := ExpandConstant('{tmp}\kara_key.txt');
+  SaveStringToFile(TempFile, AKey, False);
+  Exec('icacls.exe',
+    '"' + TempFile + '" /inheritance:r /grant:r "' + GetUserNameString() + ':(F)"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(PythonExe(), '"' + KeyHelperScript() + '" "' + TempFile + '"',
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if FileExists(TempFile) then
+    DeleteFile(TempFile);
+end;
+
+procedure RemoveStoredKey();
+var
+  ResultCode: Integer;
+begin
+  if FileExists(KeyHelperScript()) then
+    Exec(PythonExe(), '"' + KeyHelperScript() + '" --clear',
+      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 function ReadEnvKey(const EnvPath: String): String;
 var
   Lines: TArrayOfString;
@@ -74,76 +119,46 @@ begin
   KeyPage := CreateInputQueryPage(wpSelectTasks,
     'API-ключ ZvenoAI',
     'Кара использует нейросеть ZvenoAI (DeepSeek) для ответов.',
-    'Вставьте ваш API-ключ с zveno.ai (формат sk-...). Ключ хранится только на этом компьютере, в файле .env');
+    'Вставьте ваш API-ключ с zveno.ai (формат sk-...). Ключ будет зашифрован ' +
+    'средствами Windows и сохранён только в вашей учётной записи ' +
+    '(%LOCALAPPDATA%\Kara\key.bin). Если ключ уже введён ранее, поле можно оставить пустым.');
   KeyPage.Add('API-ключ ZvenoAI:', False);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  { Переносим ключ из старого .env, если он есть: без параметров командной строки. }
   if CurPageID = KeyPage.ID then
     if Trim(KeyPage.Edits[0].Text) = '' then
-    begin
-      KeyPage.Edits[0].Text := Trim(ExpandConstant('{param:key}'));
-      if KeyPage.Edits[0].Text = '' then
-        KeyPage.Edits[0].Text := ReadEnvKey(WizardDirValue() + '\.env');
-    end;
+      KeyPage.Edits[0].Text := ReadEnvKey(WizardDirValue() + '\.env');
 end;
 
-function NextButtonClick(CurPageID: Integer): Boolean;
+function BuildEnvLines(): TArrayOfString;
 begin
-  Result := True;
-  if CurPageID = KeyPage.ID then
-    if (Trim(KeyPage.Edits[0].Text) = '') and (not WizardSilent()) then
-    begin
-      MsgBox('Введите API-ключ ZvenoAI. Получить ключ: https://zveno.ai', mbCriticalError, MB_OK);
-      Result := False;
-    end;
+  SetArrayLength(Result, 12);
+  Result[0] := '# Настройки Kara. API-ключ хранится зашифрованным в DPAPI,';
+  Result[1] := '# см. %LOCALAPPDATA%\Kara\key.bin (меню «API-ключ…» в трее).';
+  Result[2] := 'ZVENOAI_BASE_URL=https://api.zveno.ai/v1';
+  Result[3] := 'ZVENOAI_MODEL=deepseek/deepseek-v4.1-flash';
+  Result[4] := 'WHISPER_MODEL=small';
+  Result[5] := 'WHISPER_DEVICE=auto';
+  Result[6] := 'WHISPER_COMPUTE=int8';
+  Result[7] := 'TTS_VOICE=ru-RU-SvetlanaNeural';
+  Result[8] := 'BRIDGE_HOST=127.0.0.1';
+  Result[9] := 'BRIDGE_PORT=9876';
+  Result[10] := 'PTT_KEY=f9';
+  Result[11] := 'SEARCH_MODEL=perplexity/sonar';
 end;
 
-function BuildEnvLines(const AKey: String): TArrayOfString;
-begin
-  SetArrayLength(Result, 10);
-  Result[0] := EnvKeyPrefix + AKey;
-  Result[1] := 'ZVENOAI_BASE_URL=https://api.zveno.ai/v1';
-  Result[2] := 'ZVENOAI_MODEL=deepseek/deepseek-v4.1-flash';
-  Result[3] := 'WHISPER_MODEL=small';
-  Result[4] := 'WHISPER_DEVICE=cuda';
-  Result[5] := 'WHISPER_COMPUTE=int8';
-  Result[6] := 'TTS_VOICE=ru-RU-SvetlanaNeural';
-  Result[7] := 'BRIDGE_HOST=127.0.0.1';
-  Result[8] := 'BRIDGE_PORT=9876';
-  Result[9] := 'PTT_KEY=f9';
-end;
-
-procedure ApplyEnv(const AKey: String);
+procedure ApplyEnv();
 var
   Path: String;
   Lines: TArrayOfString;
-  I, N: Integer;
-  Found: Boolean;
 begin
   Path := ExpandConstant('{app}\.env');
   if FileExists(Path) then
-  begin
-    if AKey = '' then
-      Exit;
-    LoadStringsFromFile(Path, Lines);
-    Found := False;
-    for I := 0 to GetArrayLength(Lines) - 1 do
-      if Pos(EnvKeyPrefix, Trim(Lines[I])) = 1 then
-      begin
-        Lines[I] := EnvKeyPrefix + AKey;
-        Found := True;
-      end;
-    if not Found then
-    begin
-      N := GetArrayLength(Lines);
-      SetArrayLength(Lines, N + 1);
-      Lines[N] := EnvKeyPrefix + AKey;
-    end;
-  end
-  else
-    Lines := BuildEnvLines(AKey);
+    Exit;  { не перезаписываем настройки существующей установки }
+  Lines := BuildEnvLines();
   SaveStringsToFile(Path, Lines, False);
 end;
 
@@ -153,21 +168,25 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
-    Key := Trim(ExpandConstant('{param:key}'));
-    if Key = '' then
-      if not WizardSilent() then
-        Key := Trim(KeyPage.Edits[0].Text);
-    ApplyEnv(Key);
+    ApplyEnv();
+    { Ключ принимаем только из поля визарда: в командной строке он недопустим
+      (значение аргумента видно другим локальным процессам). }
+    if not WizardSilent() then
+      Key := Trim(KeyPage.Edits[0].Text)
+    else
+      Key := '';
+    StoreKeyViaDpapi(Key);
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  R: Integer;
+  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}') + '\scripts\stop_kara.ps1"', '', SW_HIDE, ewWaitUntilTerminated, R);
+    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}') + '\scripts\stop_kara.ps1"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppName}');
+    RemoveStoredKey();
   end;
 end;

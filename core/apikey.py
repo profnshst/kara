@@ -1,36 +1,101 @@
 import asyncio
+import os
 from pathlib import Path
 
 from openai import OpenAI
 
-from .config import ZVENOAI_API_KEY, ZVENOAI_BASE_URL, ZVENOAI_MODEL
+from . import secret
+from .config import ZVENOAI_BASE_URL, ZVENOAI_MODEL
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+KEY_NAME = "ZVENOAI_API_KEY"
+# Подсказка остаётся на месте ключа: сам ключ теперь лежит в DPAPI.
+ENV_HINT = "# Ключ хранится зашифрованным (DPAPI): %LOCALAPPDATA%\\Kara\\key.bin"
+
+
+def _env_key_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        return False
+    return stripped.split("=", 1)[0].strip() == KEY_NAME
+
+
+def _read_env_key() -> str:
+    """Legacy: ключ открытым текстом в .env (для переноса в DPAPI)."""
+    try:
+        lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        if _env_key_line(line):
+            return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
 
 
 def read_key() -> str:
+    """Ключ: сначала DPAPI, затем переменная окружения, затем legacy-значение .env."""
+    key = secret.load_key().strip()
+    if key:
+        return key
+    key = os.getenv(KEY_NAME, "").strip()
+    if key:
+        return key
+    return _read_env_key()
+
+
+def save_key(key: str) -> None:
+    """Шифрует ключ через DPAPI; открытым текстом в .env больше не пишем."""
+    secret.store_key(key.strip())
+
+
+def _write_lines(path: Path, lines) -> None:
+    """Атомарная запись: обрыв не портит существующий файл."""
+    temp = path.with_name(path.name + ".tmp")
     try:
-        for line in ENV_PATH.read_text(encoding="utf-8").splitlines():
-            if line.strip().startswith("ZVENOAI_API_KEY="):
-                return line.split("=", 1)[1].strip()
+        temp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(temp, path)
     except OSError:
-        pass
-    return ZVENOAI_API_KEY
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def save_key(key: str, env_path: Path = ENV_PATH) -> None:
-    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+def _blank_env_key() -> None:
+    """Убирает legacy-ключ из .env, оставляя подсказку."""
+    try:
+        lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
     out = []
-    found = False
+    hinted = False
+    changed = False
     for line in lines:
-        if line.strip().startswith("ZVENOAI_API_KEY="):
-            out.append("ZVENOAI_API_KEY=" + key)
-            found = True
+        if _env_key_line(line):
+            if not hinted:
+                out.append(ENV_HINT)
+                hinted = True
+            out.append(KEY_NAME + "=")
+            changed = True
         else:
             out.append(line)
-    if not found:
-        out.append("ZVENOAI_API_KEY=" + key)
-    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    if changed:
+        _write_lines(ENV_PATH, out)
+
+
+def migrate_env_key() -> bool:
+    """Переносит ключ из .env в DPAPI. True, если ключ перенесён."""
+    if secret.load_key().strip():
+        return False
+    key = _read_env_key()
+    if not key:
+        return False
+    try:
+        secret.store_key(key)
+    except OSError:
+        return False
+    _blank_env_key()
+    return True
 
 
 def _validate_sync(key: str) -> tuple[bool, str]:

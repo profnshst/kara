@@ -1,0 +1,87 @@
+# Проверка целостности стенда установщика: исходники ядра в stage должны
+# побайтно совпадать с рабочим деревом. Падает с ненулевым кодом при расхождении.
+#
+#   pwsh -File scripts\verify_stage.ps1
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$stage = Join-Path $root 'installer\stage\Kara'
+$problems = @()
+
+if (-not (Test-Path -LiteralPath $stage)) {
+  Write-Error "Нет стенда: $stage (сначала build.ps1)"
+  exit 1
+}
+
+# 1. Ядро: хеши файлов
+$srcFiles = Get-ChildItem (Join-Path $root 'core') -Filter '*.py' -File
+foreach ($f in $srcFiles) {
+  $dst = Join-Path $stage ('core\' + $f.Name)
+  if (-not (Test-Path -LiteralPath $dst)) {
+    $problems += "нет в стенде: core\$($f.Name)"
+    continue
+  }
+  $a = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+  $b = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+  if ($a -ne $b) { $problems += "расходится: core\$($f.Name)" }
+}
+
+# 2. Лишние файлы ядра в стенде (старьё)
+foreach ($f in (Get-ChildItem (Join-Path $stage 'core') -Filter '*.py' -File -ErrorAction SilentlyContinue)) {
+  if (-not (Test-Path -LiteralPath (Join-Path $root ('core\' + $f.Name)))) {
+    $problems += "лишний файл в стенде: core\$($f.Name)"
+  }
+}
+if (Test-Path -LiteralPath (Join-Path $stage 'core\__pycache__')) {
+  $problems += 'в стенде остался core\__pycache__ (старый байткод)'
+}
+
+# 3. Обязательные артефакты
+$required = @(
+  'preview\Kara.exe',
+  'python\python.exe',
+  'python\pythonw.exe',
+  'scripts\start_kara.ps1',
+  'scripts\stop_kara.ps1',
+  'scripts\set_key.py',
+  'VERSION',
+  'assets\icon\tray_icon.png',
+  'assets\icon\kara.ico'
+)
+foreach ($rel in $required) {
+  if (-not (Test-Path -LiteralPath (Join-Path $stage $rel))) { $problems += "нет обязательного файла: $rel" }
+}
+
+# 4. Версия стенда = версия проекта
+$vSrc = (Get-Content (Join-Path $root 'VERSION') -Raw).Trim()
+$vStageFile = Join-Path $stage 'VERSION'
+$vStage = if (Test-Path -LiteralPath $vStageFile) { (Get-Content $vStageFile -Raw).Trim() } else { '' }
+if ($vSrc -ne $vStage) { $problems += "версия стенда '$vStage' != версии проекта '$vSrc'" }
+
+# 5. В стенде не должно быть открытого .env с ключом
+$envFile = Join-Path $stage '.env'
+if (Test-Path -LiteralPath $envFile) {
+  if (Select-String -LiteralPath $envFile -Pattern 'sk-[A-Za-z0-9_\-]{20,}' -Quiet) {
+    $problems += 'в стенде .env содержит ключ в открытом виде'
+  }
+}
+
+# 6. Настройки окна должны быть упакованы в PCK (иначе в сборке теряются)
+$exe = Join-Path $stage 'preview\Kara.exe'
+if (Test-Path -LiteralPath $exe) {
+  $len = (Get-Item -LiteralPath $exe).Length
+  $tail = [Math]::Min(8MB, $len)
+  $bytes = [System.IO.File]::ReadAllBytes($exe)
+  $text = [System.Text.Encoding]::ASCII.GetString($bytes, $len - $tail, $tail)
+  if (-not $text.Contains('settings.cfg')) {
+    $problems += 'в PCK нет preview/settings.cfg — настройки окна не сохранятся в сборке'
+  }
+}
+
+if ($problems.Count -gt 0) {
+  Write-Host 'СТЕНД НЕ ГОТОВ:' -ForegroundColor Red
+  $problems | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+  exit 1
+}
+
+Write-Host "Стенд проверен: ядро совпадает с исходниками, версия $vSrc, обязательные файлы на месте." -ForegroundColor Green
+exit 0

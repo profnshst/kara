@@ -1,16 +1,22 @@
-﻿$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
-Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-  Where-Object { $_.CommandLine -match 'core\.main' } |
-  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$root = Split-Path -Parent $PSScriptRoot
+
+& (Join-Path $PSScriptRoot 'stop_kara.ps1')
 foreach ($i in 1..50) {
   if (-not (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue)) { break }
   Start-Sleep -Milliseconds 200
 }
-Start-Process -FilePath "F:\Кара\.venv\Scripts\python.exe" -ArgumentList "-u", "-m", "core.main" -WorkingDirectory "F:\Кара" -WindowStyle Hidden -RedirectStandardOutput "F:\Кара\core.log" -RedirectStandardError "F:\Кара\core.err.log"
+
+Start-Process -FilePath (Join-Path $root '.venv\Scripts\python.exe') `
+  -ArgumentList '-u', '-m', 'core.main' -WorkingDirectory $root -WindowStyle Hidden `
+  -RedirectStandardOutput (Join-Path $root 'core.log') `
+  -RedirectStandardError (Join-Path $root 'core.err.log')
+
 foreach ($i in 1..150) {
   if (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue) { break }
   Start-Sleep -Milliseconds 200
 }
-Write-Output "core up"
+Write-Output 'core up'

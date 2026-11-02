@@ -1,24 +1,34 @@
-﻿$env:PYTHONIOENCODING = "utf-8"
-Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
-    Where-Object { ($_.ExecutablePath -like "F:\Кара\.venv\*") -or ($_.CommandLine -like "*core.main*") } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Get-CimInstance Win32_Process -Filter "Name = 'godot.exe'" |
-    Where-Object { $_.CommandLine -like "*preview.tscn*" } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+# Запуск Kara в дереве разработки (F:\Кара).
+# Пути считаются от расположения скрипта — проект переносим.
+$ErrorActionPreference = 'SilentlyContinue'
+$root = Split-Path -Parent $PSScriptRoot
+$env:PYTHONIOENCODING = 'utf-8'
+$env:PYTHONUTF8 = '1'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+
+& (Join-Path $PSScriptRoot 'stop_kara.ps1')
 foreach ($i in 1..50) {
-    $py = Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" | Where-Object { ($_.ExecutablePath -like "F:\Кара\.venv\*") -or ($_.CommandLine -like "*core.main*") }
-    $gd = Get-CimInstance Win32_Process -Filter "Name = 'godot.exe'" | Where-Object { $_.CommandLine -like "*preview.tscn*" }
-    if (-not $py -and -not $gd) { break }
-    Start-Sleep -Milliseconds 200
+  if (-not (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 200
 }
-foreach ($i in 1..50) {
-    if (-not (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 200
+
+# Одноразовый токен моста: ядро и окно получают его через окружение.
+if (-not $env:KARA_BRIDGE_TOKEN) {
+  $env:KARA_BRIDGE_TOKEN = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
 }
-Start-Process -FilePath "F:\Кара\.venv\Scripts\python.exe" -ArgumentList "-u", "-m", "core.main" -WorkingDirectory "F:\Кара" -WindowStyle Hidden -RedirectStandardOutput "F:\Кара\core.log" -RedirectStandardError "F:\Кара\core.err.log"
+
+$py = Join-Path $root '.venv\Scripts\python.exe'
+$godot = (Get-Command godot -ErrorAction SilentlyContinue).Source
+if (-not $godot) { $godot = 'D:\Tools\Godot\godot.exe' }
+
+Start-Process -FilePath $py -ArgumentList '-u', '-m', 'core.main' `
+  -WorkingDirectory $root -WindowStyle Hidden `
+  -RedirectStandardOutput (Join-Path $root 'core.log') `
+  -RedirectStandardError (Join-Path $root 'core.err.log')
+
 foreach ($i in 1..150) {
-    if (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue) { break }
-    Start-Sleep -Milliseconds 200
+  if (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue) { break }
+  Start-Sleep -Milliseconds 200
 }
-Start-Sleep -Seconds 3
-Start-Process -FilePath "godot" -ArgumentList "--path", "F:\Кара", "res://preview/preview.tscn"
+Start-Sleep -Seconds 2
+Start-Process -FilePath $godot -ArgumentList '--path', $root, 'res://preview/preview.tscn'

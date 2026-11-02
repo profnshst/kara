@@ -1,4 +1,5 @@
 import base64
+import fnmatch
 import io
 from pathlib import Path
 
@@ -11,11 +12,23 @@ TEXT_EXTS = {
     ".txt", ".md", ".py", ".js", ".ts", ".json", ".csv", ".log", ".ini",
     ".cfg", ".xml", ".html", ".htm", ".css", ".yml", ".yaml", ".c", ".cpp",
     ".h", ".hpp", ".cs", ".java", ".gd", ".gdshader", ".tscn", ".sh", ".bat",
-    ".ps1", ".sql", ".toml", ".tex", ".srt", ".env",
+    ".ps1", ".sql", ".toml", ".tex", ".srt",
 }
+# Файлы, похожие на секреты: их не читаем и не отправляем в чат
+# (перетаскивание .env раньше утекало API-ключом).
+SECRET_PATTERNS = (
+    ".env*", "*.env", "id_rsa*", "id_ed25519*", "*.pem", "*.key", "*.pfx",
+    "*.p12", "credentials*", "*token*", "*secret*",
+)
 MAX_TEXT_BYTES = 60_000
 MAX_IMAGES = 4
 MAX_FILES = 8
+
+
+def looks_secret(path: Path) -> bool:
+    """Имя файла похоже на секрет — такой файл в чат не уходит."""
+    name = path.name.lower()
+    return any(fnmatch.fnmatch(name, pattern) for pattern in SECRET_PATTERNS)
 
 
 def image_to_b64(img: Image.Image, max_width: int, quality: int) -> str:
@@ -40,6 +53,9 @@ def build_attachments(paths) -> tuple:
         seen.add(key)
         if not p.is_file():
             notes.append("Файл не найден: %s" % p.name)
+            continue
+        if looks_secret(p):
+            notes.append("Файл похож на секрет, не отправляю: %s" % p.name)
             continue
         ext = p.suffix.lower()
         if ext in IMAGE_EXTS:

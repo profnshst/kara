@@ -1,0 +1,31 @@
+# Запуск Kara из установленной копии.
+# Все пути считаются от расположения скрипта: {app}\scripts\start_kara.ps1
+$ErrorActionPreference = 'SilentlyContinue'
+$root = Split-Path -Parent $PSScriptRoot
+$rootlc = $root.ToLowerInvariant()
+$env:PYTHONIOENCODING = 'utf-8'
+$env:PYTHONUTF8 = '1'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+
+& (Join-Path $PSScriptRoot 'stop_kara.ps1')
+foreach ($i in 1..50) {
+  if (-not (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 200
+}
+
+# Одноразовый токен моста: ядро и окно получают его через окружение.
+if (-not $env:KARA_BRIDGE_TOKEN) {
+  $env:KARA_BRIDGE_TOKEN = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+}
+
+$pyw = Join-Path $root 'python\pythonw.exe'
+if (-not (Test-Path -LiteralPath $pyw)) { $pyw = Join-Path $root 'python\python.exe' }
+$exe = Join-Path $root 'preview\Kara.exe'
+
+Start-Process -FilePath $pyw -ArgumentList '-u', '-m', 'core.main' -WorkingDirectory $root -WindowStyle Hidden
+foreach ($i in 1..50) {
+  if (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue) { break }
+  Start-Sleep -Milliseconds 200
+}
+Start-Sleep -Seconds 2
+if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) }

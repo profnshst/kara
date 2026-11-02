@@ -1,7 +1,49 @@
+"""Мост между ядром и окном Godot (WebSocket).
+
+Токен доступа создаётся при старте ядра: из переменной окружения
+KARA_BRIDGE_TOKEN, иначе случайный (secrets.token_urlsafe(32)). Токен
+записывается в %LOCALAPPDATA%\\Kara\\bridge.token без перевода строки — этот
+файл читает Godot, если запущен отдельным процессом.
+
+Клиент обязан передать токен в заголовке X-Kara-Token. Подключения с
+заголовком Origin (то есть из браузера) отклоняются: окно Godot его не шлёт,
+а посторонняя страница — шлёт.
+"""
+
 import asyncio
+import hmac
 import json
+import os
+import secrets
 
 import websockets
+from websockets.exceptions import ConnectionClosed
+
+from . import log, paths
+
+_log = log.get("kara.bridge")
+
+TOKEN_FILE = "bridge.token"
+TOKEN_ENV = "KARA_BRIDGE_TOKEN"
+TOKEN_HEADER = "X-Kara-Token"
+
+
+def load_token() -> str:
+    """Токен моста: из окружения, иначе новый случайный."""
+    env = os.environ.get(TOKEN_ENV, "").strip()
+    return env or secrets.token_urlsafe(32)
+
+
+def save_token(token: str) -> None:
+    """Пишет токен в файл данных, чтобы его прочитал отдельный Godot."""
+    target = paths.resolve(TOKEN_FILE)
+    temp = target.with_name(target.name + ".tmp")
+    try:
+        temp.write_text(token, encoding="utf-8")
+        os.replace(temp, target)
+        _log.debug("Токен моста записан: %s", target)
+    except OSError as e:
+        _log.warning("Не смогла записать токен моста: %s", e)
 
 
 class Bridge:
@@ -9,6 +51,9 @@ class Bridge:
         self._host = host
         self._port = port
         self._clients: set = set()
+        self._current = None
+        self._token = load_token()
+        save_token(self._token)
         self.on_message = None
 
     async def start(self) -> None:
@@ -24,7 +69,41 @@ class Bridge:
             await asyncio.sleep(0.5)
         return False
 
+    def _authorized(self, headers) -> bool:
+        """Пускать только клиента с нашим токеном и без заголовка Origin."""
+        if headers is None:
+            return False
+        try:
+            if headers.get("Origin"):
+                return False
+            supplied = headers.get(TOKEN_HEADER) or ""
+        except Exception:
+            return False
+        if not supplied:
+            return False
+        try:
+            return hmac.compare_digest(
+                supplied.encode("utf-8"), self._token.encode("utf-8")
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _headers_of(ws):
+        """Заголовки запроса (websockets 17). Нет атрибута — считаем, что нет."""
+        try:
+            return ws.request.headers
+        except Exception:
+            return None
+
     async def _handler(self, ws) -> None:
+        if not self._authorized(self._headers_of(ws)):
+            _log.info("Клиент моста отклонён: нет верного токена доступа")
+            try:
+                await ws.close(1008, "нет доступа")
+            except Exception:
+                pass
+            return
         self._clients.add(ws)
         try:
             async for raw in ws:
@@ -34,13 +113,35 @@ class Bridge:
                     payload = json.loads(raw)
                 except Exception:
                     continue
-                if isinstance(payload, dict):
-                    try:
-                        await self.on_message(payload)
-                    except Exception as e:
-                        print("Ошибка сообщения от окна:", e)
+                if not isinstance(payload, dict):
+                    continue
+                self._current = ws
+                try:
+                    await self.on_message(payload)
+                except Exception as e:
+                    _log.warning("Ошибка сообщения от окна: %s", e)
+                finally:
+                    self._current = None
+        except ConnectionClosed:
+            # Обычный обрыв Godot — не ошибка, трейсбек в лог не нужен.
+            _log.debug("Клиент моста отключился")
         finally:
             self._clients.discard(ws)
+            if self._current is ws:
+                self._current = None
+
+    async def send_to(self, client, payload: dict) -> None:
+        """Отправляет сообщение только одному клиенту."""
+        if client is None:
+            return
+        try:
+            await client.send(json.dumps(payload, ensure_ascii=False))
+        except Exception:
+            pass
+
+    async def reply(self, payload: dict) -> None:
+        """Ответ клиенту, чьё сообщение обрабатывается прямо сейчас."""
+        await self.send_to(self._current, payload)
 
     async def send(self, payload: dict) -> None:
         if not self._clients:

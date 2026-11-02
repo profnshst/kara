@@ -1,0 +1,115 @@
+# Сборка Kara: стенд установщика + Godot-экспорт + Inno Setup.
+#
+#   pwsh -File build.ps1                     # полная сборка
+#   pwsh -File build.ps1 -SkipInstaller      # только стенд и экспорт
+#   pwsh -File build.ps1 -RefreshPython      # дополнительно обновить зависимости в комплектном Python
+#
+# Заменяет ручную сборку: раньше стенд собирался руками и отставал от исходников
+# (в dist попадала версия без чата и чтения ссылок).
+param(
+  [string]$Godot = '',
+  [string]$Iscc = '',
+  [switch]$SkipExport,
+  [switch]$SkipInstaller,
+  [switch]$RefreshPython
+)
+
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+$stage = Join-Path $root 'installer\stage\Kara'
+$version = (Get-Content (Join-Path $root 'VERSION') -Raw).Trim()
+
+function Step($text) { Write-Host "`n=== $text" -ForegroundColor Cyan }
+
+# --- инструменты ---
+if (-not $Godot) {
+  $cmd = Get-Command godot -ErrorAction SilentlyContinue
+  if ($cmd) { $Godot = $cmd.Source }
+  elseif (Test-Path 'D:\Tools\Godot\godot.exe') { $Godot = 'D:\Tools\Godot\godot.exe' }
+}
+if (-not $SkipExport) {
+  if (-not $Godot -or -not (Test-Path -LiteralPath $Godot)) { throw "Не найден Godot (параметр -Godot)" }
+}
+
+if (-not $Iscc -and -not $SkipInstaller) {
+  $candidates = @()
+  $reg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                          'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                          'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+          Where-Object { $_.DisplayName -like '*Inno Setup*' }
+  foreach ($r in $reg) { if ($r.InstallLocation) { $candidates += (Join-Path $r.InstallLocation 'ISCC.exe') } }
+  $candidates += "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+  $candidates += 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+  $candidates += 'C:\Program Files\Inno Setup 6\ISCC.exe'
+  $Iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+  if (-not $Iscc) { throw "Не найден ISCC.exe (Inno Setup 6). Укажите -Iscc" }
+}
+
+Step "Kara $version: подготовка"
+& (Join-Path $root 'scripts\stop_kara.ps1') | Out-Null
+Start-Sleep -Milliseconds 500
+
+# --- стенд: чистим всё, кроме комплектного Python (это окружение, не исходники) ---
+Step "Очистка стенда (python/ сохраняется)"
+if (Test-Path -LiteralPath $stage) {
+  Get-ChildItem -LiteralPath $stage -Force | Where-Object { $_.Name -ne 'python' } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+} else {
+  New-Item -ItemType Directory -Force -Path $stage | Out-Null
+}
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'preview') | Out-Null
+
+# --- исходники ---
+Step "Копирование исходников ядра, скриптов и ресурсов"
+Copy-Item (Join-Path $root 'core') $stage -Recurse -Force
+Get-ChildItem (Join-Path $stage 'core') -Recurse -Directory -Filter '__pycache__' |
+  ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+Get-ChildItem (Join-Path $stage 'core') -Recurse -Include '*.pyc' |
+  ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+Copy-Item (Join-Path $root 'assets') $stage -Recurse -Force
+Copy-Item (Join-Path $root 'VERSION') $stage -Force
+Copy-Item (Join-Path $root '.env.example') $stage -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'scripts') | Out-Null
+Copy-Item (Join-Path $root 'installer\app_scripts\*') (Join-Path $stage 'scripts') -Recurse -Force
+
+# --- Godot-экспорт ---
+if (-not $SkipExport) {
+  Step "Экспорт Godot в стенд ($Godot)"
+  $target = Join-Path $stage 'preview\Kara.exe'
+  & $Godot --headless --path $root --export-release 'Windows' $target
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $target)) {
+    throw "Экспорт Godot не удался (код $LASTEXITCODE)"
+  }
+  Write-Host ("Kara.exe: {0:N0} МБ" -f ((Get-Item -LiteralPath $target).Length / 1MB))
+}
+
+# --- комплектный Python ---
+Step "Проверка комплектного Python"
+$py = Join-Path $stage 'python\python.exe'
+if (-not (Test-Path -LiteralPath $py)) { throw "В стенде нет python\python.exe" }
+if ($RefreshPython) {
+  & $py -m pip install --no-warn-script-location -r (Join-Path $root 'requirements.txt')
+  if ($LASTEXITCODE -ne 0) { throw 'pip install в комплектный Python не удался' }
+}
+& $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice; print('зависимости ок')"
+if ($LASTEXITCODE -ne 0) { throw 'В комплектном Python не хватает зависимостей (запустите build.ps1 -RefreshPython)' }
+
+# --- проверка стенда ---
+Step "Проверка соответствия стенда исходникам"
+& (Join-Path $root 'scripts\verify_stage.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'Стенд не прошёл проверку' }
+
+# --- установщик ---
+if (-not $SkipInstaller) {
+  Step "Inno Setup: KaraSetup-$version.exe"
+  & $Iscc "/DMyAppVersion=$version" (Join-Path $root 'installer\kara.iss')
+  if ($LASTEXITCODE -ne 0) { throw "ISCC завершился с кодом $LASTEXITCODE" }
+  $setup = Join-Path $root "dist\KaraSetup-$version.exe"
+  if (-not (Test-Path -LiteralPath $setup)) { throw "Установщик не создан: $setup" }
+  $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+  Write-Host ("`nГотово: {0}" -f $setup) -ForegroundColor Green
+  Write-Host ("Размер: {0:N0} МБ" -f ((Get-Item -LiteralPath $setup).Length / 1MB))
+  Write-Host "SHA256: $hash"
+  "$hash  KaraSetup-$version.exe" | Set-Content -Path (Join-Path $root "dist\KaraSetup-$version.exe.sha256") -Encoding ASCII
+}
+Write-Host "`nСборка завершена." -ForegroundColor Green

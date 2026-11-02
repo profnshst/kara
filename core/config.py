@@ -1,12 +1,14 @@
 import json
 import os
-from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+from . import paths, secret
 
-ZVENOAI_API_KEY = os.getenv("ZVENOAI_API_KEY", "")
+load_dotenv(paths.PROJECT_ROOT / ".env")
+
+# Ключ: сначала зашифрованный DPAPI-файл, затем переменная окружения/.env.
+ZVENOAI_API_KEY = secret.load_key() or os.getenv("ZVENOAI_API_KEY", "")
 ZVENOAI_BASE_URL = os.getenv("ZVENOAI_BASE_URL", "https://api.zveno.ai/v1")
 ZVENOAI_MODEL = os.getenv("ZVENOAI_MODEL", "deepseek/deepseek-chat-v3.1")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
@@ -33,7 +35,7 @@ WELCOME_TEXT = os.getenv(
     "Рада знакомству!",
 )
 
-SETTINGS_PATH = Path(__file__).resolve().parent.parent / "settings.json"
+SETTINGS_PATH = paths.resolve("settings.json")
 F_KEYS = tuple("f%d" % i for i in range(1, 13))
 CHAT_KEY_BLOCKED = frozenset("ghmb")
 FIELD_NAMES = {
@@ -99,9 +101,12 @@ def apply_settings(patch, base=None):
 
 def load_settings():
     s = dict(DEFAULTS)
+    raw = paths.read_text("settings.json")
+    if raw is None:
+        return s
     try:
-        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(raw)
+    except ValueError:
         return s
     if isinstance(data, dict):
         s, _ = apply_settings(data, s)
@@ -109,6 +114,10 @@ def load_settings():
 
 
 def save_settings(s):
-    SETTINGS_PATH.write_text(
+    """Атомарная запись: обрыв не портит существующий файл."""
+    target = paths.resolve("settings.json")
+    temp = target.with_name(target.name + ".tmp")
+    temp.write_text(
         json.dumps(s, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    os.replace(temp, target)

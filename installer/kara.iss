@@ -159,7 +159,10 @@ begin
   if FileExists(Path) then
     Exit;  { не перезаписываем настройки существующей установки }
   Lines := BuildEnvLines();
-  SaveStringsToFile(Path, Lines, False);
+  { SaveStringsToUTF8File, а не SaveStringsToFile: Inno пишет ANSI/cp1251,
+    а python-dotenv читает UTF-8 — на кириллице в комментариях импорт ядра
+    падал и приложение не стартовало. }
+  SaveStringsToUTF8File(Path, Lines, False);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

@@ -1,3 +1,4 @@
+import io
 import json
 import os
 
@@ -5,7 +6,36 @@ from dotenv import load_dotenv
 
 from . import paths, secret
 
-load_dotenv(paths.PROJECT_ROOT / ".env")
+
+def load_env_file(path=None) -> str:
+    """Читает .env, не падая на кодировке.
+
+    Установщик (Inno Setup) писал файл в ANSI/cp1251, а python-dotenv по
+    умолчанию читает UTF-8: UnicodeDecodeError при импорте модуля означал, что
+    ядро не стартует вообще. Пробуем несколько кодировок и никогда не выпускаем
+    исключение наружу. Возвращает имя сработавшей кодировки ('' — если файла нет
+    или прочитать не удалось).
+    """
+    target = paths.PROJECT_ROOT / ".env" if path is None else path
+    if not target.exists():
+        return ""
+    for encoding in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            load_dotenv(target, encoding=encoding, override=False)
+            return encoding
+        except UnicodeDecodeError:
+            continue
+        except Exception:
+            return ""
+    try:
+        text = target.read_text(encoding="utf-8", errors="replace")
+        load_dotenv(stream=io.StringIO(text), override=False)
+        return "utf-8/replace"
+    except Exception:
+        return ""
+
+
+ENV_ENCODING = load_env_file()
 
 
 def _env_str(*names: str, default: str = "") -> str:

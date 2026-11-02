@@ -28,13 +28,25 @@ def _clean_value(raw: str) -> str:
     return value.strip()
 
 
+def _read_env_lines() -> list:
+    """Строки .env, устойчиво к кодировке.
+
+    Установщик мог записать файл в ANSI/cp1251 — строгое чтение UTF-8 бросало
+    UnicodeDecodeError и роняло работу с ключом, поэтому перебираем кодировки.
+    """
+    for encoding in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            return ENV_PATH.read_text(encoding=encoding).splitlines()
+        except UnicodeDecodeError:
+            continue
+        except OSError:
+            return []
+    return []
+
+
 def _read_env_key() -> str:
     """Legacy: ключ открытым текстом в .env (для переноса в DPAPI)."""
-    try:
-        lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return ""
-    for line in lines:
+    for line in _read_env_lines():
         if _env_key_line(line):
             return _clean_value(line.split("=", 1)[1])
     return ""
@@ -71,9 +83,8 @@ def _write_lines(path: Path, lines) -> None:
 
 def _blank_env_key() -> None:
     """Убирает legacy-ключ из .env, оставляя подсказку."""
-    try:
-        lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    lines = _read_env_lines()
+    if not lines:
         return
     out = []
     hinted = False

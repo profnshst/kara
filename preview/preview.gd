@@ -130,6 +130,9 @@ var quit_armed_ms := 0
 var model_error := ""
 var passthrough_dirty := true
 var passthrough_block := false
+# Последняя область, отправленная в window_set_mouse_passthrough (SetWindowRgn):
+# 0 точек — всё окно, 3 точки — форма вне окна (сквозной клик), 4 — силуэт.
+var passthrough_poly := PackedVector2Array()
 var ui_mode := "dialog"
 var win_visible := false
 var win_alpha := 0.0
@@ -195,6 +198,8 @@ const CHAT_PANEL_BG := Color(0.13, 0.14, 0.18)
 const CHAT_INPUT_BG := Color(0.19, 0.2, 0.25)
 const CHAT_MAX_FILES := 8
 const CHAT_TIMEOUT_MS := 180_000
+# Лог чата живёт всю сессию: без предела RichTextLabel копит абзацы и память.
+const CHAT_MAX_LINES := 400
 
 func _ready() -> void:
 	# Ограничиваем FPS: анимации плавные, лишняя нагрузка не нужна.
@@ -566,7 +571,10 @@ func _update_window_fade(delta: float) -> void:
 func _apply_window_alpha() -> void:
 	var vis := win_alpha > 0.001
 	hint.modulate.a = win_alpha
-	hint.visible = vis
+	# Подсказка — не часть гашения окна: раньше она включалась здесь безусловно,
+	# и после цикла «затухание → показ» на экране оставался висеть её старый
+	# текст вместо пустоты (F1 больше не выключал её по-настоящему).
+	hint.visible = vis and (hint_shown or not model_error.is_empty())
 	backdrop.modulate.a = win_alpha
 	if avatar != null:
 		avatar.visible = vis
@@ -582,30 +590,32 @@ func _update_passthrough() -> void:
 	# Пересчитывается не каждый кадр, а по флагу passthrough_dirty:
 	# смена видимости, зума, позиции окна или режима перетаскивания.
 	passthrough_dirty = false
+	var poly := PackedVector2Array()
 	if not model_error.is_empty():
 		# Модель не загрузилась — окно должно оставаться полностью интерактивным.
-		DisplayServer.window_set_mouse_passthrough(PackedVector2Array())
-		return
-	if drag_mode:
+		poly = PackedVector2Array()
+	elif drag_mode:
 		# В режиме перетаскивания ловим мышь всем окном.
-		DisplayServer.window_set_mouse_passthrough(PackedVector2Array())
-		return
-	if backdrop.visible or hint_shown:
+		poly = PackedVector2Array()
+	elif backdrop.visible or hint_shown:
 		# Подложка/подсказка — полноэкранные наложения, а SetWindowRgn обрезает
 		# и отрисовку тоже: в этих режимах ловим (и рисуем) окно целиком.
-		DisplayServer.window_set_mouse_passthrough(PackedVector2Array())
-		return
-	if not passthrough_block:
+		poly = PackedVector2Array()
+	elif not passthrough_block:
 		# Окно скрыто: трюк с формой вне окна — мышь проходит сквозь.
-		DisplayServer.window_set_mouse_passthrough(PackedVector2Array([Vector2(-100, -100), Vector2(-98, -100), Vector2(-100, -98)]))
-		return
-	var r := _silhouette_rect()
-	DisplayServer.window_set_mouse_passthrough(PackedVector2Array([
-		r.position,
-		Vector2(r.end.x, r.position.y),
-		r.end,
-		Vector2(r.position.x, r.end.y),
-	]))
+		poly = PackedVector2Array([Vector2(-100, -100), Vector2(-98, -100), Vector2(-100, -98)])
+	else:
+		var r := _silhouette_rect()
+		poly = PackedVector2Array([
+			r.position,
+			Vector2(r.end.x, r.position.y),
+			r.end,
+			Vector2(r.position.x, r.end.y),
+		])
+	# Последняя отправленная область: нужна проверкам и диагностике (ровно то,
+	# что ушло в SetWindowRgn). Поведение не меняется.
+	passthrough_poly = poly
+	DisplayServer.window_set_mouse_passthrough(poly)
 
 func _silhouette_rect() -> Rect2:
 	# Область окна, которую занимает Кара. Координаты локальные для окна:
@@ -847,6 +857,11 @@ func _arm_speech(words: Array) -> void:
 				"w": str(item.get("w", "")),
 			})
 	if speech_words.is_empty():
+		# Пустой или мусорный список (не словари) не должен оставлять речь
+		# активной: _animate_mouth обращался к speech_words[0] и каждый кадр
+		# сыпал «Index out of bounds», пока не истечёт старая длительность.
+		speech_active = false
+		speech_total = 0.0
 		return
 	speech_words.sort_custom(func(a, b): return float(a["t"]) < float(b["t"]))
 	var last: Dictionary = speech_words[speech_words.size() - 1]
@@ -866,7 +881,9 @@ func _animate_mouth(delta: float) -> void:
 	var slot := 0
 	var amp := 0.0
 	var talking := bridge_state == "talking"
-	if speech_active and talking:
+	# not speech_words.is_empty() — вторая линия защиты: активная речь с пустым
+	# списком слов означает мусорные words, а не речь.
+	if speech_active and talking and not speech_words.is_empty():
 		var elapsed := float(Time.get_ticks_usec() - speech_t0) / 1000000.0
 		while word_cur + 1 < speech_words.size() and float(speech_words[word_cur + 1]["t"]) <= elapsed:
 			word_cur += 1
@@ -1073,7 +1090,12 @@ func _animate_face(delta: float) -> void:
 		else:
 			blink_time = -1.0
 			blink_wait = randf_range(2.0, 6.0)
-	else:
+	elif blink_time < 0.0:
+		# Ждать следующего моргания можно только между морганиями. Раньше ветка
+		# была безусловной: пока blink_time < 0.30 (то есть всё моргание),
+		# blink_wait, уже ушедший в минус, снова обнулял blink_time в 0 — и
+		# моргание застывало на первом кадре (глаза вечно прикрыты на ~18%,
+		# цикла нет вообще).
 		blink_wait -= delta
 		if blink_wait <= 0.0:
 			blink_double = randf() < 0.25
@@ -1141,24 +1163,34 @@ func _bridge_url() -> String:
 
 func _bridge_token() -> String:
 	# Ядро получает токен из окружения (его выставляет start_kara.ps1),
-	# а если переменной нет — генерирует свой и пишет в %LOCALAPPDATA%\Kara\bridge.token.
+	# а если переменной нет — генерирует свой и пишет в bridge.token каталога
+	# данных (KARA_DATA_DIR, по умолчанию %LOCALAPPDATA%\Kara).
 	var token := OS.get_environment("KARA_BRIDGE_TOKEN").strip_edges()
 	if not token.is_empty():
 		return token
+	var candidates: Array[String] = []
+	var data_dir := OS.get_environment("KARA_DATA_DIR").strip_edges()
+	if not data_dir.is_empty():
+		# Ядру можно указать свой каталог данных; файл токена тогда лежит там,
+		# а не в %LOCALAPPDATA%\Kara — без этой ветки окно молча не подключалось.
+		candidates.append(data_dir.path_join("bridge.token"))
 	var base := OS.get_environment("LOCALAPPDATA").strip_edges()
-	if base.is_empty():
-		push_warning("[bridge] токен: LOCALAPPDATA не задан, файл bridge.token недоступен")
-		return ""
-	var path := base.path_join("Kara").path_join("bridge.token")
-	var f := FileAccess.open(path, FileAccess.READ)
-	if f == null:
-		push_warning("[bridge] токен не найден: " + path)
-		return ""
-	token = f.get_as_text().trim_prefix(String.chr(0xFEFF)).strip_edges()
-	f.close()
-	if token.is_empty():
+	if not base.is_empty():
+		candidates.append(base.path_join("Kara").path_join("bridge.token"))
+	if candidates.is_empty():
+		push_warning("[bridge] токен: нет ни KARA_DATA_DIR, ни LOCALAPPDATA")
+		return token
+	for path: String in candidates:
+		var f := FileAccess.open(path, FileAccess.READ)
+		if f == null:
+			continue
+		var found := f.get_as_text().trim_prefix(String.chr(0xFEFF)).strip_edges()
+		f.close()
+		if not found.is_empty():
+			return found
 		push_warning("[bridge] файл токена пуст: " + path)
-	return token
+	push_warning("[bridge] токен не найден: " + ", ".join(candidates))
+	return ""
 
 func _new_bridge_peer() -> WebSocketPeer:
 	var peer := WebSocketPeer.new()
@@ -1225,11 +1257,21 @@ func _poll_bridge(delta: float) -> void:
 		while ws.get_available_packet_count() > 0:
 			got_packet = true
 			var data := ws.get_packet().get_string_from_utf8()
-			var msg: Variant = JSON.parse_string(data)
+			# JSON.new().parse() вместо JSON.parse_string(): битый кадр просто
+			# игнорируется, без ошибки движка в логе на каждый мусорный пакет.
+			var json := JSON.new()
+			if json.parse(data) != OK:
+				continue
+			var msg: Variant = json.data
+			# Тип приводим к строке один раз: у мусора type бывает числом или
+			# объектом, а сравнение Variant == String в GDScript падает ошибкой
+			# исполнения и обрывает разбор остальных пакетов кадра.
+			if msg is Dictionary and not ((msg as Dictionary).get("type", "") is String):
+				(msg as Dictionary)["type"] = str((msg as Dictionary).get("type", ""))
 			if msg is Dictionary and msg.get("type") == "state":
-				var st := str(msg.get("state", "idle"))
+				var st := str((msg as Dictionary).get("state", "idle"))
 				_apply_state(st)
-				var raw: Variant = msg.get("words")
+				var raw: Variant = (msg as Dictionary).get("words")
 				if st == "talking" and raw is Array and (raw as Array).size() > 0:
 					_arm_speech(raw as Array)
 			elif msg is Dictionary and msg.get("type") == "command":
@@ -1240,12 +1282,12 @@ func _poll_bridge(delta: float) -> void:
 				_chat_paste_result(msg as Dictionary)
 			elif msg is Dictionary and msg.get("type") == "chat_assistant":
 				_chat_unlock()
-				_chat_append("[b][color=#ff9ed2]Кара:[/color][/b] " + _chat_esc(str(msg.get("text", ""))))
+				_chat_append("[b][color=#ff9ed2]Кара:[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
 			elif msg is Dictionary and msg.get("type") == "chat_note":
-				_chat_append("[color=#8b93a2][i]" + _chat_esc(str(msg.get("text", ""))) + "[/i][/color]")
+				_chat_append("[color=#8b93a2][i]" + _chat_esc(str((msg as Dictionary).get("text", ""))) + "[/i][/color]")
 			elif msg is Dictionary and msg.get("type") == "reminder":
 				_chat_open(false)
-				_chat_append("[b][color=#ffd350]Напоминание:[/color][/b] " + _chat_esc(str(msg.get("text", ""))))
+				_chat_append("[b][color=#ffd350]Напоминание:[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
 		if got_packet:
 			last_packet_ms = Time.get_ticks_msec()
 		# Хартбит: раз в 10 с отправляем ping, чтобы ядро подтверждало жизнь.
@@ -1595,6 +1637,10 @@ func _chat_append(line: String) -> void:
 	if chat_log == null:
 		return
 	chat_log.append_text(line + "\n")
+	# Старые абзацы выкидываем: иначе за долгую сессию лог растёт без предела.
+	var extra := chat_log.get_paragraph_count() - CHAT_MAX_LINES
+	if extra > 0:
+		chat_log.remove_paragraph(0, extra - 1)
 
 func _chat_esc(s: String) -> String:
 	return s.replace("[", "[[")

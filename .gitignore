@@ -4,6 +4,8 @@ history.json
 settings.json
 .welcomed
 core/_kara_probe.png
+# Документ с ключом API в открытом виде: держим вне проекта.
+API.docx
 
 # --- артефакты сборки ---
 dist/

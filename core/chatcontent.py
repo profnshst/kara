@@ -55,12 +55,26 @@ def decode_text(data: bytes) -> str:
 
 
 def image_to_b64(img: Image.Image, max_width: int, quality: int) -> str:
-    if img.width > max_width:
+    if max_width > 0 and img.width > max_width:
         ratio = max_width / img.width
         img = img.resize((max_width, round(img.height * ratio)), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=quality)
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def read_text_head(path: Path) -> bytes:
+    """Первые MAX_TEXT_BYTES байт файла, не читая его целиком в память.
+
+    Раньше здесь был read_bytes()[:MAX_TEXT_BYTES]: перетаскивание
+    многогигабайтного лога тянуло его в память целиком ради 60 КБ среза.
+    Мелкие файлы по-прежнему читаются одним read_bytes (одна операция), а
+    крупные — через поток с ограничением.
+    """
+    if path.stat().st_size > MAX_TEXT_BYTES:
+        with path.open("rb") as fh:
+            return fh.read(MAX_TEXT_BYTES)
+    return path.read_bytes()[:MAX_TEXT_BYTES]
 
 
 def build_attachments(paths) -> tuple:
@@ -74,7 +88,14 @@ def build_attachments(paths) -> tuple:
         if key in seen:
             continue
         seen.add(key)
-        if not p.is_file():
+        try:
+            exists = p.is_file()
+        except OSError as e:
+            # pathlib пробрасывает EACCES из is_file(): недоступный путь не
+            # должен ронять весь список вложений.
+            notes.append("Не смогла открыть файл: %s (%s)" % (p.name, e.__class__.__name__))
+            continue
+        if not exists:
             notes.append("Файл не найден: %s" % p.name)
             continue
         if looks_secret(p):
@@ -88,13 +109,15 @@ def build_attachments(paths) -> tuple:
             try:
                 with Image.open(p) as img:
                     img.load()
-                images.append(image_to_b64(img, VISION_MAX_WIDTH, VISION_JPEG_QUALITY))
+                    # Кодируем, пока файл открыт: закрытый Image работает не во
+                    # всех версиях Pillow.
+                    images.append(image_to_b64(img, VISION_MAX_WIDTH, VISION_JPEG_QUALITY))
             except Exception:
                 notes.append("Не смогла открыть картинку: %s" % p.name)
             continue
         if ext in TEXT_EXTS:
             try:
-                data = p.read_bytes()[:MAX_TEXT_BYTES]
+                data = read_text_head(p)
             except Exception:
                 notes.append("Не смогла прочитать файл: %s" % p.name)
                 continue

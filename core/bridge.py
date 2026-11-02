@@ -11,6 +11,7 @@ KARA_BRIDGE_TOKEN, иначе случайный (secrets.token_urlsafe(32)). Т
 """
 
 import asyncio
+import contextvars
 import hmac
 import json
 import os
@@ -52,10 +53,23 @@ class Bridge:
         self._host = host
         self._port = port
         self._clients: set = set()
-        self._current = None
+        # reply() должен отвечать автору текущего сообщения. Обычная
+        # переменная здесь не годится: два окна, приславшие сообщение
+        # одновременно, перетирали бы её, и ответ уходил не тому (или терялся).
+        # ContextVar изолирован по задаче обработчика соединения.
+        self._reply_to = contextvars.ContextVar("kara_bridge_reply_to", default=None)
         self._token = load_token()
         save_token(self._token)
         self.on_message = None
+
+    @property
+    def _current(self):
+        """Клиент, чьё сообщение обрабатывается прямо сейчас (или None)."""
+        return self._reply_to.get()
+
+    @_current.setter
+    def _current(self, client):
+        self._reply_to.set(client)
 
     async def start(self) -> None:
         async with websockets.serve(self._handler, self._host, self._port):
@@ -120,6 +134,9 @@ class Bridge:
                     await self.send_to(ws, {"type": "pong", "ts": time.time()})
                     continue
                 if self.on_message is None:
+                    # Обработчик ещё не назначен: сообщение не теряем «с
+                    # ошибкой» — соединение живёт, в лог уходит только след.
+                    _log.debug("Сообщение окна пропущено: обработчик не назначен")
                     continue
                 self._current = ws
                 try:

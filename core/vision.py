@@ -45,34 +45,52 @@ class Snapshot:
         self.created = time.monotonic()
 
 
+SCREEN_TITLE = "экран"
+
+
 def _foreground_box():
+    """Область активного окна или None, если снимать надо весь экран.
+
+    None означает «весь экран», поэтому и заголовок тогда — SCREEN_TITLE:
+    окно Kara (её собственный фейс), слишком маленькое окно и отсутствие
+    активного окна дают именно этот случай. Иначе title — имя окна, которое
+    реально попало в снимок.
+    """
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
-        return None, ""
+        return None, SCREEN_TITLE
     length = user32.GetWindowTextLengthW(hwnd)
     buf = ctypes.create_unicode_buffer(length + 1)
     user32.GetWindowTextW(hwnd, buf, length + 1)
     title = buf.value.strip()
     if title.lower() == "kara":
-        return None, title
+        # Активно окно самой Kara — снимаем весь экран, чтобы не снять себя.
+        return None, SCREEN_TITLE
     rect = ctypes.wintypes.RECT()
     res = dwmapi.DwmGetWindowAttribute(
         hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)
     )
     if res != 0:
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return None, title
+            return None, SCREEN_TITLE
     width = rect.right - rect.left
     height = rect.bottom - rect.top
     if width < 80 or height < 80:
-        return None, title
+        # Служебные/всплывающие окна: их область бессмысленна, берём экран.
+        return None, SCREEN_TITLE
     return (rect.left, rect.top, rect.right, rect.bottom), title
 
 
-def image_to_b64(img: Image.Image, max_width: int, quality: int) -> str:
-    if img.width > max_width:
+def _shrink(img: Image.Image, max_width: int) -> Image.Image:
+    """Уменьшает снимок до max_width. max_width <= 0 — «без ограничения»."""
+    if max_width > 0 and img.width > max_width:
         ratio = max_width / img.width
         img = img.resize((max_width, round(img.height * ratio)), Image.Resampling.LANCZOS)
+    return img
+
+
+def image_to_b64(img: Image.Image, max_width: int, quality: int) -> str:
+    img = _shrink(img, max_width)
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=quality)
     data = buf.getvalue()
@@ -85,25 +103,11 @@ def capture(max_width: int, quality: int) -> Snapshot:
         img = ImageGrab.grab(bbox=box, all_screens=True)
     else:
         img = ImageGrab.grab()
-    if img.width > max_width:
-        ratio = max_width / img.width
-        img = img.resize((max_width, round(img.height * ratio)), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.convert("RGB").save(buf, "JPEG", quality=quality)
-    data = buf.getvalue()
-    return Snapshot(
-        base64.b64encode(data).decode("ascii"),
-        title,
-        img.width,
-        img.height,
-        len(data),
-    )
+    return _encode_snapshot(img, max_width, quality, title)
 
 
 def _encode_snapshot(img: Image.Image, max_width: int, quality: int, title: str) -> Snapshot:
-    if img.width > max_width:
-        ratio = max_width / img.width
-        img = img.resize((max_width, round(img.height * ratio)), Image.Resampling.LANCZOS)
+    img = _shrink(img, max_width)
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=quality)
     data = buf.getvalue()
@@ -116,8 +120,18 @@ def _encode_snapshot(img: Image.Image, max_width: int, quality: int, title: str)
     )
 
 
+def _open_clipboard(attempts: int = 3, delay: float = 0.03) -> bool:
+    """Захват буфера с повторами: его часто держит другой процесс."""
+    for attempt in range(attempts):
+        if user32.OpenClipboard(0):
+            return True
+        if attempt < attempts - 1:
+            time.sleep(delay)
+    return False
+
+
 def clipboard_text() -> str:
-    if not user32.OpenClipboard(0):
+    if not _open_clipboard():
         return ""
     try:
         if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
@@ -150,7 +164,9 @@ def grab_clipboard(max_width: int, quality: int) -> Snapshot:
             try:
                 with Image.open(p) as img:
                     img.load()
-                return _encode_snapshot(img, max_width, quality, "картинка из буфера")
+                    # Кодируем, пока файл ещё открыт: закрытый Image корректно
+                    # работает не во всех версиях Pillow.
+                    return _encode_snapshot(img, max_width, quality, "картинка из буфера")
             except Exception:
                 continue
     return None

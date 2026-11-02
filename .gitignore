@@ -1,0 +1,28 @@
+# --- секреты и пользовательские данные ---
+.env
+history.json
+settings.json
+.welcomed
+core/_kara_probe.png
+
+# --- артефакты сборки ---
+dist/
+install/
+installer/stage/
+*.rar
+
+# --- окружение и редактор ---
+.venv/
+.venv*/
+.godot/
+.playwright-mcp/
+__pycache__/
+*.pyc
+*.pyo
+
+# --- логи ---
+*.log
+
+# --- ОС ---
+Thumbs.db
+desktop.ini

@@ -1,0 +1,114 @@
+import json
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+ZVENOAI_API_KEY = os.getenv("ZVENOAI_API_KEY", "")
+ZVENOAI_BASE_URL = os.getenv("ZVENOAI_BASE_URL", "https://api.zveno.ai/v1")
+ZVENOAI_MODEL = os.getenv("ZVENOAI_MODEL", "deepseek/deepseek-chat-v3.1")
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto")
+WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "auto")
+TTS_VOICE = os.getenv("TTS_VOICE", "ru-RU-SvetlanaNeural")
+BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1")
+BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "9876"))
+PTT_KEY = os.getenv("PTT_KEY", "f9")
+SEARCH_MAX_TURNS = int(os.getenv("SEARCH_MAX_TURNS", "2"))
+SEARCH_MODEL = os.getenv("SEARCH_MODEL", "perplexity/sonar")
+SEE_HOTKEY = os.getenv("SEE_HOTKEY", "f10")
+CLIP_HOTKEY = os.getenv("CLIP_HOTKEY", "f8")
+HIDE_HOTKEY = os.getenv("HIDE_HOTKEY", "ctrl+alt+k")
+VISION_TTL = float(os.getenv("VISION_TTL", "120"))
+VISION_MAX_WIDTH = int(os.getenv("VISION_MAX_WIDTH", "1280"))
+VISION_JPEG_QUALITY = int(os.getenv("VISION_JPEG_QUALITY", "80"))
+WELCOME_TEXT = os.getenv(
+    "WELCOME_TEXT",
+    "Привет! Я Кара, твой голосовой ассистент. Зажми F9 и говори — я услышу и отвечу. "
+    "Перетащить меня можно, зажав Ctrl+Alt, там же колесо меняет масштаб, "
+    "а когда я не нужна — я растворяюсь сама. "
+    "Хочешь обсудить, что на экране — нажми F10, я сделаю снимок, и ты спросишь. "
+    "Рада знакомству!",
+)
+
+SETTINGS_PATH = Path(__file__).resolve().parent.parent / "settings.json"
+F_KEYS = tuple("f%d" % i for i in range(1, 13))
+CHAT_KEY_BLOCKED = frozenset("ghmb")
+FIELD_NAMES = {
+    "ptt_key": "Голос",
+    "see_hotkey": "Экран",
+    "clip_hotkey": "Буфер",
+    "chat_key": "Диалог",
+    "tts_volume": "Громкость",
+}
+DEFAULTS = {
+    "ptt_key": PTT_KEY,
+    "see_hotkey": SEE_HOTKEY,
+    "clip_hotkey": CLIP_HOTKEY,
+    "chat_key": "c",
+    "tts_volume": 0.8,
+}
+
+
+def apply_settings(patch, base=None):
+    """Сливает патч с текущими настройками; возвращает (настройки, ошибки)."""
+    s = dict(base if base is not None else DEFAULTS)
+    errors = {}
+    if not isinstance(patch, dict):
+        return s, {"_": "Настройки должны быть объектом"}
+    for field, raw in patch.items():
+        if field not in DEFAULTS:
+            continue
+        if field in ("ptt_key", "see_hotkey", "clip_hotkey"):
+            v = str(raw).strip().lower()
+            if v in F_KEYS:
+                s[field] = v
+            else:
+                errors[field] = "%s: клавиша F1–F12" % FIELD_NAMES[field]
+        elif field == "chat_key":
+            v = str(raw).strip().lower()
+            if len(v) == 1 and v.isascii() and v.isalpha():
+                if v in CHAT_KEY_BLOCKED:
+                    errors[field] = "%s: буква занята аватаром (G, H, M, B)" % FIELD_NAMES[field]
+                else:
+                    s[field] = v
+            else:
+                errors[field] = "%s: одна латинская буква" % FIELD_NAMES[field]
+        elif field == "tts_volume":
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                errors[field] = "%s: число от 0 до 1" % FIELD_NAMES[field]
+            else:
+                if 0.0 <= v <= 1.0:
+                    s[field] = round(v, 2)
+                else:
+                    errors[field] = "%s: число от 0 до 1" % FIELD_NAMES[field]
+    seen = {}
+    for field in ("ptt_key", "see_hotkey", "clip_hotkey"):
+        seen.setdefault(s[field], []).append(field)
+    for fields in seen.values():
+        if len(fields) > 1:
+            for field in fields:
+                errors[field] = "%s: клавиша занята другой функцией" % FIELD_NAMES[field]
+                s[field] = (base if base is not None else DEFAULTS)[field]
+    return s, errors
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return s
+    if isinstance(data, dict):
+        s, _ = apply_settings(data, s)
+    return s
+
+
+def save_settings(s):
+    SETTINGS_PATH.write_text(
+        json.dumps(s, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )

@@ -1,0 +1,28 @@
+config_version=5
+
+[application]
+
+config/name="Kara"
+run/main_scene="res://preview/preview.tscn"
+config/icon="res://assets/icon/kara_icon.png"
+config/features=PackedStringArray("4.7", "Forward Plus")
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/godot_mcp/plugin.cfg")
+
+[display]
+
+window/per_pixel_transparency/allowed=true
+window/size/viewport_width=900
+window/size/viewport_height=1100
+window/size/borderless=true
+window/size/always_on_top=true
+window/size/transparent=true
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+viewport/transparent_background=true
+environment/defaults/default_clear_color=Color(0, 0, 0, 0)

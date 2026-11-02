@@ -1,0 +1,257 @@
+import asyncio
+from pathlib import Path
+
+from openai import OpenAI
+
+from .config import ZVENOAI_API_KEY, ZVENOAI_BASE_URL, ZVENOAI_MODEL
+
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+
+
+def read_key() -> str:
+    try:
+        for line in ENV_PATH.read_text(encoding="utf-8").splitlines():
+            if line.strip().startswith("ZVENOAI_API_KEY="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ZVENOAI_API_KEY
+
+
+def save_key(key: str, env_path: Path = ENV_PATH) -> None:
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    out = []
+    found = False
+    for line in lines:
+        if line.strip().startswith("ZVENOAI_API_KEY="):
+            out.append("ZVENOAI_API_KEY=" + key)
+            found = True
+        else:
+            out.append(line)
+    if not found:
+        out.append("ZVENOAI_API_KEY=" + key)
+    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def _validate_sync(key: str) -> tuple[bool, str]:
+    try:
+        client = OpenAI(api_key=key, base_url=ZVENOAI_BASE_URL)
+        client.chat.completions.create(
+            model=ZVENOAI_MODEL,
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=5,
+        )
+        return True, ""
+    except Exception as e:
+        return False, str(e)[:300]
+
+
+async def validate_key(loop, key: str) -> tuple[bool, str]:
+    return await loop.run_in_executor(None, _validate_sync, key)
+
+
+def _dialog() -> str:
+    try:
+        import tkinter as tk
+
+        result = {"key": ""}
+
+        def confirm() -> None:
+            result["key"] = entry.get().strip()
+            root.destroy()
+
+        root = tk.Tk()
+        root.title("Кара — API-ключ ZvenoAI")
+        root.geometry("560x150")
+        root.attributes("-topmost", True)
+        tk.Label(root, text="Вставь свой ключ с zveno.ai (начинается с sk-):", anchor="w").pack(
+            fill="x", padx=14, pady=(14, 6)
+        )
+        entry = tk.Entry(root)
+        entry.pack(fill="x", padx=14)
+        entry.focus_set()
+        row = tk.Frame(root)
+        row.pack(fill="x", padx=14, pady=12)
+        tk.Button(row, text="Сохранить и проверить", command=confirm).pack(side="left")
+        tk.Button(row, text="Отмена", command=root.destroy).pack(side="left", padx=(8, 0))
+        root.protocol("WM_DELETE_WINDOW", root.destroy)
+        root.mainloop()
+        return result["key"]
+    except Exception:
+        return _dialog_win32()
+
+
+_DIALOG_WNDPROC = None
+_DIALOG_STATE = {}
+
+
+def _dialog_win32() -> str:
+    global _DIALOG_WNDPROC
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    state = _DIALOG_STATE
+    state["key"] = ""
+    state["edit"] = None
+
+    WNDPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    )
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", ctypes.c_void_p),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+        ]
+
+    if _DIALOG_WNDPROC is None:
+        def _wndproc(hwnd, msg, wparam, lparam):
+            if msg == 0x0002:
+                user32.PostQuitMessage(0)
+                return 0
+            if msg == 0x0111:
+                cid = wparam & 0xFFFF
+                if cid == 1 and state["edit"]:
+                    n = user32.GetWindowTextLengthW(state["edit"])
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    user32.GetWindowTextW(state["edit"], buf, n + 1)
+                    state["key"] = buf.value.strip()
+                    user32.DestroyWindow(hwnd)
+                elif cid == 2:
+                    user32.DestroyWindow(hwnd)
+                return 0
+            if msg == 0x0010:
+                user32.DestroyWindow(hwnd)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        _DIALOG_WNDPROC = WNDPROC(_wndproc)
+
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        ctypes.c_void_p,
+        wintypes.HINSTANCE,
+        ctypes.c_void_p,
+    ]
+    user32.GetDlgItem.restype = wintypes.HWND
+    user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.IsDialogMessageW.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.MSG)]
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.LoadCursorW.restype = ctypes.c_void_p
+
+    hinstance = kernel32.GetModuleHandleW(None)
+    wc = WNDCLASSW()
+    wc.style = 0x0003
+    wc.lpfnWndProc = _DIALOG_WNDPROC
+    wc.hInstance = hinstance
+    wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))
+    wc.hbrBackground = user32.GetSysColorBrush(15)
+    wc.lpszClassName = "KaraKeyDlg"
+    atom = user32.RegisterClassW(ctypes.byref(wc))
+    if not atom and ctypes.get_last_error() != 1410:
+        raise RuntimeError("RegisterClassW failed: " + str(ctypes.get_last_error()))
+
+    title = "Кара — API-ключ ZvenoAI"
+    client_w, client_h = 460, 150
+    rect = wintypes.RECT(0, 0, client_w, client_h)
+    style = 0x00C00000 | 0x00080000 | 0x00020000
+    user32.AdjustWindowRect(ctypes.byref(rect), style, 0)
+    w, h = rect.right - rect.left, rect.bottom - rect.top
+    hwnd = user32.CreateWindowExW(
+        0,
+        "KaraKeyDlg",
+        title,
+        style,
+        (user32.GetSystemMetrics(0) - w) // 2,
+        (user32.GetSystemMetrics(1) - h) // 3,
+        w,
+        h,
+        None,
+        None,
+        hinstance,
+        None,
+    )
+    if not hwnd:
+        raise RuntimeError("CreateWindowExW failed: " + str(ctypes.get_last_error()))
+
+    hfont = gdi32.CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")
+
+    def make_ctrl(cls, text, st, ex, x, y, cw, ch, cid):
+        hc = user32.CreateWindowExW(
+            ex, cls, text, 0x40000000 | 0x10000000 | st, x, y, cw, ch, hwnd,
+            ctypes.c_void_p(cid), hinstance, None,
+        )
+        user32.SendMessageW(hc, 0x0030, hfont, 1)
+        return hc
+
+    make_ctrl("STATIC", "Вставь свой ключ с zveno.ai (начинается с sk-):", 0, 0, 16, 18, client_w - 32, 20, 0)
+    edit_h = make_ctrl("EDIT", "", 0x00800000 | 0x00010000 | 0x0080, 0x200, 16, 46, client_w - 32, 24, 200)
+    make_ctrl("BUTTON", "Сохранить", 0x00000001 | 0x00010000 | 0x00020000, 0, client_w - 144, 104, 128, 30, 1)
+    make_ctrl("BUTTON", "Отмена", 0x00010000, 0, client_w - 280, 104, 128, 30, 2)
+    state["edit"] = edit_h
+
+    user32.ShowWindow(hwnd, 5)
+    user32.SetForegroundWindow(hwnd)
+    user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0043)
+    user32.SetFocus(edit_h)
+
+    msg = wintypes.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if not user32.IsDialogMessageW(hwnd, ctypes.byref(msg)):
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+    return state["key"]
+
+
+def _alert(text: str) -> None:
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showinfo("Кара — API-ключ", text, parent=root)
+        root.destroy()
+    except Exception:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, text, "Кара — API-ключ", 0x00040040)
+
+
+def prompt_and_apply(kara, loop) -> None:
+    key = _dialog()
+    if not key:
+        return
+    ok, msg = asyncio.run_coroutine_threadsafe(validate_key(loop, key), loop).result(60)
+    if not ok:
+        _alert("Ключ не принят сервером:\n" + msg)
+        return
+    save_key(key)
+    kara.llm.set_key(key)
+    _alert("Ключ сохранён и проверен — можно говорить с Карой.")

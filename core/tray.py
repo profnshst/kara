@@ -1,0 +1,301 @@
+import asyncio
+import base64
+import os
+import subprocess
+import threading
+import winreg
+from pathlib import Path
+
+from .apikey import prompt_and_apply
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APP_NAME = "Kara"
+AUTHOR_EMAIL = "usershst@yandex.ru"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+AUTOSTART_CMD = (
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
+    '-File "' + str(PROJECT_ROOT / "scripts" / "start_kara.ps1") + '"'
+)
+ABOUT_TITLE = "О программе — Кара"
+
+
+def build_about_text(s: dict | None = None) -> str:
+    if s is None:
+        from .config import load_settings
+
+        s = load_settings()
+    ptt = str(s.get("ptt_key", "f9")).upper()
+    see = str(s.get("see_hotkey", "f10")).upper()
+    clip = str(s.get("clip_hotkey", "f8")).upper()
+    chat = str(s.get("chat_key", "c")).upper()
+    return (
+        "Кара — голосовой ассистент в стиле Detroit: Become Human.\n\n"
+        "Аватар-андроид живёт на рабочем столе: слушает голос и отвечает вслух,\n"
+        "смотрит на экран, ищет в интернете, читает файлы, ссылки и буфер обмена,\n"
+        "ставит напоминания и ведёт текстовый диалог.\n\n"
+        "Глобальные клавиши:\n"
+        "  %s (удерживать) — говорить с Карой\n"
+        "  %s — показать экран (снимок приложится к следующему вопросу)\n"
+        "  %s — объяснить то, что скопировано в буфер обмена\n"
+        "  %s — открыть или закрыть окно диалога\n"
+        "  Ctrl+Alt+K — показать или скрыть аватар\n\n"
+        "Меню в трее:\n"
+        "  «Показать» / «Скрыть» — управляют аватаром.\n"
+        "  «Диалог с Карой…» — окно чата: текст, ссылки, картинки и\n"
+        "  текстовые файлы (перетащить или вставить картинку по Ctrl+V).\n"
+        "  Ответы приходят в окно аватара, озвучку можно отключить.\n"
+        "  «Автозапуск» — стартовать Кару вместе с Windows.\n"
+        "  «API-ключ…» — подключение к ZvenoAI.\n"
+        "  «Настройка…» — клавиши и громкость голоса.\n"
+        "  «О программе…» — этот текст.\n\n"
+        "В окне аватара:\n"
+        "  G — андроид-стиль · -/= — бледность · [/] — яркость · M — режим\n"
+        "  H — скрыть · B — подложка · Esc — выход\n"
+        "  Ctrl+Alt+тащить — переместить · Ctrl+Alt+колесо — зум\n\n"
+        "Индикация на груди:\n"
+        "  Синий — ждёт · Бирюзовый — слушает голос\n"
+        "  Оранжевый — думает · Фиолетовый — говорит\n"
+        "  Голубой — смотрит на экран · Салатовый — ищет в интернете\n"
+        "  Красный — ошибка\n\n"
+        "Файлы настроек:\n"
+        "  .env — ключ API, модели, голос\n"
+        "  preview\\settings.cfg — окно, яркость, бледность\n"
+        "  settings.json — клавиши и громкость (редактируется в «Настройке…»)\n\n"
+        "По всем вопросам пишите автору:"
+    ) % (ptt, see, clip, chat)
+
+
+def show_about(s: dict | None = None) -> None:
+    text = build_about_text(s)
+    ps = _ABOUT_PS.replace(
+        "%TEXT%", (text + "\n" + AUTHOR_EMAIL).replace("\n", "\r\n")
+    ).replace("%EMAIL%", AUTHOR_EMAIL)
+    b64 = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+    try:
+        subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                b64,
+            ],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return
+    except Exception:
+        pass
+    import ctypes
+
+    ctypes.windll.user32.MessageBoxW(0, text + "\n" + AUTHOR_EMAIL, ABOUT_TITLE, 0x40)
+
+
+def open_settings(kara, loop) -> None:
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    from .config import apply_settings
+
+    cur = dict(kara.settings)
+    fkeys = [f"F{i}" for i in range(1, 13)]
+    letters = [c.upper() for c in "acdefijklmnopqrstuvwxyz"]
+    rows = [
+        ("Голос (удерживать)", "ptt_key", fkeys),
+        ("Показать экран", "see_hotkey", fkeys),
+        ("Объяснить буфер", "clip_hotkey", fkeys),
+        ("Окно диалога", "chat_key", letters),
+    ]
+
+    root = tk.Tk()
+    root.title("Настройка — Кара")
+    root.attributes("-topmost", True)
+    root.resizable(False, False)
+    frm = ttk.Frame(root, padding=16)
+    frm.grid(row=0, column=0, sticky="nsew")
+
+    vars_ = {}
+    for i, (label, field, values) in enumerate(rows):
+        ttk.Label(frm, text=label + ":").grid(row=i, column=0, sticky="w", pady=4)
+        var = tk.StringVar(value=str(cur.get(field, "")).upper())
+        box = ttk.Combobox(
+            frm, textvariable=var, values=values, state="readonly", width=6
+        )
+        box.grid(row=i, column=1, sticky="e", pady=4)
+        vars_[field] = var
+
+    r = len(rows)
+    ttk.Label(frm, text="Громкость голоса:").grid(
+        row=r, column=0, sticky="w", pady=(10, 4)
+    )
+    vol_var = tk.DoubleVar(
+        value=min(max(float(cur.get("tts_volume", 0.8)), 0.0), 1.0) * 100.0
+    )
+    vol_lbl = ttk.Label(frm, text="%d%%" % round(vol_var.get()))
+    vol_lbl.grid(row=r, column=2, padx=(8, 0))
+
+    def _vol(_v=None) -> None:
+        vol_lbl.configure(text="%d%%" % round(vol_var.get()))
+
+    ttk.Scale(frm, from_=0, to=100, orient="horizontal", variable=vol_var, command=_vol).grid(
+        row=r, column=1, sticky="ew", pady=(10, 4)
+    )
+    frm.columnconfigure(1, weight=1)
+
+    btns = ttk.Frame(frm)
+    btns.grid(row=r + 1, column=0, columnspan=3, pady=(16, 0), sticky="e")
+
+    def save() -> None:
+        patch = {
+            "ptt_key": vars_["ptt_key"].get().lower(),
+            "see_hotkey": vars_["see_hotkey"].get().lower(),
+            "clip_hotkey": vars_["clip_hotkey"].get().lower(),
+            "chat_key": vars_["chat_key"].get().lower(),
+            "tts_volume": round(vol_var.get() / 100.0, 2),
+        }
+        _, errors = apply_settings(patch, kara.settings)
+        if errors:
+            messagebox.showerror("Настройка — Кара", "\n".join(errors.values()), parent=root)
+            return
+        asyncio.run_coroutine_threadsafe(
+            kara.handle_gui({"type": "save_settings", "settings": patch}), loop
+        )
+        root.destroy()
+
+    ttk.Button(btns, text="Сохранить", command=save).pack(side="left", padx=4)
+    ttk.Button(btns, text="Отмена", command=root.destroy).pack(side="left", padx=4)
+    root.mainloop()
+
+
+_ABOUT_PS = r"""
+Add-Type -AssemblyName System.Windows.Forms | Out-Null
+Add-Type -AssemblyName System.Drawing | Out-Null
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'О программе — Кара'
+$form.StartPosition = 'CenterScreen'
+$form.TopMost = $true
+$form.BackColor = [System.Drawing.Color]::FromArgb(247, 247, 249)
+$form.FormBorderStyle = 'FixedDialog'
+$form.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+$link = New-Object System.Windows.Forms.LinkLabel
+$link.Text = '%EMAIL%'
+$link.AutoSize = $false
+$link.Height = 36
+$link.Dock = 'Bottom'
+$link.TextAlign = 'MiddleCenter'
+$link.LinkBehavior = 'AlwaysUnderline'
+$link.LinkColor = [System.Drawing.Color]::FromArgb(10, 88, 202)
+$link.Add_Click({ Start-Process ('mailto:' + $link.Text) })
+$text = New-Object System.Windows.Forms.TextBox
+$text.Multiline = $true
+$text.ReadOnly = $true
+$text.ScrollBars = 'None'
+$text.BorderStyle = 'None'
+$text.WordWrap = $true
+$text.BackColor = $form.BackColor
+$text.Font = $form.Font
+$text.Dock = 'Fill'
+$text.Text = @'
+%TEXT%
+'@
+$text.SelectionStart = 0
+$text.SelectionLength = 0
+$form.Controls.Add($text)
+$form.Controls.Add($link)
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$flags = [System.Windows.Forms.TextFormatFlags]::WordBreak
+$sz = [System.Windows.Forms.TextRenderer]::MeasureText(
+    $text.Text, $text.Font,
+    (New-Object System.Drawing.Size(600, 20000)), $flags
+)
+$h = [int][Math]::Ceiling($sz.Height) + 56
+$maxH = [int]($screen.Height - 80)
+if ($h -gt $maxH) { $h = $maxH; $text.ScrollBars = 'Vertical' }
+$form.ClientSize = New-Object System.Drawing.Size(620, $h)
+$form.Add_Shown({ $form.ActiveControl = $link })
+$form.ShowDialog() | Out-Null
+"""
+
+
+def autostart_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            winreg.QueryValueEx(key, APP_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_autostart(enabled: bool) -> None:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, AUTOSTART_CMD)
+            else:
+                try:
+                    winreg.DeleteValue(key, APP_NAME)
+                except FileNotFoundError:
+                    pass
+    except OSError as e:
+        print("Автозапуск:", e)
+
+
+def start_tray(kara, loop) -> None:
+    import pystray
+    from PIL import Image
+
+    icon_path = PROJECT_ROOT / "assets" / "icon" / "tray_icon.png"
+
+    def send(cmd: str) -> None:
+        asyncio.run_coroutine_threadsafe(
+            kara.bridge.send({"type": "command", "command": cmd}), loop
+        )
+
+    async def shutdown() -> None:
+        await kara.bridge.send({"type": "command", "command": "quit"})
+        await asyncio.sleep(0.7)
+        os._exit(0)
+
+    def do_exit(icon, item) -> None:
+        asyncio.run_coroutine_threadsafe(shutdown(), loop)
+        icon.stop()
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Показать", lambda icon, item: send("show")),
+        pystray.MenuItem("Скрыть", lambda icon, item: send("hide")),
+        pystray.MenuItem("Диалог с Карой…", lambda icon, item: send("chat_open")),
+        pystray.MenuItem(
+            "Автозапуск",
+            lambda icon, item: set_autostart(not autostart_enabled()),
+            checked=lambda item: autostart_enabled(),
+        ),
+        pystray.MenuItem(
+            "API-ключ…",
+            lambda icon, item: threading.Thread(
+                target=prompt_and_apply, args=(kara, loop), daemon=True
+            ).start(),
+        ),
+        pystray.MenuItem(
+            "Настройка…",
+            lambda icon, item: threading.Thread(
+                target=open_settings, args=(kara, loop), daemon=True
+            ).start(),
+        ),
+        pystray.MenuItem(
+            "О программе…",
+            lambda icon, item: threading.Thread(
+                target=show_about, args=(kara.settings,), daemon=True
+            ).start(),
+        ),
+        pystray.MenuItem("Выход", do_exit),
+    )
+    img = Image.open(icon_path).convert("RGBA").resize((64, 64), Image.LANCZOS)
+    img.load()
+    icon = pystray.Icon("Kara", img, "Кара — голосовой ассистент", menu)
+
+    def setup(icon_) -> None:
+        icon_.visible = True
+
+    threading.Thread(target=lambda: icon.run(setup=setup), daemon=True).start()

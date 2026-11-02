@@ -103,3 +103,9 @@ pwsh -File build.ps1 -RefreshPython       # дополнительно обно�
 
 Модель `assets/models/candidates/rocketbox/Female_Adult_01_facial.fbx` — RocketBox,
 лицензия MIT. Плагин `addons/godot_mcp` — сторонний (см. `addons/godot_mcp/LICENSE`).
+
+## История и передача
+
+Что менялось 02.11.2026 (правки по ревью, найденные дефекты, принятые решения, известные
+ограничения и грабли) — в [HANDOFF.md](HANDOFF.md). Правила работы для агента —
+в [AGENTS.md](AGENTS.md).

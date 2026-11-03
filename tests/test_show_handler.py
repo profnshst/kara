@@ -6,6 +6,7 @@
 """
 
 import sys
+import types
 import unittest
 from pathlib import Path
 
@@ -178,6 +179,33 @@ class AutoShowTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara.note_known_urls("текст https://a.example/1", "и https://b.example/2/")
         self.assertIn("https://a.example/1", kara._known_urls)
         self.assertIn("https://b.example/2", kara._known_urls)
+
+
+class KnownSourcesTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Адреса из результатов поиска — подтверждённый источник, из памяти — нет."""
+
+    def make_kara_with_llm(self, search_text=""):
+        kara = make_kara()
+        kara.llm = types.SimpleNamespace(last_search_text=search_text)
+        return kara
+
+    def test_link_from_search_is_verified(self):
+        kara = self.make_kara_with_llm("Смотри https://example.com/news — источник РБК")
+        result = kara.show_in_chat({"links": [{"url": "https://example.com/news"}]})
+        payload = kara.shown[0]
+        self.assertNotIn("note", payload, "адрес из поиска не должен помечаться")
+        self.assertNotIn("не подтверждена", result)
+
+    def test_link_from_memory_is_marked(self):
+        kara = self.make_kara_with_llm("")
+        result = kara.show_in_chat({"links": [{"url": "https://example.com/recalled"}]})
+        self.assertIn("note", kara.shown[0])
+        self.assertIn("не подтверждена", result)
+
+    def test_auto_show_picks_search_links(self):
+        kara = self.make_kara_with_llm("Источник: https://example.com/found")
+        kara._auto_show_answer_links("Подробнее: https://example.com/found")
+        self.assertEqual(len(kara.shown), 1, "ссылка из поиска должна показаться сама")
 
 
 class SpeechInSpeakTests(_kara_testbase.KaraTestCase, unittest.TestCase):

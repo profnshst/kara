@@ -152,6 +152,8 @@ class Llm:
         self.notify = None
         self.reminder_tool = None
         self.show_tool = None
+        # Последний ответ поискового модуля: его адреса — подтверждённый источник.
+        self.last_search_text = ""
         self._load_history()
 
     def _load_history(self) -> None:
@@ -331,6 +333,9 @@ class Llm:
                 stream=False,
             )
             out = (resp.choices[0].message.content or "").strip()
+            # Текст поиска сохраняем: адреса оттуда считаются подтверждёнными
+            # источниками (см. Kara.show_in_chat), в отличие от памяти модели.
+            self.last_search_text = out
             return out or "Поиск не дал результатов."
         except Exception as e:
             _log.warning("Ошибка поиска: %s", e)

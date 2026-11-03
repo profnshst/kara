@@ -146,6 +146,18 @@ class Kara:
             for url in find_urls(text or ""):
                 self._known_urls.add(url.rstrip("/"))
 
+    def _known_sources(self) -> set:
+        """Адреса, считающиеся подтверждёнными: разговор + результаты поиска.
+
+        Поиск идёт внутри хода (инструмент web_search), поэтому к моменту вызова
+        show_in_chat его текст уже есть в llm.last_search_text.
+        """
+        llm = getattr(self, "llm", None)
+        search_text = getattr(llm, "last_search_text", "") or ""
+        if search_text:
+            self.note_known_urls(search_text)
+        return self._known_urls
+
     def show_in_chat(self, args: dict) -> str:
         """Инструмент show_in_chat: показывает текст и ссылки в окне диалога.
 
@@ -156,6 +168,7 @@ class Kara:
             return "Не поняла аргументы показа."
         title = _clean_field(args.get("title"), SHOW_MAX_TITLE)
         text = _clean_field(args.get("text"), SHOW_MAX_TEXT)
+        self._known_sources()
         links, unverified = self._collect_links(args.get("links"))
         if not (title or text or links):
             return "Показывать нечего: нет ни текста, ни ссылок."
@@ -235,6 +248,7 @@ class Kara:
         инструментом — показываем сами, чтобы ссылка не потерялась в речи."""
         if not answer:
             return
+        self._known_sources()
         fresh = []
         for url in find_urls(answer):
             key = url.rstrip("/")

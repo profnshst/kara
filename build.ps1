@@ -117,6 +117,9 @@ $tkSources = @(
 )
 foreach ($item in $tkSources) {
   if (-not (Test-Path -LiteralPath $item.From)) { throw "Нет исходника tkinter: $($item.From)" }
+  # Копируем «начисто»: Copy-Item каталога в существующий каталог вкладывает его
+  # внутрь (Lib\tkinter\tkinter), и при повторных сборках вложенность растёт.
+  if (Test-Path -LiteralPath $item.To) { Remove-Item -LiteralPath $item.To -Recurse -Force }
   Copy-Item -LiteralPath $item.From -Destination $item.To -Recurse -Force
 }
 foreach ($dll in '_tkinter.pyd', 'tcl86t.dll', 'tk86t.dll', 'zlib1.dll') {

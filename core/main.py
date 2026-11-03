@@ -164,6 +164,12 @@ class Kara:
             payload["note"] = "Не подтверждено источниками: %d" % unverified
         self._mark_shown(payload)
         self._schedule_show(payload)
+        _log.info(
+            "Показываю в окне: ссылок %d, текста %d символов%s",
+            len(links),
+            len(text),
+            " (часть не подтверждена)" if unverified else "",
+        )
         shown = []
         if links:
             shown.append("%d ссылк(и)" % len(links))

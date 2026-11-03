@@ -1,3 +1,6 @@
+import inspect
+import re
+
 import numpy
 
 from faster_whisper import WhisperModel
@@ -7,6 +10,40 @@ from . import log
 _log = log.get("kara.stt")
 
 _WARMUP = numpy.zeros(16000, dtype="float32")
+
+#: Имя ассистента — «горячее слово» для декодера: faster-whisper подмешивает его
+#: в подсказку, и «Кара» перестаёт распознаваться как «Кари», «Карэ» и подобное.
+HOTWORDS = "Кара"
+
+#: Короткая естественная фраза с именем — второй, более мягкий намёк модели.
+#: Держим её короткой: длинная подсказка иногда «протекает» в текст распознавания.
+NAME_PROMPT = "Кара — голосовой ассистент."
+
+#: Частые ослышки имени. Заменяем только то, что не является падежом «Кары»:
+#: «Каре», «Кару», «Кары», «Карой» — нормальные формы, их не трогаем.
+NAME_TYPOS = r"кари|карэ|карра|каррэ|кэрэ|кэра|караа|кара|kara"
+_NAME_RE = re.compile(r"\b(?:" + NAME_TYPOS + r")\b", re.IGNORECASE)
+
+#: Умеет ли установленная версия faster-whisper подсказывать горячие слова.
+_SUPPORTS_HOTWORDS = "hotwords" in inspect.signature(WhisperModel.transcribe).parameters
+
+
+def fix_name(text: str) -> str:
+    """Приводит ослышки имени к «Кара», сохраняя только регистр «капсом».
+
+    Модель всё равно иногда ошибается (акцент, шум, быстрая речь), поэтому
+    подсказки декодеру дополняются детерминированной правкой: «Кари, послушай»
+    → «Кара, послушай». Имя собственное пишем с большой буквы (в том числе если
+    распозналось строчными). Падежи («Каре», «Кару», «Кары») не трогаем — это
+    нормальные формы имени, и модель языка понимает их правильно.
+    """
+    if not text:
+        return text
+
+    def replace(match: "re.Match") -> str:
+        return "КАРА" if match.group(0).isupper() else "Кара"
+
+    return _NAME_RE.sub(replace, text)
 
 
 class Stt:
@@ -36,5 +73,9 @@ class Stt:
             raise RuntimeError("STT не инициализирован")
 
     def transcribe(self, path: str) -> str:
-        segments, _info = self._model.transcribe(path, language="ru", vad_filter=True)
-        return " ".join(s.text.strip() for s in segments).strip()
+        kwargs = {"language": "ru", "vad_filter": True, "initial_prompt": NAME_PROMPT}
+        if _SUPPORTS_HOTWORDS:
+            kwargs["hotwords"] = HOTWORDS
+        segments, _info = self._model.transcribe(path, **kwargs)
+        text = " ".join(s.text.strip() for s in segments).strip()
+        return fix_name(text)

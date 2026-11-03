@@ -39,3 +39,10 @@ WebSocket-мостом (`127.0.0.1:9876`).
 * Адреса нельзя отдавать в `speak()` напрямую — только через `speech_text()`, иначе Кара
   прочитает URL вслух. Ссылки показывает `show_in_chat`, они кликабельны в окне диалога.
 * При добавлении нового типа сообщения правь `CORE_TO_GUI` в `tests/test_protocol.py`.
+* **Звук — только через `core/audio.py`.** Никогда не вызывай `sd.play()`/`sd.stop()`: глобальный
+  `_last_callback` плюс остановка из другого потока дважды уронили ядро (`0xc0000005`).
+  Все операции с потоками PortAudio — под `audio.AUDIO_LOCK`.
+* Если Кара «пропала»: `logs\stderr.log`, `logs\faults.log`, `logs\watchdog.log`, журнал Windows
+  (Application Error) и `%LOCALAPPDATA%\CrashDumps` → `scripts\analyze_crash_dump.py <dmp>`.
+* Перед прогоном тестов убедись, что не висят старые процессы `python -m unittest` — осиротевший
+  прогон блокирует следующие.

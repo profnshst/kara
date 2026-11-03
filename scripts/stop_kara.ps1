@@ -1,4 +1,4 @@
-# Остановка ядра и окна Kara (дерево разработки).
+﻿# Остановка ядра и окна Kara (дерево разработки).
 $ErrorActionPreference = 'SilentlyContinue'
 $root = Split-Path -Parent $PSScriptRoot
 $rootlc = $root.ToLowerInvariant()

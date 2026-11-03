@@ -1,4 +1,4 @@
-# Остановка Kara (установленная копия).
+﻿# Остановка Kara (установленная копия).
 $ErrorActionPreference = 'SilentlyContinue'
 $root = (Split-Path -Parent $PSScriptRoot).ToLowerInvariant()
 

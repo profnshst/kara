@@ -1,5 +1,6 @@
-# Запуск Kara из установленной копии.
+﻿# Запуск Kara из установленной копии.
 # Все пути считаются от расположения скрипта: {app}\scripts\start_kara.ps1
+# Без переносов строк через обратный апостроф: скрипт запускает powershell.exe 5.1.
 $ErrorActionPreference = 'SilentlyContinue'
 $root = Split-Path -Parent $PSScriptRoot
 $rootlc = $root.ToLowerInvariant()
@@ -13,14 +14,34 @@ $tkDir = Join-Path $root 'python\tcl\tk8.6'
 if (Test-Path -LiteralPath $tclDir) { $env:TCL_LIBRARY = $tclDir }
 if (Test-Path -LiteralPath $tkDir) { $env:TK_LIBRARY = $tkDir }
 
-# Логи ядра: stderr обязательно в файл, иначе трейсбек Python (у pythonw нет
-# консоли) теряется, и падение выглядит как «Кара просто пропала».
+# Логи. У pythonw нет консоли, поэтому stderr обязательно в файл: иначе трейсбек
+# Python теряется и падение выглядит как «Кара просто пропала». Окно и сторож тоже
+# получают файлы, чтобы не наследовать чужие дескрипторы вывода.
 $logDir = Join-Path $env:LOCALAPPDATA 'Kara\logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$coreOut = Join-Path $logDir 'stdout.log'
+$coreErr = Join-Path $logDir 'stderr.log'
+$winOut = Join-Path $logDir 'window.out.log'
+$winErr = Join-Path $logDir 'window.err.log'
+
+# Проверка порта через сокет: Get-NetTCPConnection на этой машине занимает ~0.6 с
+# на вызов, из-за чего ожидания в лаунчере растягивались на десятки секунд.
+function Test-KaraPort([int]$Port) {
+  $client = New-Object System.Net.Sockets.TcpClient
+  try {
+    $task = $client.ConnectAsync('127.0.0.1', $Port)
+    if ($task.Wait(250)) { return $client.Connected }
+    return $false
+  } catch {
+    return $false
+  } finally {
+    $client.Dispose()
+  }
+}
 
 & (Join-Path $PSScriptRoot 'stop_kara.ps1')
-foreach ($i in 1..50) {
-  if (-not (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue)) { break }
+foreach ($i in 1..20) {
+  if (-not (Test-KaraPort 9876)) { break }
   Start-Sleep -Milliseconds 200
 }
 
@@ -33,20 +54,23 @@ $pyw = Join-Path $root 'python\pythonw.exe'
 if (-not (Test-Path -LiteralPath $pyw)) { $pyw = Join-Path $root 'python\python.exe' }
 $exe = Join-Path $root 'preview\Kara.exe'
 
-Start-Process -FilePath $pyw -ArgumentList '-u', '-m', 'core.main' -WorkingDirectory $root -WindowStyle Hidden `
-  -RedirectStandardOutput (Join-Path $logDir 'stdout.log') `
-  -RedirectStandardError (Join-Path $logDir 'stderr.log')
-foreach ($i in 1..50) {
-  if (Get-NetTCPConnection -LocalPort 9876 -State Listen -ErrorAction SilentlyContinue) { break }
+Start-Process -FilePath $pyw -ArgumentList '-u', '-m', 'core.main' -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $coreOut -RedirectStandardError $coreErr
+foreach ($i in 1..20) {
+  if (Test-KaraPort 9876) { break }
   Start-Sleep -Milliseconds 200
 }
-Start-Sleep -Seconds 2
-if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) }
+if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -RedirectStandardOutput $winOut -RedirectStandardError $winErr }
 
 # Сторож: если ядро упадёт (нативный крах в C-библиотеке), оно поднимется само,
 # а не оставит окно без ответов. Завершается вместе с окном.
-Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
-  '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-  '-File', (Join-Path $PSScriptRoot 'watchdog_core.ps1'),
-  '-Root', $root, '-Token', $env:KARA_BRIDGE_TOKEN
-)
+#
+# Запускаем через WMI, а не Start-Process: при запуске того же powershell.exe с
+# перенаправлением вывода Start-Process не возвращает управление — лаунчер
+# зависал на этом шаге минутами (проверено), а процесс, созданный через WMI, не
+# наследует наши дескрипторы, поэтому лаунчер завершается сразу.
+$watchdog = Join-Path $PSScriptRoot 'watchdog_core.ps1'
+$watchdogCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $watchdog + '" -Root "' + $root + '" -Token ' + $env:KARA_BRIDGE_TOKEN
+$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $watchdogCmd }
+if ($created.ReturnValue -ne 0) {
+  "сторож не запустился (код $($created.ReturnValue))" | Add-Content -LiteralPath (Join-Path $logDir 'watchdog.err.log') -Encoding UTF8
+}

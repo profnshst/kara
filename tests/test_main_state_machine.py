@@ -288,21 +288,32 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
         # Скриншот не запрашивали — вложение не прикладывается.
 
     async def test_key_debounce_is_ignored_silently(self):
-        self.on_any(self.key_event("f9", "down"))
-        await self.wait_for(lambda: "listening" in self.bridge.states(), "нет listening")
-        await asyncio.sleep(0.01)
-        await self.release()
-        await asyncio.sleep(0.3)
+        # Порог дребезга берём заведомо большим: иначе под нагрузкой пауза между
+        # нажатием и отпусканием успевает превысить 40 мс и тест «плывёт».
+        with mock.patch.object(main_mod, "PTT_DEBOUNCE", 5.0):
+            self.on_any(self.key_event("f9", "down"))
+            await self.wait_for(lambda: "listening" in self.bridge.states(), "нет listening")
+            await asyncio.sleep(0.01)
+            await self.release()
+            await asyncio.sleep(0.3)
         self.assertNotIn("thinking", self.bridge.states(), "дребезг всё-таки ушёл в модель")
         self.assertEqual(self.bridge.notes(), [], "дребезг не должен показывать сообщение")
         self.assertEqual(self.bridge.states()[-1], "idle")
 
+    def test_thresholds_are_expected(self):
+        """Значения порогов фиксируем отдельно от проверок поведения."""
+        self.assertEqual(main_mod.PTT_DEBOUNCE, 0.04)
+        self.assertEqual(main_mod.MIN_HOLD, 0.25)
+
     async def test_short_press_tells_user_instead_of_silence(self):
-        self.on_any(self.key_event("f9", "down"))
-        await self.wait_for(lambda: "listening" in self.bridge.states(), "нет listening")
-        await asyncio.sleep(0.12)
-        await self.release()
-        await self.wait_for(lambda: bool(self.bridge.notes()), "нет сообщения о коротком нажатии")
+        # MIN_HOLD завышаем: любое короткое нажатие должно дать сообщение,
+        # независимо от загрузки машины.
+        with mock.patch.object(main_mod, "MIN_HOLD", 30.0):
+            self.on_any(self.key_event("f9", "down"))
+            await self.wait_for(lambda: "listening" in self.bridge.states(), "нет listening")
+            await asyncio.sleep(0.12)
+            await self.release()
+            await self.wait_for(lambda: bool(self.bridge.notes()), "нет сообщения о коротком нажатии")
         note = self.bridge.notes()[-1]
         self.assertIn("короткое", note.lower())
         self.assertNotIn("thinking", self.bridge.states(), "короткое нажатие ушло в модель")
@@ -376,7 +387,10 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
             lambda: "Ответ Кары" in " ".join(FakeTts.instances[0].said),
             "ход по кнопке мыши не дошёл до озвучки",
         )
-        self.assertEqual(self.bridge.states()[-1], "idle")
+        # Озвучка начинается до отправки talking и заканчивается idle: ждём покой.
+        await self.wait_for(
+            lambda: self.bridge.states()[-1:] == ["idle"], "ход не завершился покоем"
+        )
         self.assertEqual(self.bridge.states()[0], "listening")
 
     async def test_settings_change_applies_mouse_button_immediately(self):

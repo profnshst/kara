@@ -25,6 +25,8 @@ PREVIEW = PROJECT_ROOT / "preview" / "preview.gd"
 CORE_TO_GUI = {
     "state", "command", "settings", "chat_assistant", "chat_note",
     "chat_clipboard_paste_result", "reminder",
+    # Кара сама показывает в окне ссылки и текст (инструмент show_in_chat).
+    "chat_show",
 }
 # Сообщения окна, которые обязано понимать ядро.
 GUI_TO_CORE = {"chat_user", "get_settings", "chat_clipboard_paste"}

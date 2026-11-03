@@ -104,9 +104,11 @@ if ($LASTEXITCODE -ne 0) { throw 'В комплектном Python не хват
 # было: настройки «не открывались»).
 Step "Комплектация tkinter"
 $devPy = Join-Path $root '.venv\Scripts\python.exe'
-$basePrefix = (& $devPy -c "import sysconfig; print(sysconfig.get_config_var('base_prefix') or sysconfig.get_config_var('prefix'))").Trim()
+# Ищем интерпретатор, у которого реально есть Lib\tkinter: у venv sys.prefix
+# указывает на сам venv, а tkinter лежит в базовом Python (sys.base_prefix).
+$basePrefix = (& $devPy -c "import sys, os; cands=[sys.base_prefix, sys.prefix, os.path.dirname(sys.executable), os.path.dirname(os.path.dirname(sys.executable))]; print(next((c for c in cands if c and os.path.isdir(os.path.join(c, 'Lib', 'tkinter'))), ''))").Trim()
 if (-not $basePrefix -or -not (Test-Path -LiteralPath $basePrefix)) {
-  throw "Не найден базовый Python для копирования tkinter (base_prefix='$basePrefix')"
+  throw "Не найден Python с tkinter (base_prefix='$basePrefix'). Установите tkinter или укажите -TkSource"
 }
 $stagePy = Join-Path $stage 'python'
 $tkSources = @(

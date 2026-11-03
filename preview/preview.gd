@@ -193,6 +193,13 @@ var chat_files := PackedStringArray()
 var chat_pending := false
 var chat_placed := false
 var chat_unlock_at := 0
+# Тестовый шов: e2e-сцена подменяет системное открытие ссылки, чтобы прогон
+# не запускал настоящий браузер. В обычной работе пусто → OS.shell_open.
+var shell_open_callable := Callable()
+# Регулярка допустимого адреса: только http/https, регистр не важен.
+var chat_url_re: RegEx
+# Сырой BBCode, попавший в лог чата (хвост длиной до CHAT_RAW_MAX).
+var chat_log_raw := ""
 
 const CHAT_PANEL_BG := Color(0.13, 0.14, 0.18)
 const CHAT_INPUT_BG := Color(0.19, 0.2, 0.25)
@@ -200,6 +207,9 @@ const CHAT_MAX_FILES := 8
 const CHAT_TIMEOUT_MS := 180_000
 # Лог чата живёт всю сессию: без предела RichTextLabel копит абзацы и память.
 const CHAT_MAX_LINES := 400
+# Сырой BBCode лога для проверок разметки: держим только хвост.
+const CHAT_RAW_MAX := 32768
+const CHAT_RAW_KEEP := 16384
 
 func _ready() -> void:
 	# Ограничиваем FPS: анимации плавные, лишняя нагрузка не нужна.
@@ -1285,6 +1295,8 @@ func _poll_bridge(delta: float) -> void:
 				_chat_append("[b][color=#ff9ed2]Кара:[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
 			elif msg is Dictionary and msg.get("type") == "chat_note":
 				_chat_append("[color=#8b93a2][i]" + _chat_esc(str((msg as Dictionary).get("text", ""))) + "[/i][/color]")
+			elif msg is Dictionary and msg.get("type") == "chat_show":
+				_chat_show(msg as Dictionary)
 			elif msg is Dictionary and msg.get("type") == "reminder":
 				_chat_open(false)
 				_chat_append("[b][color=#ffd350]Напоминание:[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
@@ -1449,6 +1461,8 @@ func _build_chat_window() -> void:
 	chat_win.title = "Кара — диалог"
 	chat_win.size = Vector2i(432, 560)
 	chat_win.min_size = Vector2i(360, 420)
+	# Диалог должен быть поверх остальных окон всё время своей жизни.
+	chat_win.always_on_top = true
 	chat_win.visible = false
 	chat_win.files_dropped.connect(_chat_files_dropped)
 	chat_win.window_input.connect(_chat_window_input)
@@ -1466,6 +1480,9 @@ func _build_chat_window() -> void:
 	chat_log.bbcode_enabled = true
 	chat_log.scroll_following = true
 	chat_log.selection_enabled = true
+	# Ссылки видно как ссылки: подчёркивание, а курсор-руку над meta даёт движок.
+	chat_log.meta_underlined = true
+	chat_log.meta_clicked.connect(_chat_meta_clicked)
 	chat_log.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	chat_log.add_theme_font_size_override("normal_font_size", 15)
 	chat_log.add_theme_font_size_override("bold_font_size", 15)
@@ -1546,11 +1563,17 @@ func _chat_paste_result(msg: Dictionary) -> void:
 func _chat_open(grab_focus: bool) -> void:
 	if chat_win == null:
 		_build_chat_window()
+	# Поднимаем поверх остальных окон и при повторном показе.
+	chat_win.always_on_top = true
 	if not chat_win.visible:
 		chat_win.show()
 		if not chat_placed:
 			chat_placed = true
-			var bounds := DisplayServer.screen_get_usable_rect(DisplayServer.window_get_current_screen())
+			# В headless-прогоне экранов нет: без проверки индекса движок ругается.
+			var screen := DisplayServer.window_get_current_screen()
+			var bounds := Rect2i(Vector2i.ZERO, DisplayServer.window_get_size())
+			if screen >= 0 and screen < DisplayServer.get_screen_count():
+				bounds = DisplayServer.screen_get_usable_rect(screen)
 			chat_win.position = Vector2i(
 				bounds.end.x - chat_win.size.x - 24,
 				bounds.position.y + 48
@@ -1636,6 +1659,11 @@ func _chat_refresh_attach() -> void:
 func _chat_append(line: String) -> void:
 	if chat_log == null:
 		return
+	# Сырой BBCode последних строк: RichTextLabel.text его не хранит, а по нему
+	# проверяются разметка ссылок и экранирование (e2e-сцена и глазами в отладке).
+	chat_log_raw += line + "\n"
+	if chat_log_raw.length() > CHAT_RAW_MAX:
+		chat_log_raw = chat_log_raw.right(CHAT_RAW_KEEP)
 	chat_log.append_text(line + "\n")
 	# Старые абзацы выкидываем: иначе за долгую сессию лог растёт без предела.
 	var extra := chat_log.get_paragraph_count() - CHAT_MAX_LINES
@@ -1644,3 +1672,91 @@ func _chat_append(line: String) -> void:
 
 func _chat_esc(s: String) -> String:
 	return s.replace("[", "[[")
+
+func _chat_url_regex() -> RegEx:
+	if chat_url_re == null:
+		chat_url_re = RegEx.new()
+		# Только http/https, регистр не важен, без пробелов и переводов строк.
+		chat_url_re.compile("(?i)^https?://[^\\s]+$")
+	return chat_url_re
+
+func _chat_is_http_url(url: String) -> bool:
+	var u := url.strip_edges()
+	return not u.is_empty() and _chat_url_regex().search(u) != null
+
+func _chat_clean_field(s: String) -> String:
+	# Данные приходят извне: скобки BBCode и переводы строк не должны ломать разметку.
+	return s.replace("[", "").replace("]", "").replace("\r", " ").replace("\n", " ").strip_edges()
+
+func _chat_link_markup(url: String, title: String) -> String:
+	var clean_url := _chat_clean_field(url)
+	var clean_title := _chat_clean_field(title)
+	if clean_title.is_empty():
+		clean_title = clean_url
+	if clean_title.is_empty():
+		return ""
+	if not _chat_is_http_url(clean_url):
+		# Заведомо битый адрес показываем обычным текстом, без тега url.
+		if clean_url.is_empty() or clean_title == clean_url:
+			return _chat_esc(clean_title)
+		return "%s (%s)" % [_chat_esc(clean_title), _chat_esc(clean_url)]
+	return "[url=%s]%s[/url]" % [clean_url, _chat_esc(clean_title)]
+
+func _chat_show(msg: Dictionary) -> void:
+	# Окно показываем сами, но фокус не забираем: пользователь может печатать
+	# в другом приложении. Диалог всегда поверх остальных окон.
+	_chat_open(false)
+	if chat_win != null:
+		chat_win.always_on_top = true
+	# Типы полей проверяем: null/число/объект вместо строки просто игнорируются.
+	var title: Variant = msg.get("title", "")
+	if title is String and not (title as String).strip_edges().is_empty():
+		_chat_append("[b][color=#ffd350]%s[/color][/b]" % _chat_esc((title as String).strip_edges()))
+	var text: Variant = msg.get("text", "")
+	if text is String and not (text as String).strip_edges().is_empty():
+		_chat_append(_chat_esc(text as String))
+	var links: Variant = msg.get("links")
+	if links is Array:
+		for item: Variant in (links as Array):
+			if not (item is Dictionary):
+				continue
+			var d := item as Dictionary
+			var raw_url: Variant = d.get("url", "")
+			# url не строкой (число, массив, объект) — битый элемент, пропускаем.
+			if not (raw_url is String):
+				continue
+			var raw_title: Variant = d.get("title", "")
+			var link_title := raw_title as String if raw_title is String else ""
+			if (raw_url as String).strip_edges().is_empty() and link_title.strip_edges().is_empty():
+				continue
+			_chat_append("• " + _chat_link_markup(raw_url as String, link_title))
+	var note: Variant = msg.get("note", "")
+	if note is String and not (note as String).strip_edges().is_empty():
+		_chat_append("[color=#8b93a2][i]%s[/i][/color]" % _chat_esc((note as String).strip_edges()))
+	_chat_scroll_end()
+
+func _chat_meta_clicked(meta: Variant) -> void:
+	# Адрес берём из meta, а не из видимого текста подписи.
+	var url := str(meta).strip_edges()
+	if _chat_is_http_url(url):
+		_chat_open_external(url)
+		return
+	# file:, javascript:, data:, mailto: и прочие схемы не открываем.
+	push_warning("[chat] ссылка отклонена (разрешены только http/https): " + url)
+	_chat_append("[color=#ff7a7a][i]Ссылка не открыта (разрешены только http/https): %s[/i][/color]" % _chat_esc(url))
+	_chat_scroll_end()
+
+func _chat_open_external(url: String) -> void:
+	if shell_open_callable.is_valid():
+		shell_open_callable.call(url)
+	else:
+		OS.shell_open(url)
+
+func _chat_scroll_end() -> void:
+	if chat_log == null:
+		return
+	chat_log.scroll_following = true
+	# Явная прокрутка: если пользователь листал вверх, одного scroll_following мало.
+	var last_line := chat_log.get_line_count() - 1
+	if last_line > 0:
+		chat_log.scroll_to_line(last_line)

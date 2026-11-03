@@ -441,38 +441,54 @@ class MicTests(KaraTestCase, unittest.TestCase):
 
 class AudioTests(KaraTestCase, unittest.TestCase):
     def test_play_scales_volume_and_blocks(self):
-        data = np.array([0.0, 0.4, -0.8], dtype="float32")
-        seen = {}
+        """Громкость применяется к блокам, которые уходят в свой поток PortAudio.
 
-        def fake_play(payload, samplerate, blocking=False):
-            seen["peak"] = float(np.abs(payload).max())
-            seen["samplerate"] = samplerate
-            seen["blocking"] = blocking
+        Глобальный sd.play() больше не используется: именно его (вместе с
+        sd.stop() из другого потока) общий поток и приводил к падению pythonw.exe
+        с 0xc0000005 — см. tests/test_audio_module.py и HANDOFF §15.
+        """
+        data = np.array([0.0, 0.4, -0.8], dtype="float32")
+        seen = {"chunks": [], "samplerate": None}
+
+        class Stream:
+            def __init__(self, samplerate=None, channels=None, dtype=None):
+                seen["samplerate"] = samplerate
+                seen["channels"] = channels
+                self.started = self.closed = False
+
+            def start(self):
+                self.started = True
+
+            def write(self, chunk):
+                seen["chunks"].append(np.array(chunk))
+
+            def stop(self):
+                pass
+
+            def close(self):
+                self.closed = True
 
         with mock.patch.object(audio.sf, "read", lambda p, dtype=None: (data, 24000)):
-            with mock.patch.object(audio.sd, "play", fake_play):
+            with mock.patch.object(audio.sd, "OutputStream", Stream):
                 audio.play("voice.mp3", 0.5)
-                half = seen["peak"]
+                half = float(max(np.abs(c).max() for c in seen["chunks"]))
+                seen["chunks"].clear()
                 audio.play("voice.mp3", 0.05)
-                low = seen["peak"]
+                low = float(max(np.abs(c).max() for c in seen["chunks"]))
 
         self.assertAlmostEqual(half, 0.4, places=6)
         self.assertAlmostEqual(low, 0.04, places=6)
         self.assertAlmostEqual(low / half, 0.1, places=6)
-        self.assertTrue(seen["blocking"])
         self.assertEqual(seen["samplerate"], 24000)
 
-    def test_stop_calls_sd_stop_and_swallows_errors(self):
+    def test_stop_does_not_touch_sound_device(self):
+        """Остановка — только флаг: PortAudio трогает тот, кто открыл поток."""
         calls = []
         with mock.patch.object(audio.sd, "stop", lambda: calls.append(1)):
-            audio.stop()
-        self.assertEqual(calls, [1])
-
-        def boom():
-            raise RuntimeError("устройство отвалилось")
-
-        with mock.patch.object(audio.sd, "stop", boom):
-            audio.stop()  # barge-in не должен падать из-за звуковой карты
+            with mock.patch.object(audio.sd, "play", lambda *a, **k: calls.append("play")):
+                audio.stop()
+        self.assertEqual(calls, [], "stop() не должен дёргать sd.stop()/sd.play()")
+        self.assertTrue(audio._stop_flag.is_set(), "флаг остановки не поднят")
 
     def test_play_propagates_unreadable_file(self):
         def boom(path, dtype=None):

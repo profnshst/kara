@@ -11,6 +11,7 @@
 import asyncio
 import atexit
 import base64
+import faulthandler
 import os
 import re
 import signal
@@ -80,6 +81,27 @@ _kara_ref = None
 def welcome_marker():
     """Метка «приветствие уже показано» — в каталоге данных, не в проекте."""
     return paths.resolve(".welcomed")
+
+
+#: Держим файл открытым: faulthandler пишет в него при нативном падении.
+_FAULT_FILE = None
+
+
+def enable_faulthandler() -> None:
+    """Пишет стеки Python, если процесс убьёт нативный крах (SIGSEGV/SIGABRT).
+
+    Без этого падение в C-библиотеке (например, в звуковом стеке PortAudio) не
+    оставляет следов: у pythonw.exe нет консоли, а stderr может быть никуда не
+    направлен. Файл faults.log в каталоге логов показывает, какой код выполнялся.
+    """
+    global _FAULT_FILE
+    try:
+        paths.ensure_dirs()
+        _FAULT_FILE = open(paths.LOG_DIR / "faults.log", "a", buffering=1, encoding="utf-8")
+        faulthandler.enable(file=_FAULT_FILE, all_threads=True)
+        _log.debug("faulthandler включён: %s", paths.LOG_DIR / "faults.log")
+    except Exception as e:  # noqa: BLE001 — диагностика не должна мешать работе
+        _log.warning("Не удалось включить faulthandler: %s", e)
 
 
 def startup_maintenance() -> None:
@@ -445,12 +467,17 @@ class Kara:
             spoken = text
         mp3 = None
         try:
+            # Метки вокруг озвучки: если процесс убьёт нативный крах, по логу будет
+            # видно, на каком именно шаге это случилось.
+            _log.debug("Озвучка: синтез %d символов", len(spoken))
             mp3, words = await self.tts.synth_cued(spoken)
             await self.bridge.send(
                 {"type": "state", "state": "talking", "text": spoken, "words": words}
             )
             volume = float(self.settings.get("tts_volume", 0.8))
+            _log.info("Озвучка: воспроизведение %d символов", len(spoken))
             await loop.run_in_executor(None, audio.play, mp3, volume)
+            _log.info("Озвучка: проиграно")
         finally:
             audio.stop()
             if mp3:
@@ -1092,6 +1119,7 @@ def sync_cleanup() -> None:
 
 async def main() -> None:
     log.setup("--verbose" in sys.argv or "-v" in sys.argv)
+    enable_faulthandler()
     startup_maintenance()
     atexit.register(sync_cleanup)
     if "--console" in sys.argv:

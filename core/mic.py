@@ -6,6 +6,7 @@ import sounddevice as sd
 import soundfile as sf
 
 from . import paths
+from .audio import AUDIO_LOCK
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -36,24 +37,29 @@ class Mic:
         if self._stream is not None:
             return
         self._queue = queue.Queue()
-        stream = sd.InputStream(
-            samplerate=self._rate,
-            channels=CHANNELS,
-            dtype="float32",
-            callback=lambda indata, frames, t, status: self._queue.put(indata.copy()),
-        )
-        try:
-            stream.start()
-        except BaseException:
-            # Поток не поднялся (устройство занято/недоступно): нельзя оставлять
-            # его в self._stream. Иначе is_active навсегда врёт, следующий
-            # start() ничего не открывает, и микрофон «залипает» до перезапуска
-            # Кары, а каждая запись выходит пустой (0.00 с).
+        # Жизненный цикл потоков PortAudio сериализован общим замком: иначе
+        # открытие микрофона может пересечься с открытием/закрытием потока
+        # воспроизведения в другом потоке (см. core/audio.py — из-за этого
+        # pythonw.exe падал с 0xc0000005).
+        with AUDIO_LOCK:
+            stream = sd.InputStream(
+                samplerate=self._rate,
+                channels=CHANNELS,
+                dtype="float32",
+                callback=lambda indata, frames, t, status: self._queue.put(indata.copy()),
+            )
             try:
-                stream.close()
-            except Exception:
-                pass
-            raise
+                stream.start()
+            except BaseException:
+                # Поток не поднялся (устройство занято/недоступно): нельзя оставлять
+                # его в self._stream. Иначе is_active навсегда врёт, следующий
+                # start() ничего не открывает, и микрофон «залипает» до перезапуска
+                # Кары, а каждая запись выходит пустой (0.00 с).
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                raise
         self._stream = stream
 
     def stop(self) -> tuple:
@@ -63,10 +69,11 @@ class Mic:
         # Снимаем признак активности ДО остановки: если stop() упадёт, микрофон
         # не останется «активным» навсегда, а следующий start() сработает.
         self._stream = None
-        try:
-            stream.stop()
-        finally:
-            stream.close()
+        with AUDIO_LOCK:
+            try:
+                stream.stop()
+            finally:
+                stream.close()
         chunks = []
         while True:
             try:

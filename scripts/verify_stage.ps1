@@ -42,6 +42,7 @@ $required = @(
   'python\pythonw.exe',
   'scripts\start_kara.ps1',
   'scripts\stop_kara.ps1',
+  'scripts\watchdog_core.ps1',
   'scripts\set_key.py',
   'VERSION',
   'assets\icon\tray_icon.png',

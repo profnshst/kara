@@ -41,6 +41,7 @@ from .config import (
 )
 from .llm import Llm
 from .mic import Mic, remove as remove_wav
+from .mousehook import MousePtt
 from .stt import Stt
 from .tray import start_tray
 from .tts import Tts, remove as remove_mp3
@@ -55,6 +56,14 @@ MIN_HOLD = 0.25
 # Лимит запроса к модели и всего хода целиком (модель + озвучка + проигрывание).
 LLM_TIMEOUT = 75.0
 TURN_TIMEOUT = 150.0
+
+# Сколько ссылок и текста принимаем от инструмента показа (защита от простыней).
+SHOW_MAX_LINKS = 3
+SHOW_MAX_TEXT = 4000
+SHOW_MAX_TITLE = 120
+# Адрес показываем только с http/https — остальные схемы отбрасываем.
+URL_OK_RE = re.compile(r"^https?://[^\s<>\"']+$", re.I)
+URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"')\]]+")
 
 LOOK_SCREEN_RE = re.compile(
     r"(посмотр\w*|взглян\w*|глян\w*|смотри)\s*(на\s+|во\s+)?экран\w*"
@@ -83,14 +92,40 @@ def startup_maintenance() -> None:
         _log.info("Удалено старых временных файлов: %d", removed)
 
 
+def speech_text(text: str) -> str:
+    """Текст для озвучки: адреса заменяются словами.
+
+    Синтез читает «h t t p s двоеточие слэш слэш» — ссылку произносить нельзя,
+    её место в окне диалога.
+    """
+    if not text:
+        return text
+    cleaned = URL_IN_TEXT_RE.sub("ссылка в окне", text)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def _clean_field(value, limit: int) -> str:
+    """Чистит строку от модели: тип, длина, разметка и переводы строк."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = str(value)
+    value = value.replace("[", "(").replace("]", ")")
+    value = re.sub(r"[\r\n\t]+", " ", value)
+    value = re.sub(r"\s{2,}", " ", value).strip()
+    return value[:limit]
+
+
 class Kara:
     def __init__(self):
         self.bridge = Bridge(BRIDGE_HOST, BRIDGE_PORT)
         self.tts = Tts(TTS_VOICE)
         self.llm = Llm()
         self.llm.reminder_tool = self.reminder_tool
+        self.llm.show_tool = self.show_in_chat
         self.stt = None
         self.mic = Mic()
+        self.mouse_ptt = None
         self.pending_shot = None
         self._serve = None
         self._loop = None
@@ -99,13 +134,129 @@ class Kara:
         self._turn = None
         self._closed = False
         self._closing = False
+        # Адреса, которые реально встречались в разговоре: по ним проверяем,
+        # что показанная ссылка не выдумана, и что её уже не показывали.
+        self._known_urls = set()
+        self._shown_urls = set()
         self.settings = load_settings()
+
+    def note_known_urls(self, *texts) -> None:
+        """Запоминает адреса из сообщения пользователя и скачанных страниц."""
+        for text in texts:
+            for url in find_urls(text or ""):
+                self._known_urls.add(url.rstrip("/"))
+
+    def show_in_chat(self, args: dict) -> str:
+        """Инструмент show_in_chat: показывает текст и ссылки в окне диалога.
+
+        Вызывается из потока модели (как reminder_tool), поэтому сама отправка
+        планируется в цикле событий, а не выполняется здесь.
+        """
+        if not isinstance(args, dict):
+            return "Не поняла аргументы показа."
+        title = _clean_field(args.get("title"), SHOW_MAX_TITLE)
+        text = _clean_field(args.get("text"), SHOW_MAX_TEXT)
+        links, unverified = self._collect_links(args.get("links"))
+        if not (title or text or links):
+            return "Показывать нечего: нет ни текста, ни ссылок."
+        payload = {"type": "chat_show", "title": title, "text": text, "links": links}
+        if unverified:
+            payload["note"] = "Не подтверждено источниками: %d" % unverified
+        self._mark_shown(payload)
+        self._schedule_show(payload)
+        shown = []
+        if links:
+            shown.append("%d ссылк(и)" % len(links))
+        if text:
+            shown.append("текст")
+        if title and not shown:
+            shown.append("заголовок")
+        answer = "Показала в окне: %s." % ", ".join(shown)
+        if unverified:
+            answer += " Часть ссылок не подтверждена источниками — скажи об этом словами."
+        return answer
+
+    def _collect_links(self, raw) -> tuple:
+        """Проверяет ссылки от модели: схема, дубли, лимит, известность."""
+        links = []
+        unverified = 0
+        if not isinstance(raw, list):
+            return links, unverified
+        seen = set()
+        for item in raw:
+            if len(links) >= SHOW_MAX_LINKS:
+                break
+            if isinstance(item, dict):
+                url = item.get("url")
+                title = item.get("title")
+            elif isinstance(item, str):
+                url, title = item, ""
+            else:
+                continue
+            url = _clean_field(url, 500)
+            if not URL_OK_RE.match(url):
+                _log.info("Ссылка с недопустимой схемой отклонена: %s", url[:60])
+                continue
+            key = url.rstrip("/")
+            if key in seen:
+                continue
+            seen.add(key)
+            entry = {"url": url, "title": _clean_field(title, SHOW_MAX_TITLE) or url}
+            if key not in self._known_urls:
+                unverified += 1
+            links.append(entry)
+        return links, unverified
+
+    def _mark_shown(self, payload: dict) -> None:
+        """Помечает адреса показанными — чтобы не показать их второй раз."""
+        for link in payload.get("links", []):
+            url = link.get("url")
+            if isinstance(url, str) and url:
+                self._shown_urls.add(url.rstrip("/"))
+
+    def _schedule_show(self, payload: dict) -> None:
+        """Отправляет блок в окно из любого потока."""
+        loop = self._loop
+        if loop is None:
+            _log.debug("Показ в окне пропущен: цикл событий не готов")
+            return
+        loop.call_soon_threadsafe(
+            lambda: asyncio.ensure_future(self._send(payload))
+        )
+
+    def _auto_show_answer_links(self, answer: str) -> None:
+        """Страховка: если в ответе есть известные адреса, а модель не показала их
+        инструментом — показываем сами, чтобы ссылка не потерялась в речи."""
+        if not answer:
+            return
+        fresh = []
+        for url in find_urls(answer):
+            key = url.rstrip("/")
+            if key in self._known_urls and key not in self._shown_urls:
+                fresh.append({"url": url, "title": url})
+        if not fresh:
+            return
+        fresh = fresh[:SHOW_MAX_LINKS]
+        payload = {"type": "chat_show", "title": "Ссылки", "text": "", "links": fresh}
+        self._mark_shown(payload)
+        self._schedule_show(payload)
+        _log.info("Ссылки из ответа показаны в окне: %d", len(fresh))
 
     async def start(self) -> None:
         self._serve = asyncio.create_task(self.bridge.start())
         await asyncio.sleep(0.3)
         if self._serve.done():
-            self._serve.result()
+            error = self._serve.exception()
+            if isinstance(error, OSError):
+                # Порт занят: почти всегда это второй экземпляр Кары.
+                _log.error(
+                    "Порт %s занят — похоже, Кара уже запущена. "
+                    "Второй экземпляр не нужен: закройте прежний или укажите другой BRIDGE_PORT.",
+                    BRIDGE_PORT,
+                )
+                raise SystemExit(1)
+            if error is not None:
+                raise error
         await self._idle()
 
     async def stop(self) -> None:
@@ -133,6 +284,7 @@ class Kara:
             return
         self._closed = True
         self._closing = True
+        self._stop_mouse_ptt()
         try:
             audio.stop()
         except Exception:
@@ -152,12 +304,24 @@ class Kara:
         await self.stop()
         _log.info("Кара остановлена")
 
+    def _stop_mouse_ptt(self) -> None:
+        """Снимает хук мыши, если он был поставлен."""
+        if self.mouse_ptt is None:
+            return
+        try:
+            self.mouse_ptt.stop()
+        except Exception as e:
+            _log.warning("Не удалось снять хук мыши: %s", e)
+        finally:
+            self.mouse_ptt = None
+
     def cleanup_sync(self) -> None:
         """Аварийная очистка без цикла событий (atexit, падение ядра)."""
         if self._closed:
             return
         self._closed = True
         self._closing = True
+        self._stop_mouse_ptt()
         try:
             audio.stop()
         except Exception:
@@ -222,6 +386,7 @@ class Kara:
         """Голосовой ход: вопрос → ответ → озвучка. Всегда возвращает покой."""
         shot = self.pending_shot
         self.pending_shot = None
+        self.note_known_urls(text)
         try:
             if shot is not None and time.monotonic() - shot.created > VISION_TTL:
                 _log.info("Скриншот устарел — не прикладываю")
@@ -231,6 +396,7 @@ class Kara:
             await self.bridge.send({"type": "state", "state": "thinking"})
             answer = await self.ask_llm(text, shot.b64 if shot is not None else None)
             _log.info("Ответ получен: %s", log.content(answer))
+            self._auto_show_answer_links(answer)
             try:
                 await self.speak(answer)
             except Exception as e:
@@ -253,11 +419,15 @@ class Kara:
     async def speak(self, text: str) -> None:
         """Озвучивает текст; всегда глушит звук, чистит mp3 и гасит состояние."""
         loop = asyncio.get_running_loop()
+        # Адреса в голос не читаем: они должны попасть в окно (см. show_in_chat).
+        spoken = speech_text(text)
+        if not spoken:
+            spoken = text
         mp3 = None
         try:
-            mp3, words = await self.tts.synth_cued(text)
+            mp3, words = await self.tts.synth_cued(spoken)
             await self.bridge.send(
-                {"type": "state", "state": "talking", "text": text, "words": words}
+                {"type": "state", "state": "talking", "text": spoken, "words": words}
             )
             volume = float(self.settings.get("tts_volume", 0.8))
             await loop.run_in_executor(None, audio.play, mp3, volume)
@@ -342,6 +512,9 @@ class Kara:
                     see=self.settings["see_hotkey"],
                     clip=self.settings["clip_hotkey"],
                 )
+            if self.mouse_ptt is not None:
+                # Новый номер кнопки мыши применяется сразу, без перезапуска.
+                self.mouse_ptt.set_button(int(self.settings.get("ptt_mouse", 0) or 0))
             await self.bridge.send(
                 {"type": "settings", "settings": self.settings, "errors": errors}
             )
@@ -355,6 +528,7 @@ class Kara:
         text = str(payload.get("text") or "").strip()
         files = [p for p in (payload.get("files") or []) if isinstance(p, str)]
         voice = bool(payload.get("voice", True))
+        self.note_known_urls(text)
         try:
             await self.bridge.send({"type": "state", "state": "thinking"})
             texts, images, notes = await loop.run_in_executor(
@@ -366,6 +540,9 @@ class Kara:
             for url in find_urls(text)[:2]:
                 page = await loop.run_in_executor(None, fetch_text, url)
                 pages.append("Содержимое страницы %s:\n%s" % (url, page))
+                # Адреса со страницы считаются «виденными»: если модель сошлётся
+                # на них, это не выдумка.
+                self.note_known_urls(page)
                 _log.info("Открыла ссылку: %s", url)
             if LOOK_SCREEN_RE.search(text.lower()):
                 try:
@@ -394,6 +571,7 @@ class Kara:
                 text, None, images, "\n\n".join(texts + pages) or None
             )
             _log.info("Ответ получен: %s", log.content(answer))
+            self._auto_show_answer_links(answer)
             await self.bridge.send({"type": "chat_assistant", "text": answer})
             if voice:
                 try:
@@ -597,6 +775,29 @@ async def hotkey_mode() -> None:
     clip_state = {"t": 0.0}
     keyboard.hook(on_any)
 
+    # Микрофон кнопкой мыши (4/5): тот же путь событий, что и у F9 — включая
+    # антидребезг, короткое нажатие и перебивание. Кнопка 0 = выключено.
+    # Хук создаём всегда (даже при выключенной кнопке): тогда включение в
+    # настройках начинает работать сразу, без перезапуска ядра.
+    mouse_button = int(kara.settings.get("ptt_mouse", 0) or 0)
+    if MousePtt.available():
+        try:
+            kara.mouse_ptt = MousePtt(
+                on_press=lambda: loop.call_soon_threadsafe(events.put_nowait, "press"),
+                on_release=lambda: loop.call_soon_threadsafe(events.put_nowait, "release"),
+            )
+            kara.mouse_ptt.start()
+            kara.mouse_ptt.set_button(mouse_button)
+            if kara.mouse_ptt.button:
+                _log.info("Микрофон по кнопке мыши %d включён", kara.mouse_ptt.button)
+        except Exception as e:
+            kara.mouse_ptt = None
+            _log.warning("Не удалось включить микрофон по кнопке мыши: %s", e)
+    else:
+        kara.mouse_ptt = None
+        if mouse_button:
+            _log.warning("Кнопки мыши недоступны в этой системе — микрофон остаётся на клавише")
+
     def on_llm(kind: str) -> None:
         loop.call_soon_threadsafe(events.put_nowait, "llm_" + kind)
 
@@ -659,17 +860,21 @@ async def hotkey_mode() -> None:
         start_tray(kara, loop)
     except Exception as e:
         _log.warning("Трей недоступен: %s", e)
+    mouse_hint = ""
+    if kara.mouse_ptt is not None and kara.mouse_ptt.button:
+        mouse_hint = " Кнопка мыши %d — то же самое." % kara.mouse_ptt.button
     _log.info(
         "Кара core запущен (мост %s:%s). Держи %s и говори, отпусти — Кара ответит. "
         "%s — показать экран, %s — объяснить буфер. Клавиша %s открывает диалог, "
-        "когда окно Кары активно (глобально — пункт трея «Диалог с Карой…»). "
-        "Ctrl+C — выход.",
+        "когда окно Кары активно (глобально — пункт трея «Диалог с Карой…»)."
+        "%s Ctrl+C — выход.",
         BRIDGE_HOST,
         BRIDGE_PORT,
         kara.settings["ptt_key"].upper(),
         kara.settings["see_hotkey"].upper(),
         kara.settings["clip_hotkey"].upper(),
         kara.settings["chat_key"].upper(),
+        mouse_hint,
     )
 
     recording = False

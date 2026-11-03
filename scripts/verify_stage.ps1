@@ -51,6 +51,19 @@ foreach ($rel in $required) {
   if (-not (Test-Path -LiteralPath (Join-Path $stage $rel))) { $problems += "нет обязательного файла: $rel" }
 }
 
+# 3.5. tkinter: без него в установленной сборке молча не открывались
+# «Настройка…» и «API-ключ…» (embeddable-сборка Python идёт без него).
+$stagePy = Join-Path $stage 'python\python.exe'
+foreach ($rel in 'python\Lib\tkinter\__init__.py', 'python\tcl\tcl8.6', 'python\_tkinter.pyd') {
+  if (-not (Test-Path -LiteralPath (Join-Path $stage $rel))) { $problems += "нет файла tkinter: $rel" }
+}
+if (Test-Path -LiteralPath $stagePy) {
+  & $stagePy -c "import tkinter" 2>$null
+  if ($LASTEXITCODE -ne 0) { $problems += 'tkinter не импортируется в комплектном Python — диалоги настроек не откроются' }
+  & $stagePy -c "import _tkinter" 2>$null
+  if ($LASTEXITCODE -ne 0) { $problems += '_tkinter не импортируется в комплектном Python' }
+}
+
 # 4. Версия стенда = версия проекта
 $vSrc = (Get-Content (Join-Path $root 'VERSION') -Raw).Trim()
 $vStageFile = Join-Path $stage 'VERSION'

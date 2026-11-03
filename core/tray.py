@@ -38,6 +38,12 @@ def build_about_text(s: dict | None = None) -> str:
     see = str(s.get("see_hotkey", "f10")).upper()
     clip = str(s.get("clip_hotkey", "f8")).upper()
     chat = str(s.get("chat_key", "c")).upper()
+    from .config import MOUSE_PTT_LABELS
+
+    try:
+        mouse = MOUSE_PTT_LABELS.get(int(s.get("ptt_mouse", 0) or 0), MOUSE_PTT_LABELS[0])
+    except (TypeError, ValueError):
+        mouse = MOUSE_PTT_LABELS[0]
     return (
         "Кара, версия %s — голосовой ассистент в стиле Detroit: Become Human.\n\n"
         "Аватар-андроид живёт на рабочем столе: слушает голос и отвечает вслух,\n"
@@ -47,7 +53,8 @@ def build_about_text(s: dict | None = None) -> str:
         "  %s (удерживать) — говорить с Карой\n"
         "  %s — показать экран (снимок приложится к следующему вопросу)\n"
         "  %s — объяснить то, что скопировано в буфер обмена\n"
-        "  Ctrl+Alt+K — показать или скрыть аватар\n\n"
+        "  Ctrl+Alt+K — показать или скрыть аватар\n"
+        "  Микрофон мышью: %s (настраивается в «Настройке…»)\n\n"
         "Клавиша диалога (%s) работает, только когда окно Кары активно —\n"
         "чтобы не перехватывать набор текста в других приложениях.\n\n"
         "Меню в трее:\n"
@@ -55,11 +62,13 @@ def build_about_text(s: dict | None = None) -> str:
         "  «Диалог с Карой…» — открыть окно чата в любой момент (глобально).\n"
         "  В окне чата: текст, ссылки, картинки и текстовые файлы\n"
         "  (перетащить или вставить картинку по Ctrl+V).\n"
+        "  Кара сама открывает это окно, когда хочет показать ссылки\n"
+        "  или длинный текст: адреса в окне кликабельны.\n"
         "  Ответы приходят в окно аватара, озвучку можно отключить.\n"
         "  «Очистить историю» — Кара забывает предыдущий диалог.\n"
         "  «Автозапуск» — стартовать Кару вместе с Windows.\n"
         "  «API-ключ…» — подключение к ZvenoAI.\n"
-        "  «Настройка…» — клавиши и громкость голоса.\n"
+        "  «Настройка…» — клавиши, кнопка мыши для микрофона и громкость.\n"
         "  «О программе…» — этот текст.\n\n"
         "В окне аватара:\n"
         "  G — андроид-стиль · -/= — бледность · [/] — яркость · M — режим\n"
@@ -76,7 +85,7 @@ def build_about_text(s: dict | None = None) -> str:
         "  settings.json — клавиши и громкость (редактируется в «Настройке…»)\n"
         "  история диалога и логи — в каталоге данных пользователя\n\n"
         "По всем вопросам пишите автору:"
-    ) % (VERSION, ptt, see, clip, chat)
+    ) % (VERSION, ptt, see, clip, mouse, chat)
 
 
 def show_about(s: dict | None = None) -> None:
@@ -107,20 +116,62 @@ def show_about(s: dict | None = None) -> None:
     ctypes.windll.user32.MessageBoxW(0, text + "\n" + AUTHOR_EMAIL, ABOUT_TITLE, 0x40)
 
 
-def open_settings(kara, loop) -> None:
-    import tkinter as tk
-    from tkinter import messagebox, ttk
+def _message_box(title: str, text: str) -> None:
+    """Сообщение пользователю средствами Win32 — работает и без tkinter."""
+    try:
+        import ctypes
 
-    from .config import apply_settings
+        ctypes.windll.user32.MessageBoxW(0, text, title, 0x00040030)  # TOPMOST|WARNING
+    except Exception:
+        _log.warning("Не удалось показать сообщение «%s»: %s", title, text)
+
+
+def _settings_unavailable(error) -> None:
+    _log.warning("Окно настроек недоступно: %s", error)
+    _message_box(
+        "Настройка — Кара",
+        "Не удалось открыть окно настроек: в этой сборке нет tkinter.\n"
+        "Клавиши и громкость можно задать в settings.json (каталог данных Kara).\n\n"
+        "Техническая причина: %s" % error,
+    )
+
+
+def _run_guarded(name: str, func, *args) -> None:
+    """Выполняет обработчик меню в потоке, но не глотает ошибки молча.
+
+    Раньше исключение в потоке (например отсутствие tkinter) означало, что пункт
+    меню просто ничего не делает — со стороны это выглядело как «не открывается».
+    """
+    def runner() -> None:
+        try:
+            func(*args)
+        except Exception as e:  # noqa: BLE001 — нужен любой сбой пункта меню
+            _log.exception("Пункт меню «%s» завершился ошибкой", name)
+            _message_box("Кара — %s" % name, "Не получилось выполнить: %s" % e)
+
+    threading.Thread(target=runner, daemon=True).start()
+
+
+def open_settings(kara, loop) -> None:
+    try:
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+    except Exception as e:  # noqa: BLE001 — tkinter может отсутствовать в сборке
+        _settings_unavailable(e)
+        return
+
+    from .config import MOUSE_PTT_LABELS, MOUSE_PTT_VALUES, apply_settings
 
     cur = dict(kara.settings)
     fkeys = [f"F{i}" for i in range(1, 13)]
     letters = [c.upper() for c in "acdefijklmnopqrstuvwxyz"]
+    mouse_labels = [MOUSE_PTT_LABELS[4], MOUSE_PTT_LABELS[5], MOUSE_PTT_LABELS[0]]
     rows = [
         ("Голос (удерживать)", "ptt_key", fkeys),
         ("Показать экран", "see_hotkey", fkeys),
         ("Объяснить буфер", "clip_hotkey", fkeys),
         ("Диалог (в окне Кары)", "chat_key", letters),
+        ("Микрофон мышью", "ptt_mouse", mouse_labels),
     ]
 
     root = tk.Tk()
@@ -133,14 +184,30 @@ def open_settings(kara, loop) -> None:
     vars_ = {}
     for i, (label, field, values) in enumerate(rows):
         ttk.Label(frm, text=label + ":").grid(row=i, column=0, sticky="w", pady=4)
-        var = tk.StringVar(value=str(cur.get(field, "")).upper())
+        if field == "ptt_mouse":
+            try:
+                initial = MOUSE_PTT_LABELS[int(cur.get(field, 0) or 0)]
+            except (KeyError, TypeError, ValueError):
+                initial = MOUSE_PTT_LABELS[0]
+        else:
+            initial = str(cur.get(field, "")).upper()
+        var = tk.StringVar(value=initial)
         box = ttk.Combobox(
-            frm, textvariable=var, values=values, state="readonly", width=6
+            frm, textvariable=var, values=values, state="readonly", width=12
         )
         box.grid(row=i, column=1, sticky="e", pady=4)
         vars_[field] = var
 
     r = len(rows)
+    ttk.Label(
+        frm,
+        text="Кнопки 4 и 5 — это боковые кнопки мыши («назад»/«вперёд»);\n"
+             "если они заняты в браузере, оставьте «Выкл».",
+        foreground="#666666",
+        justify="left",
+    ).grid(row=r, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    r += 1
+
     ttk.Label(frm, text="Громкость голоса:").grid(
         row=r, column=0, sticky="w", pady=(10, 4)
     )
@@ -168,6 +235,7 @@ def open_settings(kara, loop) -> None:
             "clip_hotkey": vars_["clip_hotkey"].get().lower(),
             "chat_key": vars_["chat_key"].get().lower(),
             "tts_volume": round(vol_var.get() / 100.0, 2),
+            "ptt_mouse": MOUSE_PTT_VALUES.get(vars_["ptt_mouse"].get(), 0),
         }
         _, errors = apply_settings(patch, kara.settings)
         if errors:
@@ -306,21 +374,15 @@ def start_tray(kara, loop) -> None:
         ),
         pystray.MenuItem(
             "API-ключ…",
-            lambda icon, item: threading.Thread(
-                target=prompt_and_apply, args=(kara, loop), daemon=True
-            ).start(),
+            lambda icon, item: _run_guarded("API-ключ", prompt_and_apply, kara, loop),
         ),
         pystray.MenuItem(
             "Настройка…",
-            lambda icon, item: threading.Thread(
-                target=open_settings, args=(kara, loop), daemon=True
-            ).start(),
+            lambda icon, item: _run_guarded("Настройка", open_settings, kara, loop),
         ),
         pystray.MenuItem(
             "О программе…",
-            lambda icon, item: threading.Thread(
-                target=show_about, args=(kara.settings,), daemon=True
-            ).start(),
+            lambda icon, item: _run_guarded("О программе", show_about, kara.settings),
         ),
         pystray.MenuItem("Выход", do_exit),
     )

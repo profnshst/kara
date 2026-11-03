@@ -6,6 +6,12 @@ $rootlc = $root.ToLowerInvariant()
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
 $env:PYTHONDONTWRITEBYTECODE = '1'
+# Tcl/Tk ищет свои библиотеки рядом с интерпретатором: указываем явно, иначе
+# диалоги «Настройка…» и «API-ключ…» не смогут создать окно.
+$tclDir = Join-Path $root 'python\tcl\tcl8.6'
+$tkDir = Join-Path $root 'python\tcl\tk8.6'
+if (Test-Path -LiteralPath $tclDir) { $env:TCL_LIBRARY = $tclDir }
+if (Test-Path -LiteralPath $tkDir) { $env:TK_LIBRARY = $tkDir }
 
 & (Join-Path $PSScriptRoot 'stop_kara.ps1')
 foreach ($i in 1..50) {

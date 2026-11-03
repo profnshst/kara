@@ -98,6 +98,41 @@ if ($RefreshPython) {
 & $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice; print('зависимости ок')"
 if ($LASTEXITCODE -ne 0) { throw 'В комплектном Python не хватает зависимостей (запустите build.ps1 -RefreshPython)' }
 
+# --- tkinter в комплектном Python ---
+# Embeddable-сборка Python идёт без tkinter, а диалоги «Настройка…» и «API-ключ…»
+# написаны на нём: без этих файлов пункт меню молча ничего не делал (ровно так и
+# было: настройки «не открывались»).
+Step "Комплектация tkinter"
+$devPy = Join-Path $root '.venv\Scripts\python.exe'
+$basePrefix = (& $devPy -c "import sysconfig; print(sysconfig.get_config_var('base_prefix') or sysconfig.get_config_var('prefix'))").Trim()
+if (-not $basePrefix -or -not (Test-Path -LiteralPath $basePrefix)) {
+  throw "Не найден базовый Python для копирования tkinter (base_prefix='$basePrefix')"
+}
+$stagePy = Join-Path $stage 'python'
+$tkSources = @(
+  @{ From = (Join-Path $basePrefix 'Lib\tkinter'); To = (Join-Path $stagePy 'Lib\tkinter'); Dir = $true },
+  @{ From = (Join-Path $basePrefix 'tcl');         To = (Join-Path $stagePy 'tcl');         Dir = $true }
+)
+foreach ($item in $tkSources) {
+  if (-not (Test-Path -LiteralPath $item.From)) { throw "Нет исходника tkinter: $($item.From)" }
+  Copy-Item -LiteralPath $item.From -Destination $item.To -Recurse -Force
+}
+foreach ($dll in '_tkinter.pyd', 'tcl86t.dll', 'tk86t.dll', 'zlib1.dll') {
+  $from = Join-Path $basePrefix ('DLLs\' + $dll)
+  if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination (Join-Path $stagePy $dll) -Force }
+}
+# Каталог Lib должен быть в путях поиска embeddable-сборки, иначе пакет tkinter
+# из python312.zip не найдётся (там лежит только урезанная стандартная библиотека).
+$pth = Get-ChildItem -LiteralPath $stagePy -Filter 'python*._pth' | Select-Object -First 1
+if (-not $pth) { throw 'В комплектном Python нет файла python*._pth' }
+$pthLines = @(Get-Content -LiteralPath $pth.FullName)
+if ($pthLines -notcontains 'Lib') {
+  $pthLines = @($pthLines | Where-Object { $_ -ne 'import site' }) + @('Lib', 'import site')
+  Set-Content -LiteralPath $pth.FullName -Value $pthLines -Encoding ASCII
+}
+& $py -c "import tkinter; print('tkinter ок', tkinter.TkVersion)"
+if ($LASTEXITCODE -ne 0) { throw 'tkinter не импортируется в комплектном Python после комплектации' }
+
 # --- проверка стенда ---
 Step "Проверка соответствия стенда исходникам"
 & (Join-Path $root 'scripts\verify_stage.ps1')

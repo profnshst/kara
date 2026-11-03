@@ -1,0 +1,190 @@
+"""Показ ссылок и текста в окне: обработчик ядра (core/main.py).
+
+Проверяем то, что можно проверить без окна и без модели: очистку текста,
+фильтр ссылок по схеме, лимит и дедупликацию, пометку о неподтверждённых
+адресах, автоматический показ ссылок из ответа и вырезание адресов из речи.
+"""
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _kara_testbase  # noqa: E402
+
+from core import main as main_mod  # noqa: E402
+from core.main import Kara, SHOW_MAX_LINKS, speech_text  # noqa: E402
+
+
+def make_kara():
+    """Инстанс без конструктора: нужны только поля показа."""
+    kara = Kara.__new__(Kara)
+    kara._known_urls = set()
+    kara._shown_urls = set()
+    kara._loop = None
+    kara.shown = []
+    kara._schedule_show = lambda payload: kara.shown.append(payload)
+    return kara
+
+
+class SpeechTextTests(unittest.TestCase):
+    def test_url_is_replaced_with_words(self):
+        self.assertEqual(
+            speech_text("Смотри https://example.com/page и скажи мнение"),
+            "Смотри ссылка в окне и скажи мнение",
+        )
+
+    def test_several_urls_and_punctuation(self):
+        text = speech_text("Первая https://a.example, вторая http://b.example/x?y=1.")
+        self.assertEqual(text.count("ссылка в окне"), 2)
+        self.assertNotIn("http", text)
+
+    def test_plain_text_untouched(self):
+        self.assertEqual(speech_text("Просто фраза без адресов."), "Просто фраза без адресов.")
+
+    def test_empty_and_none(self):
+        self.assertEqual(speech_text(""), "")
+        self.assertIsNone(speech_text(None))
+
+
+class ShowInChatTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    def test_valid_links_are_passed_with_titles(self):
+        kara = make_kara()
+        kara._known_urls = {"https://example.com/a"}
+        result = kara.show_in_chat(
+            {
+                "title": "Заголовок",
+                "text": "Пара слов",
+                "links": [
+                    {"url": "https://example.com/a", "title": "Ссылка А"},
+                    {"url": "https://example.com/b"},
+                ],
+            }
+        )
+        payload = kara.shown[0]
+        self.assertEqual(payload["type"], "chat_show")
+        self.assertEqual(payload["title"], "Заголовок")
+        self.assertEqual(payload["text"], "Пара слов")
+        self.assertEqual(len(payload["links"]), 2)
+        self.assertEqual(payload["links"][0]["title"], "Ссылка А")
+        self.assertEqual(payload["links"][1]["title"], "https://example.com/b")
+        self.assertIn("Показала в окне", result)
+
+    def test_unknown_links_get_note(self):
+        kara = make_kara()
+        kara.show_in_chat({"links": [{"url": "https://выдумка.example/x"}]})
+        payload = kara.shown[0]
+        self.assertIn("note", payload)
+        self.assertIn("1", payload["note"])
+
+    def test_known_links_have_no_note(self):
+        kara = make_kara()
+        kara._known_urls = {"https://example.com/ok"}
+        kara.show_in_chat({"links": [{"url": "https://example.com/ok"}]})
+        self.assertNotIn("note", kara.shown[0])
+
+    def test_dangerous_schemes_are_dropped(self):
+        kara = make_kara()
+        result = kara.show_in_chat(
+            {
+                "links": [
+                    {"url": "file:///C:/Windows/system32/calc.exe"},
+                    {"url": "javascript:alert(1)"},
+                    {"url": "data:text/html,<script>1</script>"},
+                    {"url": "ftp://example.com/x"},
+                ]
+            }
+        )
+        self.assertEqual(kara.shown, [], "ничего не должно показываться")
+        self.assertIn("нечего", result.lower())
+
+    def test_link_limit_and_dedup(self):
+        kara = make_kara()
+        links = [{"url": "https://example.com/%d" % i} for i in range(10)]
+        links.append({"url": "https://example.com/0"})  # дубль
+        kara.show_in_chat({"links": links})
+        shown = kara.shown[0]["links"]
+        self.assertEqual(len(shown), SHOW_MAX_LINKS)
+        self.assertEqual(len({item["url"] for item in shown}), SHOW_MAX_LINKS)
+
+    def test_text_only(self):
+        kara = make_kara()
+        result = kara.show_in_chat({"title": "Список", "text": "раз\nдва\nтри"})
+        payload = kara.shown[0]
+        self.assertEqual(payload["links"], [])
+        self.assertNotIn("\n", payload["text"])
+        self.assertIn("текст", result)
+
+    def test_brackets_are_cleaned(self):
+        kara = make_kara()
+        kara.show_in_chat({"title": "[b]жирный[/b]", "text": "код [url=x]y[/url]"})
+        payload = kara.shown[0]
+        self.assertNotIn("[", payload["title"])
+        self.assertNotIn("[", payload["text"])
+
+    def test_long_fields_are_truncated(self):
+        kara = make_kara()
+        kara.show_in_chat({"title": "т" * 500, "text": "т" * 9000})
+        payload = kara.shown[0]
+        self.assertLessEqual(len(payload["title"]), 120)
+        self.assertLessEqual(len(payload["text"]), 4000)
+
+    def test_empty_and_broken_args(self):
+        kara = make_kara()
+        self.assertIn("нечего", kara.show_in_chat({}).lower())
+        self.assertIn("не поняла", kara.show_in_chat("строка").lower())
+        self.assertIn("нечего", kara.show_in_chat({"links": "https://example.com"}).lower())
+        self.assertIn("нечего", kara.show_in_chat({"links": [1, None, []]}).lower())
+        self.assertEqual(kara.shown, [], "на мусоре ничего не показываем")
+
+    def test_url_from_string_link(self):
+        kara = make_kara()
+        kara._known_urls = {"https://example.com/s"}
+        kara.show_in_chat({"links": ["https://example.com/s"]})
+        self.assertEqual(kara.shown[0]["links"][0]["url"], "https://example.com/s")
+
+
+class AutoShowTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    def test_known_link_in_answer_is_shown(self):
+        kara = make_kara()
+        kara._known_urls = {"https://example.com/news"}
+        kara._auto_show_answer_links("Главное тут: https://example.com/news — почитай.")
+        self.assertEqual(len(kara.shown), 1)
+        self.assertEqual(kara.shown[0]["type"], "chat_show")
+        self.assertEqual(kara.shown[0]["links"][0]["url"], "https://example.com/news")
+
+    def test_unknown_link_in_answer_is_not_shown(self):
+        kara = make_kara()
+        kara._auto_show_answer_links("Вот ссылка https://выдумка.example/x")
+        self.assertEqual(kara.shown, [], "выдуманные адреса сами не показываем")
+
+    def test_already_shown_link_is_not_repeated(self):
+        kara = make_kara()
+        kara._known_urls = {"https://example.com/a"}
+        answer = "Ссылка: https://example.com/a"
+        kara._auto_show_answer_links(answer)
+        kara._auto_show_answer_links(answer)
+        self.assertEqual(len(kara.shown), 1, "повторно не показываем")
+
+    def test_empty_answer(self):
+        kara = make_kara()
+        kara._auto_show_answer_links("")
+        kara._auto_show_answer_links(None)
+        self.assertEqual(kara.shown, [])
+
+    def test_note_known_urls_collects_from_texts(self):
+        kara = make_kara()
+        kara.note_known_urls("текст https://a.example/1", "и https://b.example/2/")
+        self.assertIn("https://a.example/1", kara._known_urls)
+        self.assertIn("https://b.example/2", kara._known_urls)
+
+
+class SpeechInSpeakTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    def test_url_pattern_matches_module_regex(self):
+        # Тот же шаблон, что использует speak(): адрес в речи не остаётся.
+        self.assertFalse(main_mod.URL_IN_TEXT_RE.search(speech_text("https://example.com/x")))
+
+
+if __name__ == "__main__":
+    unittest.main()

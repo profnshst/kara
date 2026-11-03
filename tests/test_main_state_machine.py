@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import json
 import sys
 import time
 import types
@@ -115,6 +116,39 @@ class FakeLlm:
         pass
 
 
+class FakeMousePtt:
+    """Подмена хука мыши: настоящий ставил бы глобальный хук во время тестов."""
+
+    instances = []
+
+    def __init__(self, on_press, on_release):
+        self.on_press = on_press
+        self.on_release = on_release
+        self._button = 0
+        self.started = False
+        self.stopped = 0
+        self.buttons = []
+        FakeMousePtt.instances.append(self)
+
+    @staticmethod
+    def available():
+        return True
+
+    @property
+    def button(self):
+        return self._button
+
+    def start(self):
+        self.started = True
+
+    def set_button(self, button):
+        self._button = int(button or 0)
+        self.buttons.append(self._button)
+
+    def stop(self):
+        self.stopped += 1
+
+
 def fake_snapshot(title="Тестовое окно"):
     return types.SimpleNamespace(
         b64="ZmFrZQ==", title=title, width=800, height=600, size=1234, created=time.monotonic()
@@ -126,9 +160,24 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
         _kara_testbase.KaraTestCase.setUp(self)
         FakeLlm.instances = []
         FakeTts.instances = []
+        FakeMousePtt.instances = []
         # Помечаем «первый запуск пройден»: иначе стартовое приветствие шумит
         # в состояниях и мешает проверять именно голосовой ход.
         (self.data / ".welcomed").write_text("ok", encoding="utf-8")
+        # Микрофон по кнопке мыши 4 — проверяем и подключение, и работу.
+        (self.data / "settings.json").write_text(
+            json.dumps(
+                {
+                    "ptt_key": "f9",
+                    "see_hotkey": "f10",
+                    "clip_hotkey": "f8",
+                    "chat_key": "c",
+                    "tts_volume": 0.8,
+                    "ptt_mouse": 4,
+                }
+            ),
+            encoding="utf-8",
+        )
         self.bridge = FakeBridge()
         self.created = []
         self.hide_callback = None
@@ -159,6 +208,7 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
             mock.patch.object(main_mod, "Stt", FakeStt),
             mock.patch.object(main_mod, "Tts", FakeTts),
             mock.patch.object(main_mod, "Llm", FakeLlm),
+            mock.patch.object(main_mod, "MousePtt", FakeMousePtt),
             mock.patch.object(main_mod, "start_tray", lambda kara, loop: None),
             mock.patch.object(main_mod, "read_key", lambda: "sk-test"),
             mock.patch.object(main_mod, "prompt_and_apply", lambda kara, loop: None),
@@ -307,6 +357,51 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
             any(m.get("command") == "quit" for m in self.bridge.sent),
             "окну не отправлена команда выхода",
         )
+        self.assertEqual(FakeMousePtt.instances[0].stopped, 1, "хук мыши не снят при выходе")
+
+    # --- микрофон кнопкой мыши ------------------------------------------
+
+    async def test_mouse_button_drives_microphone(self):
+        """Кнопка мыши из настроек действительно включает запись и ход."""
+        self.assertTrue(FakeMousePtt.instances, "хук мыши не создан")
+        mouse = FakeMousePtt.instances[0]
+        self.assertTrue(mouse.started, "хук не активирован")
+        self.assertEqual(mouse.buttons[0], 4, "кнопка из настроек не применена")
+
+        mouse.on_press()
+        await self.wait_for(lambda: "listening" in self.bridge.states(), "мышь не начала запись")
+        await asyncio.sleep(0.3)
+        mouse.on_release()
+        await self.wait_for(
+            lambda: "Ответ Кары" in " ".join(FakeTts.instances[0].said),
+            "ход по кнопке мыши не дошёл до озвучки",
+        )
+        self.assertEqual(self.bridge.states()[-1], "idle")
+        self.assertEqual(self.bridge.states()[0], "listening")
+
+    async def test_settings_change_applies_mouse_button_immediately(self):
+        """Смена кнопки в настройках применяется на ходу."""
+        mouse = FakeMousePtt.instances[0]
+        await self.created[0].handle_gui({"type": "save_settings", "settings": {"ptt_mouse": 5}})
+        self.assertEqual(mouse.button, 5, "новая кнопка не применена")
+        await self.created[0].handle_gui({"type": "save_settings", "settings": {"ptt_mouse": 0}})
+        self.assertEqual(mouse.button, 0, "выключение не применено")
+
+    async def test_show_in_chat_sends_payload_to_window(self):
+        """Инструмент показа отправляет в окно готовый блок chat_show."""
+        kara = self.created[0]
+        kara.note_known_urls("смотри https://example.com/a")
+        result = kara.show_in_chat(
+            {"title": "Ссылки", "text": "текст", "links": [{"url": "https://example.com/a"}]}
+        )
+        await self.wait_for(
+            lambda: any(m.get("type") == "chat_show" for m in self.bridge.sent),
+            "блок показа не ушёл в окно",
+        )
+        payload = [m for m in self.bridge.sent if m.get("type") == "chat_show"][-1]
+        self.assertEqual(payload["title"], "Ссылки")
+        self.assertEqual(payload["links"][0]["url"], "https://example.com/a")
+        self.assertIn("Показала в окне", result)
 
 
 if __name__ == "__main__":

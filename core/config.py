@@ -104,12 +104,26 @@ WELCOME_TEXT = os.getenv(
 SETTINGS_PATH = paths.resolve("settings.json")
 F_KEYS = tuple("f%d" % i for i in range(1, 13))
 CHAT_KEY_BLOCKED = frozenset("ghmb")
+# Управление микрофоном кнопкой мыши: 0 — выключено, 4 — XBUTTON1 (назад),
+# 5 — XBUTTON2 (вперёд). По умолчанию выключено: эти кнопки часто заняты
+# навигацией в браузере и проводнике.
+MOUSE_PTT_OFF = 0
+MOUSE_PTT_BACK = 4
+MOUSE_PTT_FORWARD = 5
+MOUSE_PTT_CHOICES = (MOUSE_PTT_OFF, MOUSE_PTT_BACK, MOUSE_PTT_FORWARD)
+MOUSE_PTT_LABELS = {
+    MOUSE_PTT_OFF: "Выкл",
+    MOUSE_PTT_BACK: "Кнопка 4",
+    MOUSE_PTT_FORWARD: "Кнопка 5",
+}
+MOUSE_PTT_VALUES = {label: value for value, label in MOUSE_PTT_LABELS.items()}
 FIELD_NAMES = {
     "ptt_key": "Голос",
     "see_hotkey": "Экран",
     "clip_hotkey": "Буфер",
     "chat_key": "Диалог",
     "tts_volume": "Громкость",
+    "ptt_mouse": "Микрофон мышью",
 }
 DEFAULTS = {
     "ptt_key": PTT_KEY,
@@ -117,6 +131,7 @@ DEFAULTS = {
     "clip_hotkey": CLIP_HOTKEY,
     "chat_key": "c",
     "tts_volume": 0.8,
+    "ptt_mouse": MOUSE_PTT_OFF,
 }
 
 
@@ -154,6 +169,16 @@ def apply_settings(patch, base=None):
                     s[field] = round(v, 2)
                 else:
                     errors[field] = "%s: число от 0 до 1" % FIELD_NAMES[field]
+        elif field == "ptt_mouse":
+            try:
+                v = int(raw)
+            except (TypeError, ValueError):
+                errors[field] = "%s: кнопка 4, 5 или «выкл»" % FIELD_NAMES[field]
+            else:
+                if v in MOUSE_PTT_CHOICES:
+                    s[field] = v
+                else:
+                    errors[field] = "%s: только кнопка 4 или 5" % FIELD_NAMES[field]
     seen = {}
     for field in ("ptt_key", "see_hotkey", "clip_hotkey"):
         # s.get(...) вместо s[...]: apply_settings вызывается и с неполным base

@@ -80,6 +80,11 @@ MAX_HTML_CHARS = 200_000
 PORT_WAIT_STEP = 0.15
 ACTIVE_PORT_FILE = "DevToolsActivePort"
 EDGE_EXE = "msedge.exe"
+#: Процессы, которые НЕ Edge, хотя имя начинается с «msedge». WebView2 живёт на
+#: машине постоянно (виджеты Windows, Teams, Office) и к Edge отношения не имеет;
+#: из-за него edge_running() всегда отвечал «Edge запущен», Кара отказывалась
+#: работать и не могла закрыть «запущенный» Edge — живая проверка 04.11.2026.
+EDGE_NOT_EDGE = ("msedgewebview2", "msedge_proxy", "msedgeupdate", "microsoftedgeupdate", "identity_helper")
 ALLOWED_SCHEMES = ("http", "https")
 
 # Внутренние константные выражения. Публичного «выполни JS» в модуле нет.
@@ -171,12 +176,25 @@ def _process_names() -> set:
 
 
 def edge_running() -> bool:
-    """Запущен ли уже Edge (любой экземпляр пользователя)."""
+    """Запущен ли уже САМ Edge (любой экземпляр пользователя).
+
+    WebView2 и служебные процессы Edge за Edge не считаем: msedgewebview2.exe
+    висит на машине постоянно, и раньше из-за него Кара решала, что Edge запущен,
+    хотя все окна были закрыты (живая проверка 04.11.2026).
+    """
     try:
         names = _process_names()
     except Exception:
         return False
-    return any(name == EDGE_EXE or name.startswith("msedge") for name in names)
+    for name in names:
+        low = name.lower()
+        if low.endswith(".exe"):
+            low = low[:-4]
+        if low in EDGE_NOT_EDGE or "webview" in low:
+            continue
+        if low == "msedge" or low.startswith("msedge"):
+            return True
+    return False
 
 
 def user_data_dir() -> str:

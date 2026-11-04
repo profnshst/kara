@@ -434,5 +434,50 @@ class AgentChannelTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual([p for where, p in echoed if where == "except"], [], "лишний дубль в окне")
 
 
+class EdgeProcessTests(unittest.TestCase):
+    """Edge определяется по своему процессу, а не по WebView2.
+
+    msedgewebview2.exe (виджеты Windows, Teams, Office) висит на машине всегда и
+    начинается с «msedge». Из-за него Кара считала, что Edge запущен, требовала
+    перезапуск, не могла его закрыть и в итоге отказывалась работать — живая
+    проверка 04.11.2026.
+    """
+
+    def setUp(self):
+        from core import browser
+
+        self.browser = browser
+
+    def _running(self, names):
+        with mock.patch.object(self.browser, "_process_names", lambda: set(names)):
+            return self.browser.edge_running()
+
+    def test_webview2_is_not_edge(self):
+        self.assertFalse(self._running({"msedgewebview2.exe"}))
+        self.assertFalse(self._running({"msedgewebview2.exe", "widgets.exe", "explorer.exe"}))
+
+    def test_real_edge_is_edge(self):
+        self.assertTrue(self._running({"msedge.exe"}))
+        self.assertTrue(self._running({"msedge.exe", "msedgewebview2.exe"}))
+
+    def test_helpers_are_not_edge(self):
+        self.assertFalse(self._running({"msedge_proxy.exe"}))
+        self.assertFalse(self._running({"microsoftedgeupdate.exe", "msedgeupdate.exe"}))
+
+    def test_other_browsers_are_not_edge(self):
+        self.assertFalse(self._running({"chrome.exe", "firefox.exe"}))
+
+    def test_live_machine_state(self):
+        """На этой машине проверяем только отсутствие ложного «запущен» из-за WebView2."""
+        from core.browser import _process_names
+
+        try:
+            names = {n.lower() for n in _process_names()}
+        except Exception:
+            self.skipTest("не удалось получить список процессов")
+        if not any(n.startswith("msedge") and "webview" not in n for n in names):
+            self.assertFalse(self.browser.edge_running(), "WebView2 принят за Edge")
+
+
 if __name__ == "__main__":
     unittest.main()

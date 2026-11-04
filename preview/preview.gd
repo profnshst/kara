@@ -1413,6 +1413,16 @@ func _poll_bridge(delta: float) -> void:
 			elif msg is Dictionary and msg.get("type") == "reminder":
 				_chat_open(false)
 				_chat_append("[b][color=#ffd350]Напоминание:[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
+			elif msg is Dictionary and msg.get("type") == "chat_user_echo":
+				# Сообщение от другого клиента моста (например, агента-разработчика):
+				# без этой строки в окне видны ответы Кары, но не вопросы к ней.
+				_chat_open(false)
+				var who: String = str((msg as Dictionary).get("source", "агент"))
+				var label: String = "Агент" if who == "agent" else who.capitalize()
+				_chat_append("[b][color=#c9a0ff]" + _chat_esc(label) + ":[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
+				var names = (msg as Dictionary).get("files", [])
+				if names is Array and (names as Array).size() > 0:
+					_chat_append("[color=#8b93a2][i]Вложения: %s[/i][/color]" % _chat_esc(", ".join(names)))
 			elif msg is Dictionary and msg.get("type") == "confirm_request":
 				_confirm_show(msg as Dictionary)
 		if got_packet:

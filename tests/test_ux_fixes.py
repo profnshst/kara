@@ -189,6 +189,39 @@ class ModernDocxTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn("2*3", text, "обычная звёздочка не должна съедаться")
         self.assertNotIn("*", text.replace("2*3", ""), "пометки разметки попали в текст")
 
+    def test_clear_text_keeps_tables(self):
+        """Владелец просил: очистить текст, таблицы сохранить."""
+        src = self.tempdir / "Отчёт с таблицей.docx"
+        docs.create_docx(
+            str(src),
+            "Отчёт",
+            [
+                {"type": "paragraph", "text": "Старый текст"},
+                {"type": "table", "rows": [["Товар", "Цена"], ["Мышь", 1500]]},
+            ],
+        )
+        dst = self.tempdir / "Переписано.docx"
+        docs.edit_docx(
+            str(src),
+            str(dst),
+            [{"op": "clear", "what": "text"}, {"op": "append_paragraph", "text": "Новый текст"}],
+        )
+        xml = self._xml(dst, "word/document.xml")
+        self.assertIn("<w:tbl>", xml, "таблица пропала")
+        self.assertNotIn("Старый текст", xml, "старый текст остался")
+        self.assertIn("Новый текст", xml)
+
+    def test_clear_all_removes_tables_too(self):
+        src = self.tempdir / "Отчёт2.docx"
+        docs.create_docx(
+            str(src),
+            "Отчёт",
+            [{"type": "table", "rows": [["A", "B"], ["1", "2"]]}],
+        )
+        dst = self.tempdir / "Пусто.docx"
+        docs.edit_docx(str(src), str(dst), [{"op": "clear", "what": "all"}])
+        self.assertNotIn("<w:tbl>", self._xml(dst, "word/document.xml"))
+
     def test_file_limit_is_600_mb(self):
         self.assertEqual(docs.MAX_FILE_BYTES, 600 * 1024 * 1024)
 
@@ -259,6 +292,146 @@ class ProblemJournalTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(body.count("# Журнал проблем Кары"), 1, "заголовок продублирован")
         self.assertIn("первый сбой", body)
         self.assertIn("второй сбой", body)
+
+
+class BrowserSessionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Инструмент browser не должен падать из-за незаведённой переменной.
+
+    В 1.3.2/1.3.3 забыли `self._browser_restart_ok = None` в __init__, и browser
+    падал с AttributeError ещё до действия — даже список вкладок получить было
+    нельзя. Здесь проверяется и то, что поля есть после __init__, и сам путь
+    запуска (перезапуск Edge), и запоминание ответа пользователя.
+    """
+
+    class FakeBrowserError(RuntimeError):
+        pass
+
+    def make_kara(self):
+        """Настоящий __init__, но без звука, моста и модели."""
+        with mock.patch.object(main_mod, "Bridge"), mock.patch.object(
+            main_mod, "Tts"
+        ), mock.patch.object(main_mod, "Llm") as llm_cls, mock.patch.object(
+            main_mod, "Mic"
+        ):
+            llm_cls.return_value = types.SimpleNamespace()
+            return main_mod.Kara()
+
+    def test_state_fields_exist_after_init(self):
+        kara = self.make_kara()
+        for field in ("_browser", "_browser_restart_ok", "_user_asked", "_told_about_fallback"):
+            self.assertTrue(hasattr(kara, field), "нет поля %s после __init__" % field)
+        self.assertIsNone(kara._browser_restart_ok, "разрешение ещё не спрашивали")
+
+    def test_restart_declined_falls_back_to_own_window(self):
+        """Edge занят, перезапуск не разрешён — работаем в своём окне, а не падаем."""
+        kara = self.make_kara()
+        tries = []
+
+        class Browser:
+            def __init__(self, **kw):
+                pass
+
+            def start(self, restart=False):
+                tries.append(restart)
+                if not restart:
+                    raise BrowserSessionTests.FakeBrowserError(
+                        "Edge уже запущен, но его CDP-порт недоступен. Нужен перезапуск (restart=True)"
+                    )
+
+        kara._browser_classes = lambda: (Browser, self.FakeBrowserError)
+        kara.request_confirm = lambda text, kind="action", timeout=None: False
+        kara._note_to_gui = lambda text: None
+
+        browser, err = kara._browser_session()
+        self.assertIsNone(browser)
+        self.assertIn("отдельное окно", err, err)
+        self.assertIs(kara._browser_restart_ok, False, "ответ пользователя не запомнен")
+        self.assertIn(False, tries, "попытка запуска была")
+
+    def test_restart_asked_only_once_per_session(self):
+        kara = self.make_kara()
+        asks = []
+
+        class Browser:
+            def __init__(self, **kw):
+                pass
+
+            def start(self, restart=False):
+                if not restart:
+                    raise BrowserSessionTests.FakeBrowserError("нужен перезапуск (restart=True)")
+
+        kara._browser_classes = lambda: (Browser, self.FakeBrowserError)
+        kara.request_confirm = lambda text, kind="action", timeout=None: asks.append(kind) or True
+        kara._note_to_gui = lambda text: None
+
+        browser, err = kara._browser_session()
+        self.assertIsNotNone(browser, err)
+        self.assertEqual(asks, ["browser_restart"])
+        # Второй вызов: браузер уже поднят — вопроса быть не должно.
+        kara._browser = None
+        kara._browser_session()
+        self.assertEqual(asks, ["browser_restart"], "перезапуск спрашивается один раз за сессию")
+
+    def test_browser_failure_is_not_a_crash(self):
+        """Любая ошибка модуля браузера превращается в текст, а не в AttributeError."""
+        kara = self.make_kara()
+        kara._browser_classes = lambda: (_ for _ in ()).throw(ImportError("нет модуля"))
+        browser, err = kara._browser_session()
+        self.assertIsNone(browser)
+        self.assertIn("недоступен", err)
+
+
+class AgentChannelTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Сообщение агента (другого клиента моста) должно появляться в окне Кары."""
+
+    def make_kara(self, echoed: list):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.llm = types.SimpleNamespace()
+
+        async def send(payload):
+            echoed.append(("all", payload))
+
+        async def send_except_current(payload):
+            echoed.append(("except", payload))
+
+        async def noop(*args, **kwargs):
+            return None
+
+        kara.bridge = types.SimpleNamespace(
+            send=send, send_except_current=send_except_current, has_clients=lambda: True
+        )
+        kara._seen_turn = None
+        kara._known_urls = set()
+        kara._shown_urls = set()
+        kara._idle = lambda: asyncio.sleep(0)
+        kara.notify_user = noop
+        kara._auto_show_answer_links = lambda text: None
+        kara.speak = noop
+        kara._send = send
+
+        async def fake_ask(*args, **kwargs):
+            return "ответ"
+
+        kara.ask_llm = fake_ask
+        return kara
+
+    def test_agent_message_is_echoed_without_duplicating_for_sender(self):
+        echoed = []
+        kara = self.make_kara(echoed)
+        with mock.patch.object(main_mod, "build_attachments", lambda files: ([], [], [])):
+            asyncio.run(kara.do_chat({"text": "привет от агента", "source": "agent", "voice": False}))
+        kinds = [p for where, p in echoed if where == "except"]
+        self.assertTrue(kinds, "сообщение агента не показано в окне")
+        self.assertEqual(kinds[0]["type"], "chat_user_echo")
+        self.assertEqual(kinds[0]["source"], "agent")
+        self.assertEqual(kinds[0]["text"], "привет от агента")
+
+    def test_window_message_is_not_echoed(self):
+        echoed = []
+        kara = self.make_kara(echoed)
+        with mock.patch.object(main_mod, "build_attachments", lambda files: ([], [], [])):
+            asyncio.run(kara.do_chat({"text": "обычное сообщение", "voice": False}))
+        self.assertEqual([p for where, p in echoed if where == "except"], [], "лишний дубль в окне")
 
 
 if __name__ == "__main__":

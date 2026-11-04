@@ -602,20 +602,25 @@ def _apply_edit(doc, edit, index: int) -> None:
     elif op == "append_table":
         _add_table(doc, _block_rows(edit, index))
     elif op == "clear":
-        # «Вычистить документ»: убираем абзацы и таблицы тела, оставляя стили и
-        # параметры страницы (sectPr не трогаем). Нужно, чтобы собрать документ
-        # заново вместе с пользователем, а не править фразу за фразой.
+        # «Вычистить документ»: убираем тело, оставляя стили и параметры страницы
+        # (sectPr не трогаем). what="text" чистит только текст и СОХРАНЯЕТ таблицы —
+        # владелец просил именно такой вариант: переписать текст, не потеряв данные.
         what = str(edit.get("what") or "all").strip().lower()
         if what not in ("all", "body", "text", ""):
             raise DocError("Правка %d (clear): не понимаю what=%r" % (index + 1, edit.get("what")))
+        keep_tables = what == "text"
         body = doc.element.body
         removed = 0
         for child in list(body):
             tag = child.tag.rsplit("}", 1)[-1]
-            if tag in ("p", "tbl"):
+            if tag == "p" or (tag == "tbl" and not keep_tables):
                 body.remove(child)
                 removed += 1
-        _log.info("Очистка документа: убрано блоков %d", removed)
+        _log.info(
+            "Очистка документа: убрано блоков %d (таблицы %s)",
+            removed,
+            "сохранены" if keep_tables else "убраны",
+        )
     elif op == "set_core_property":
         name = str(edit.get("name", "")).strip()
         if name not in CORE_PROPERTIES:

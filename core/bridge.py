@@ -174,6 +174,22 @@ class Bridge:
         """Ответ клиенту, чьё сообщение обрабатывается прямо сейчас."""
         await self.send_to(self._current, payload)
 
+    async def send_except_current(self, payload: dict) -> None:
+        """Всем клиентам, кроме того, чьё сообщение сейчас обрабатывается.
+
+        Нужно, чтобы показать в окне сообщение, отправленное другим клиентом
+        (например, агентом): инициатор уже нарисовал строку у себя, дублировать
+        её не надо.
+        """
+        if not self._clients:
+            return
+        skip = self._current
+        data = json.dumps(payload, ensure_ascii=False)
+        await asyncio.gather(
+            *(c.send(data) for c in list(self._clients) if c is not skip),
+            return_exceptions=True,
+        )
+
     async def send(self, payload: dict) -> None:
         if not self._clients:
             return

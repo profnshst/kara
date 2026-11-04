@@ -84,8 +84,12 @@ URL_OK_RE = re.compile(r"^https?://[^\s<>\"']+$", re.I)
 URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"')\]]+")
 
 LOOK_SCREEN_RE = re.compile(
-    r"(посмотр\w*|взглян\w*|глян\w*|смотри)\s*(на\s+|во\s+)?экран\w*"
+    r"(посмотр\w*|взглян\w*|глян\w*|смотри)\s*(на\s+|во\s+)?(экран|монитор)\w*"
     r"|что\s+(?:у\s+меня\s+)?(?:сейчас\s+)?на\s+экране"
+    # Живые формулировки владельца: «посмотри что у меня на экране», «взгляни,
+    # что там на мониторе» — между просьбой и словом «экран» есть другие слова.
+    r"|(посмотр\w*|взглян\w*|глян\w*|смотр\w*)[^.!?]{0,25}(экран|монитор)\w*",
+    re.IGNORECASE,
 )
 F_SCANS = {
     "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
@@ -313,6 +317,10 @@ class Kara:
         self.mouse_ptt = None
         #: Браузер поднимается по требованию и живёт до выхода Кары.
         self._browser = None
+        #: Разрешение на перезапуск Edge: None — ещё не спрашивали, True/False — ответ.
+        #: (Забытая инициализация этой переменной роняла инструмент browser с
+        #: AttributeError ещё до действия — так и случилось в 1.3.2/1.3.3.)
+        self._browser_restart_ok = None
         #: True, пока идёт ход, начатый просьбой пользователя (голос/текст/буфер).
         self._user_asked = False
         #: Предупредили ли, что говорим запасным голосом Windows.
@@ -1214,10 +1222,22 @@ class Kara:
                     "browser_restart",
                 )
             if not self._browser_restart_ok:
-                return None, (
-                    "Перезапуск Edge не разрешён — браузером не пользуюсь. "
-                    "Закройте Edge вручную и попросите снова."
-                )
+                # Запасной путь: свой экземпляр Edge с профилем Кары. Ваши входы
+                # там не появятся, зато браузер работает и ничего не закрывает.
+                isolated = str(paths.resolve("edge-profile"))
+                os.environ["KARA_EDGE_USER_DATA_DIR"] = isolated
+                _log.info("Перезапуск Edge не разрешён — поднимаю отдельное окно с профилем Кары")
+                browser = Browser(profile="Default", visible=True)
+                try:
+                    browser.start()
+                except BrowserError as e2:
+                    return None, (
+                        "Перезапуск Edge не разрешён, и отдельное окно не поднялось (%s). "
+                        "Можно прочитать страницу по ссылке: скажите адрес." % e2
+                    )
+                self._browser = browser
+                self._note_to_gui("Работаю в отдельном окне Edge (без ваших входов)")
+                return browser, ""
             try:
                 browser.start(restart=True)
             except BrowserError as e2:
@@ -1295,6 +1315,19 @@ class Kara:
         text = str(payload.get("text") or "").strip()
         files = [p for p in (payload.get("files") or []) if isinstance(p, str)]
         voice = bool(payload.get("voice", True))
+        # Кто написал: окно пользователя (source нет) или другой клиент моста —
+        # например, агент-разработчик. Сообщение агента показываем в окне, иначе
+        # пользователь видит ответы Кары, но не видит, о чём её спросили.
+        source = str(payload.get("source") or "user").strip().lower()
+        if source not in ("", "user"):
+            await self.bridge.send_except_current(
+                {
+                    "type": "chat_user_echo",
+                    "text": text,
+                    "source": source,
+                    "files": [Path(p).name for p in files],
+                }
+            )
         self.note_known_urls(text)
         try:
             await self.bridge.send({"type": "state", "state": "thinking"})

@@ -139,6 +139,11 @@ class Tts:
                     last = e
                 else:
                     if out.stat().st_size > 0:
+                        if self.used_fallback:
+                            # Облако вернулось — возвращаемся к основному голосу,
+                            # чтобы Кара не осталась «на запасном» до перезапуска.
+                            _log.info("Облачный голос снова работает — возвращаюсь к нему")
+                            self.used_fallback = False
                         return str(out), words
                     last = RuntimeError("сервис вернул ответ без аудио")
                 _log.warning(

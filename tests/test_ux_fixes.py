@@ -479,5 +479,61 @@ class EdgeProcessTests(unittest.TestCase):
             self.assertFalse(self.browser.edge_running(), "WebView2 принят за Edge")
 
 
+class EdgeLaunchTests(unittest.TestCase):
+    """Ключи Edge передаются командной строкой БЕЗ кавычек вокруг значения.
+
+    Chromium не снимает кавычки со значения ключа: `--user-data-dir="C:\\...\\User
+    Data"` он понимает как путь с кавычками внутри, откатывается на профиль по
+    умолчанию, а там отладочный порт (CDP) выключен. Живая проверка 04.11.2026:
+    со списком аргументов порт не открывался ни разу, со строкой — за 0.6 с.
+    """
+
+    def setUp(self):
+        from core import browser
+
+        self.browser = browser
+
+    def test_cmdline_keeps_switch_values_unquoted(self):
+        line = self.browser._cmdline(
+            [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"--user-data-dir=C:\Users\x\AppData\Local\Microsoft\Edge\User Data",
+                "--no-first-run",
+            ]
+        )
+        self.assertTrue(line.startswith('"C:\\Program Files'), line)
+        self.assertIn(r"--user-data-dir=C:\Users\x\AppData\Local\Microsoft\Edge\User Data", line)
+        self.assertNotIn('"--user-data-dir=', line, "кавычки вокруг значения ломают путь для Chromium")
+        self.assertIn("--no-first-run", line)
+
+    def test_empty_args(self):
+        self.assertEqual(self.browser._cmdline([]), "")
+
+    def test_launch_passes_string_to_popen(self):
+        b = self.browser.Browser(profile="Default", visible=False)
+        seen = {}
+
+        class FakeProc:
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+        def fake_popen(args, **kwargs):
+            seen["args"] = args
+            return FakeProc()
+
+        with mock.patch.object(self.browser.subprocess, "Popen", fake_popen), mock.patch.object(
+            b, "_wait_port", lambda: True
+        ):
+            b._launch(self.browser.edge_path() or "msedge.exe")
+
+        self.assertIsInstance(seen["args"], str, "Popen обязан получать строку, а не список")
+        self.assertIn("--user-data-dir=", seen["args"])
+        self.assertNotIn('"--user-data-dir=', seen["args"])
+        self.assertIn("--remote-debugging-port=", seen["args"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -297,6 +297,18 @@ class FakeProcess:
         self.returncode = 0
 
 
+def _as_args(call):
+    """Аргументы вызова Popen: строкой (так мы запускаем Edge) или списком.
+
+    Edge запускается КОМАНДНОЙ СТРОКОЙ, а не списком: Chromium не снимает кавычки
+    со значения ключа, и `--user-data-dir="C:\\...\\User Data"` ломает путь, из-за
+    чего отладочный порт не открывается (живая проверка 04.11.2026).
+    """
+    if isinstance(call, str):
+        return [part.strip('"') for part in call.split()]
+    return list(call)
+
+
 class FakeSubprocess:
     """Замена модуля subprocess: ни один процесс не запускается."""
 
@@ -309,7 +321,7 @@ class FakeSubprocess:
 
     def Popen(self, args, **kwargs):
         process = FakeProcess(args)
-        self.popen_calls.append(list(args))
+        self.popen_calls.append(_as_args(args))
         self.processes.append(process)
         return process
 

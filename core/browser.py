@@ -175,6 +175,49 @@ def _process_names() -> set:
     return names
 
 
+#: Сколько раз пытаться запустить Edge: профиль после закрытия бывает «занят».
+LAUNCH_ATTEMPTS = 3
+LAUNCH_RETRY_PAUSE = 6.0
+
+
+def _cmdline(args: list) -> str:
+    """Командная строка для Edge: кавычки только вокруг пути к msedge.exe.
+
+    Chromium разбирает строку сам и НЕ снимает кавычки со значения ключа:
+    `--user-data-dir="C:\\...\\User Data"` он понимает как путь с кавычками внутри,
+    откатывается на профиль по умолчанию — а на профиле по умолчанию отладочный
+    порт (CDP) выключен. Проверено на живом Edge 156: со списком аргументов порт не
+    открывался ни разу, с такой строкой — открывается за секунды.
+    """
+    if not args:
+        return ""
+    return '"%s" %s' % (args[0], " ".join(str(a) for a in args[1:]))
+
+
+def _kill_leftovers() -> None:
+    """Гасит оставшиеся процессы Edge (без ошибок, только как уборка)."""
+    if sys.platform != "win32":
+        return
+    for args in (["taskkill", "/IM", EDGE_EXE, "/T", "/F"], ["taskkill", "/IM", EDGE_EXE, "/F"]):
+        try:
+            subprocess.run(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _wait_profile_free(seconds: float) -> None:
+    """Ждёт, пока Edge перестанет держать профиль (или выйдет время)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and edge_running():
+        time.sleep(0.5)
+
+
 def edge_running() -> bool:
     """Запущен ли уже САМ Edge (любой экземпляр пользователя).
 
@@ -645,22 +688,34 @@ class Browser:
             self.profile,
             self.visible,
         )
-        try:
-            self._proc = subprocess.Popen(
-                args,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-            )
-        except OSError as e:
-            raise BrowserError("Не удалось запустить Edge: %s" % _short(e))
-        if not self._wait_port():
+        last = None
+        for attempt in range(1, LAUNCH_ATTEMPTS + 1):
+            try:
+                self._proc = subprocess.Popen(
+                    _cmdline(args),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            except OSError as e:
+                raise BrowserError("Не удалось запустить Edge: %s" % _short(e))
+            if self._wait_port():
+                self._started_by_us = True
+                return
+            last = "Edge не открыл CDP-порт %d за %.0f с" % (self.port, self.timeout)
+            _log.warning("Попытка %d/%d: %s", attempt, LAUNCH_ATTEMPTS, last)
             self._terminate()
-            raise BrowserError(
-                "Edge не открыл CDP-порт %d за %.0f с" % (self.port, self.timeout)
-            )
-        self._started_by_us = True
+            if attempt < LAUNCH_ATTEMPTS:
+                # Профиль мог остаться «занятым» после закрытия Edge: тогда новый
+                # запуск с тем же --user-data-dir не открывает отладочный порт.
+                # Убираем остатки, ждём и пробуем снова с новым портом.
+                _kill_leftovers()
+                _wait_profile_free(LAUNCH_RETRY_PAUSE)
+                self.port = _free_port()
+                args = _launch_args(path, self.port, data_dir, self.profile, self.visible)
+                _log.info("Повторный запуск Edge: порт %d", self.port)
+        raise BrowserError(last)
 
     def _wait_port(self) -> bool:
         """Ждёт готовности CDP опросом /json/version (без фиксированных пауз)."""

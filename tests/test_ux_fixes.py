@@ -906,5 +906,93 @@ class BridgeSanitizerTests(unittest.TestCase):
         self.assertEqual(self.bridge._clean_outgoing("строка"), "строка")
 
 
+class FileSearchTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """read_document: полный путь и вложенные папки.
+
+    Живая проверка 04.11.2026: файл «Документы\\Личное\\Иванова_ТН_Портфолио_на_1л.docx»
+    по имени не находился — поиск смотрел только корень известных папок.
+    """
+
+    def make_kara(self, root):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara._search_dirs = lambda: [root]
+        return kara
+
+    def test_finds_file_in_nested_folder(self):
+        deep = self.tempdir / "Личное"
+        deep.mkdir()
+        target = deep / "Иванова_ТН_Портфолио_на_1л.docx"
+        target.write_text("x", encoding="utf-8")
+        kara = self.make_kara(self.tempdir)
+        path, err = kara._resolve_file("Иванова_ТН_Портфолио_на_1л.docx", {".docx"})
+        self.assertIsNotNone(path, err)
+        self.assertEqual(Path(path).name, target.name)
+
+    def test_full_path_works(self):
+        target = self.tempdir / "Отчёт.docx"
+        target.write_text("x", encoding="utf-8")
+        kara = self.make_kara(self.tempdir)
+        path, err = kara._resolve_file(str(target), {".docx"})
+        self.assertIsNotNone(path, err)
+
+    def test_not_found_asks_for_full_path(self):
+        kara = self.make_kara(self.tempdir)
+        path, err = kara._resolve_file("нет_такого_файла.docx", {".docx"})
+        self.assertIsNone(path)
+        self.assertIn("полный путь", err, err)
+        self.assertIn("вложенные", err, err)
+
+    def test_depth_is_bounded(self):
+        """Глубже SEARCH_DEPTH не заглядываем: поиск должен быть предсказуемым."""
+        deep = self.tempdir
+        for i in range(main_mod.Kara.SEARCH_DEPTH + 2):
+            deep = deep / ("d%d" % i)
+        deep.mkdir(parents=True)
+        (deep / "уже_слишком_глубоко.docx").write_text("x", encoding="utf-8")
+        kara = self.make_kara(self.tempdir)
+        path, _ = kara._resolve_file("уже_слишком_глубоко.docx", {".docx"})
+        self.assertIsNone(path, "поиск ушёл глубже разрешённого")
+
+
+class ClipboardFilesTests(unittest.TestCase):
+    """F8 с файлом в буфере: раньше не приходило ничего."""
+
+    def test_parses_file_list(self):
+        from core import vision
+
+        with mock.patch.object(vision.subprocess, "run") as run, mock.patch.object(
+            vision.os.path, "isfile", lambda p: p.endswith(".docx")
+        ):
+            run.return_value = types.SimpleNamespace(
+                returncode=0, stdout="C:\\Docs\\отчёт.docx\nC:\\Docs\\нет.txt\n"
+            )
+            files = vision.clipboard_files()
+        self.assertEqual(files, ["C:\\Docs\\отчёт.docx"])
+
+    def test_silent_when_nothing_copied(self):
+        from core import vision
+
+        with mock.patch.object(vision.subprocess, "run") as run:
+            run.return_value = types.SimpleNamespace(returncode=0, stdout="")
+            self.assertEqual(vision.clipboard_files(), [])
+
+    def test_powershell_error_is_not_a_crash(self):
+        from core import vision
+
+        with mock.patch.object(vision.subprocess, "run") as run:
+            run.side_effect = OSError("нет powershell")
+            self.assertEqual(vision.clipboard_files(), [])
+
+    def test_limit_is_eight_files(self):
+        from core import vision
+
+        lines = "\n".join("C:\\f%d.docx" % i for i in range(20))
+        with mock.patch.object(vision.subprocess, "run") as run, mock.patch.object(
+            vision.os.path, "isfile", lambda p: True
+        ):
+            run.return_value = types.SimpleNamespace(returncode=0, stdout=lines)
+            self.assertEqual(len(vision.clipboard_files()), 8)
+
+
 if __name__ == "__main__":
     unittest.main()

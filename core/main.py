@@ -50,7 +50,7 @@ from .mousehook import MousePtt
 from .stt import Stt
 from .tray import start_tray
 from .tts import Tts, remove as remove_mp3
-from .vision import capture, clipboard_text, grab_clipboard
+from .vision import capture, clipboard_files, clipboard_text, grab_clipboard
 from .webread import fetch_text, find_urls
 
 _log = log.get("kara.main")
@@ -988,6 +988,42 @@ class Kara:
                 seen.append(d)
         return seen
 
+    #: Насколько глубоко заглядывать во вложенные папки известных каталогов.
+    SEARCH_DEPTH = 4
+    #: Сколько файлов просматривать на каждом уровне (защита от гигантских папок).
+    SEARCH_LIMIT = 4000
+
+    def _search_nested(self, raw: str) -> list:
+        """Ищет файл по имени во вложенных папках известных каталогов.
+
+        Уровни перебираем по одному и останавливаемся на первом, где что-то
+        нашлось: так поиск остаётся предсказуемым по времени.
+        """
+        wanted = raw.lower()
+        for depth in range(1, self.SEARCH_DEPTH + 1):
+            pattern = "/".join(["*"] * depth)
+            found = []
+            seen = 0
+            for root in self._search_dirs():
+                if not root.is_dir():
+                    continue
+                try:
+                    items = list(root.glob(pattern))
+                except OSError:
+                    continue
+                for path in items:
+                    seen += 1
+                    if seen > self.SEARCH_LIMIT:
+                        break
+                    try:
+                        if path.is_file() and path.name.lower() == wanted:
+                            found.append(path)
+                    except OSError:
+                        continue
+            if found:
+                return found
+        return []
+
     def _resolve_file(self, name: str, allowed: set):
         """Ищет файл по имени: полный путь или поиск в понятных папках.
 
@@ -1014,7 +1050,16 @@ class Kara:
             except OSError:
                 continue
         if not matches:
-            return None, "Файл «%s» не найден в Documents, на рабочем столе и в загрузках." % raw
+            # Вложенные папки: файл «Документы\Личное\…» по имени не находился,
+            # хотя лежал в «Документах» (живая проверка 04.11.2026).
+            matches = self._search_nested(raw)
+        if not matches:
+            return (
+                None,
+                "Файл «%s» не найден: смотрела Документы (и вложенные папки до %d уровней), "
+                "рабочий стол и загрузки. Если файл в другом месте — назови полный путь."
+                % (raw, self.SEARCH_DEPTH),
+            )
         if len(matches) > 1:
             return None, "Нашла несколько файлов с таким именем: %s. Уточни, какой нужен." % "; ".join(
                 str(m) for m in matches[:5]
@@ -1472,6 +1517,11 @@ class Kara:
             txt = clipboard_text()
             if txt and txt.strip():
                 return ("text", txt.strip())
+            # В буфере может лежать ФАЙЛ, а не текст: тогда прикладываем его
+            # вложением (раньше в этом случае не приходило ничего).
+            files = clipboard_files()
+            if files:
+                return ("files", files)
             return None
 
         try:
@@ -1479,6 +1529,17 @@ class Kara:
             if grabbed is None:
                 _log.info("Буфер обмена пуст")
                 await self.speak("Буфер обмена пуст. Скопируй что-нибудь и нажми ещё раз.")
+                return
+            if grabbed[0] == "files":
+                paths = grabbed[1]
+                _log.info("Буфер: файлов %d", len(paths))
+                await self.do_chat(
+                    {
+                        "text": "Пользователь скопировал файлы в буфер обмена — посмотри их.",
+                        "files": paths,
+                        "voice": False,
+                    }
+                )
                 return
             if grabbed[0] == "image":
                 snap = grabbed[1]

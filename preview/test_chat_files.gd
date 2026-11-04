@@ -22,6 +22,11 @@ func _initialize() -> void:
 	preview.set("settings_writes", false)
 
 
+func _on_sent(payload: Dictionary, sink: Array) -> void:
+	# Тестовый приёмник: сюда попадает то, что окно отправило бы в ядро.
+	sink.append(payload)
+
+
 func _check(label: String, ok: bool) -> void:
 	checks += 1
 	print("[files] %s %s" % ["PASS" if ok else "FAIL", label])
@@ -53,9 +58,10 @@ func _run() -> void:
 		_check("кнопка видима (текст: %s)" % btn.text, btn.visible and btn.text == "Добавить файл")
 		_check("есть подсказка о лимите файлов", not btn.tooltip_text.is_empty())
 
-	# Настройка диалога: системный, файловая система, выбор нескольких файлов.
+	# Настройка диалога: ВСТРОЕННЫЙ (системный не отдавал files_selected —
+	# файл выбирался, но до ядра не доходил), файловая система, несколько файлов.
 	var dlg: FileDialog = preview._ensure_file_dialog()
-	_check("диалог системный (use_native_dialog)", dlg != null and dlg.use_native_dialog)
+	_check("диалог встроенный (use_native_dialog == false)", dlg != null and not dlg.use_native_dialog)
 	if dlg != null:
 		_check("доступ к файловой системе", dlg.access == FileDialog.ACCESS_FILESYSTEM)
 		_check("можно выбрать несколько файлов", dlg.file_mode == FileDialog.FILE_MODE_OPEN_FILES)
@@ -99,6 +105,28 @@ func _run() -> void:
 	files = preview.get("chat_files")
 	_check("очистка убрала файлы", files.is_empty())
 	_check("строка вложений скрылась", attach != null and not attach.visible)
+
+	# ГЛАВНАЯ проверка: пути вложений действительно уходят в ядро вместе с текстом.
+	# Раньше файл выбирался, но до Кары доходила только подпись (жалоба владельца).
+	var sent: Array = []
+	preview.set("chat_send_callable", Callable(self, "_on_sent").bind(sent))
+	preview._chat_files_dropped(PackedStringArray(["C:/tmp/Ф18 ПРОТИВОВИРУСНЫЕ СРЕДСТВА.docx"]))
+	preview.chat_input.text = "посмотри файл"
+	preview._chat_send()
+	await _frames(2)
+	_check("сообщение отправлено через проверяемый канал (%d)" % sent.size(), sent.size() == 1)
+	if sent.size() == 1:
+		var payload: Dictionary = sent[0]
+		var paths: Array = payload.get("files", [])
+		_check("вложения ушли в сообщении (%d)" % paths.size(), paths.size() == 1)
+		if paths.size() == 1:
+			_check(
+				"путь передан как есть («%s»)" % String(paths[0]),
+				String(paths[0]) == "C:/tmp/Ф18 ПРОТИВОВИРУСНЫЕ СРЕДСТВА.docx"
+			)
+		_check("текст сообщения на месте", String(payload.get("text", "")) == "посмотри файл")
+	preview.set("chat_send_callable", Callable())
+	preview._chat_unlock()
 
 	print("[files] проверок %d, провалов %d" % [checks, fails.size()])
 	if fails.size() > 0:

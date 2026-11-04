@@ -217,6 +217,9 @@ var confirm_deadline := 0.0
 # Тестовый шов: e2e-сцена подменяет отправку ответа, чтобы не поднимать мост.
 # В обычной работе пусто → ответ уходит в сокет.
 var confirm_send_callable := Callable()
+#: Тестовый шов: если задан, отправка сообщения в чате идёт через него (в проверках
+#: так видно, что именно уходит в ядро, — вложения в том числе).
+var chat_send_callable := Callable()
 var chat_files := PackedStringArray()
 var chat_pending := false
 var chat_placed := false
@@ -1593,6 +1596,12 @@ func _build_chat_window() -> void:
 	chat_win.always_on_top = true
 	chat_win.visible = false
 	chat_win.files_dropped.connect(_chat_files_dropped)
+	# Файлы принимаем и в ГЛАВНОМ окне: если курсор над аватаром, событие
+	# приходит главному окну, а не окну чата — раньше такое перетаскивание
+	# просто терялось.
+	var root_window := get_window()
+	if root_window != null and root_window != chat_win:
+		root_window.files_dropped.connect(_chat_files_dropped)
 	chat_win.window_input.connect(_chat_window_input)
 	chat_win.close_requested.connect(_chat_hide)
 	var panel := PanelContainer.new()
@@ -1768,14 +1777,28 @@ func _chat_send() -> void:
 		var names: Array[String] = []
 		for p in files:
 			names.append(String(p).get_file())
-		_chat_append("[color=#8b93a2][i]Вложения: %s[/i][/color]" % _chat_esc(", ".join(names)))
+		# Явно показываем, что приложено и ЖДЁМ подтверждения от ядра: раньше
+		# понять, ушло вложение или нет, можно было только опытным путём.
+		_chat_append("[color=#8b93a2][i]Приложено: %s — жду подтверждения от Кары[/i][/color]" % _chat_esc(", ".join(names)))
 	chat_input.text = ""
 	chat_files = PackedStringArray()
 	_chat_refresh_attach()
 	chat_pending = true
 	chat_send_btn.disabled = true
 	chat_unlock_at = Time.get_ticks_msec() + CHAT_TIMEOUT_MS
-	ws.send_text(JSON.stringify({"type": "chat_user", "text": text, "files": Array(files), "voice": chat_voice.button_pressed}))
+	var payload := {
+		"type": "chat_user",
+		"text": text,
+		# Пути передаём КАК ЕСТЬ, строкой: искажать или «озвучивать» их нельзя —
+		# иначе ядро ищет файл по ослышке (живой случай: «Ф18 ПРОТИВОВИРУСНЫЕ
+		# СРЕДСТВА.docx» дошло как «ГВ-экно»).
+		"files": Array(files),
+		"voice": chat_voice.button_pressed,
+	}
+	if chat_send_callable.is_valid():
+		chat_send_callable.call(payload)
+	else:
+		ws.send_text(JSON.stringify(payload))
 
 func _chat_unlock() -> void:
 	chat_pending = false
@@ -1860,12 +1883,14 @@ func _confirm_tick() -> void:
 			_chat_append("[color=#8b93a2][i]Ответа не было — отменила[/i][/color]")
 
 
-func _ensure_file_dialog() -> FileDialog:	# Диалог системный (use_native_dialog): в отдельном окне чата собственный
-	# Godot-диалог выглядел бы ещё одним окном поверх, а привычный проводник
-	# Windows понятнее и умеет то, что нужно (несколько файлов, фильтры, диск).
+func _ensure_file_dialog() -> FileDialog:
+	# Диалог — ВСТРОЕННЫЙ (use_native_dialog = false). Системный проводник в
+	# отдельном окне чата не отдавал files_selected: файл выбирался, но до Кары
+	# не доходил (живая проверка 04.11.2026, жалоба владельца). Встроенный диалог
+	# сигнал отдаёт всегда, а фильтры и выбор нескольких файлов у него тоже есть.
 	if chat_file_dialog == null:
 		chat_file_dialog = FileDialog.new()
-		chat_file_dialog.use_native_dialog = true
+		chat_file_dialog.use_native_dialog = false
 		chat_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
 		chat_file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
 		chat_file_dialog.title = "Что показать Каре"

@@ -2,6 +2,9 @@ import base64
 import ctypes
 import ctypes.wintypes
 import io
+import os
+import subprocess
+import sys
 import time
 
 from PIL import Image, ImageGrab
@@ -129,6 +132,41 @@ def _open_clipboard(attempts: int = 3, delay: float = 0.03) -> bool:
             time.sleep(delay)
     return False
 
+
+
+def clipboard_files() -> list:
+    """Пути файлов из буфера обмена (скопированы в Проводнике).
+
+    Windows держит их в формате CF_HDROP; проще всего спросить PowerShell
+    (Get-Clipboard -Format FileDropList). Нужно для F8: если скопирован файл,
+    текста в буфере нет, и раньше Кара не получала ничего.
+    """
+    if sys.platform != "win32":
+        return []
+    try:
+        done = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        _log.warning("Список файлов из буфера не прочитан: %s", e.__class__.__name__)
+        return []
+    if done.returncode != 0:
+        return []
+    paths = []
+    for line in (done.stdout or "").splitlines():
+        item = line.strip().strip('"')
+        if item and os.path.isfile(item):
+            paths.append(item)
+    return paths[:8]
 
 def clipboard_text() -> str:
     if not _open_clipboard():

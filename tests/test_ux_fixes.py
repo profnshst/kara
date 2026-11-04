@@ -171,6 +171,24 @@ class ModernDocxTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn("<w:b/>", xml, "строка заголовка не выделена полужирным")
         self.assertIn("tblHeader", xml, "заголовок не повторяется на новых страницах")
 
+    def test_inline_bold_and_italic(self):
+        """Word умеет rich-текст: «**важно**» становится полужирным, «*курсив*» — курсивом."""
+        target = self.tempdir / "Разметка.docx"
+        docs.create_docx(
+            str(target),
+            "Отчёт",
+            [{"type": "paragraph", "text": "Это **важно**, а это *курсив* и счёт 2*3."}],
+        )
+        xml = self._xml(target, "word/document.xml")
+        self.assertIn("<w:b/>", xml, "жирный не применился")
+        self.assertIn("<w:i/>", xml, "курсив не применился")
+        self.assertNotIn("**", xml, "звёздочки попали в текст")
+        text = docs.read_document(str(target))
+        self.assertIn("важно", text)
+        self.assertIn("курсив", text)
+        self.assertIn("2*3", text, "обычная звёздочка не должна съедаться")
+        self.assertNotIn("*", text.replace("2*3", ""), "пометки разметки попали в текст")
+
     def test_file_limit_is_600_mb(self):
         self.assertEqual(docs.MAX_FILE_BYTES, 600 * 1024 * 1024)
 

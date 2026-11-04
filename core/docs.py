@@ -442,11 +442,12 @@ def _add_table(doc, rows, style: str = ""):
     for r, row in enumerate(rows):
         for c, value in enumerate(row):
             cell = table.cell(r, c)
-            cell.text = value
+            paragraph = cell.paragraphs[0]
+            _add_runs(paragraph, str(value))
             if r == 0:
-                for paragraph in cell.paragraphs:
-                    for run in paragraph.runs:
-                        run.bold = True
+                # Первая строка — заголовок: полужирный, как принято в Word.
+                for run in paragraph.runs:
+                    run.bold = True
     if len(rows) > 1:
         _repeat_header_row(table)
     return table
@@ -466,20 +467,48 @@ def _repeat_header_row(table) -> None:
         _log.debug("Не удалось включить повтор заголовка: %s", _short(e))
 
 
+_INLINE_RE = re.compile(r"\*\*(.+?)\*\*|\*(.+?)\*")
+
+
+def _add_runs(paragraph, text: str) -> None:
+    """Добавляет текст в абзац, понимая **жирный** и *курсив*.
+
+    Word умеет rich-текст, и владелец попросил этим пользоваться: модели проще
+    пометить важное звёздочками, чем описывать словами. Текст без пометок
+    остаётся одним run — внешне ничего не меняется.
+    """
+    text = _clean(text)
+    if "**" not in text and "*" not in text:
+        paragraph.add_run(text)
+        return
+    pos = 0
+    for match in _INLINE_RE.finditer(text):
+        if match.start() > pos:
+            paragraph.add_run(text[pos : match.start()])
+        bold, italic = match.group(1), match.group(2)
+        run = paragraph.add_run(bold if bold is not None else italic)
+        run.bold = bold is not None
+        run.italic = italic is not None
+        pos = match.end()
+    if pos < len(text):
+        paragraph.add_run(text[pos:])
+
+
 def _add_block(doc, block, index: int) -> None:
     if not isinstance(block, dict):
         raise DocError("Блок %d должен быть словарём" % (index + 1))
     kind = str(block.get("type", "")).strip().lower()
     if kind == "heading":
-        doc.add_heading(_block_text(block, index), level=_block_level(block, index))
+        paragraph = doc.add_heading("", level=_block_level(block, index))
+        _add_runs(paragraph, _block_text(block, index))
     elif kind == "paragraph":
-        doc.add_paragraph(_block_text(block, index))
+        _add_runs(doc.add_paragraph(), _block_text(block, index))
     elif kind == "list":
         items = block.get("items")
         if not isinstance(items, (list, tuple)):
             raise DocError("В блоке %d (список) нет списка items" % (index + 1))
         for item in items:
-            doc.add_paragraph(_clean(item), style="List Bullet")
+            _add_runs(doc.add_paragraph(style="List Bullet"), str(item))
     elif kind == "table":
         _add_table(doc, _block_rows(block, index))
     else:
@@ -563,12 +592,13 @@ def _apply_edit(doc, edit, index: int) -> None:
     elif op == "append_paragraph":
         if "text" not in edit:
             raise DocError("В правке %d нет поля text" % (index + 1))
-        doc.add_paragraph(_clean(edit.get("text")))
+        _add_runs(doc.add_paragraph(), str(edit.get("text") or ""))
     elif op == "append_heading":
         if "text" not in edit:
             raise DocError("В правке %d нет поля text" % (index + 1))
         level = _block_level({"level": edit.get("level", 1)}, index)
-        doc.add_heading(_clean(edit.get("text")), level=level)
+        paragraph = doc.add_heading("", level=level)
+        _add_runs(paragraph, str(edit.get("text") or ""))
     elif op == "append_table":
         _add_table(doc, _block_rows(edit, index))
     elif op == "clear":

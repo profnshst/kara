@@ -12,8 +12,16 @@ _log = log.get("kara.tray")
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_NAME = "Kara"
-AUTHOR_EMAIL = "usershst@yandex.ru"
+#: Контакт автора в «О программе». Пусто по умолчанию: установщик передают другим
+#: людям, и личный адрес в поставке не нужен. Впишите сюда строку — она появится
+#: в «О программе» сама (см. contact_line()).
+AUTHOR_EMAIL = ""
 ABOUT_TITLE = "О программе — Кара"
+
+
+def contact_line() -> str:
+    """Строка с контактом для «О программе» (пустая, если контакт не задан)."""
+    return "\n\nПо всем вопросам пишите: %s" % AUTHOR_EMAIL if AUTHOR_EMAIL else ""
 
 
 def autostart_command() -> str:
@@ -84,14 +92,22 @@ def build_about_text(s: dict | None = None) -> str:
         "  preview\\settings.cfg — окно, яркость, бледность\n"
         "  settings.json — клавиши и громкость (редактируется в «Настройке…»)\n"
         "  история диалога и логи — в каталоге данных пользователя\n\n"
-        "По всем вопросам пишите автору:"
-    ) % (VERSION, ptt, see, clip, mouse, chat)
+        "Память Кары:\n"
+        "  долгосрочная — memory.md в каталоге данных (можно править руками);\n"
+        "  пункты трея «Что Кара помнит…» и «Очистить память».\n\n"
+        "Документы и браузер:\n"
+        "  Кара читает docx, pdf, xlsx и текст, создаёт документы Word и PDF,\n"
+        "  правит Word в копии и работает в браузере Edge (с подтверждениями)."
+        "%s"
+    ) % (VERSION, ptt, see, clip, mouse, chat, contact_line())
 
 
 def show_about(s: dict | None = None) -> None:
     text = build_about_text(s)
+    # Контакт автора может быть пустым (личный адрес в поставке не нужен):
+    # тогда строка про «пишите» просто не появляется.
     ps = _ABOUT_PS.replace(
-        "%TEXT%", (text + "\n" + AUTHOR_EMAIL).replace("\n", "\r\n")
+        "%TEXT%", (text + contact_line()).replace("\n", "\r\n")
     ).replace("%EMAIL%", AUTHOR_EMAIL)
     b64 = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
     try:
@@ -113,7 +129,7 @@ def show_about(s: dict | None = None) -> None:
         pass
     import ctypes
 
-    ctypes.windll.user32.MessageBoxW(0, text + "\n" + AUTHOR_EMAIL, ABOUT_TITLE, 0x40)
+    ctypes.windll.user32.MessageBoxW(0, text + contact_line(), ABOUT_TITLE, 0x40)
 
 
 def _message_box(title: str, text: str) -> None:

@@ -11,10 +11,16 @@ param(
   [string]$Iscc = '',
   [switch]$SkipExport,
   [switch]$SkipInstaller,
-  [switch]$RefreshPython
+  [switch]$RefreshPython,
+  # CUDA-библиотеки для ускорения распознавания на NVIDIA (~2 ГБ). По умолчанию
+  # их нет: на машинах без NVIDIA это мёртвый груз, а ctranslate2 откатывается на CPU.
+  [switch]$WithCuda
 )
 
 $ErrorActionPreference = 'Stop'
+# Ни один дочерний Python в сборке не должен писать байткод: .pyc помнит пути
+# сборочной машины (co_filename), а в поставке ему делать нечего.
+$env:PYTHONDONTWRITEBYTECODE = '1'
 $root = $PSScriptRoot
 $stage = Join-Path $root 'installer\stage\Kara'
 $version = (Get-Content (Join-Path $root 'VERSION') -Raw).Trim()
@@ -92,11 +98,33 @@ Step "Проверка комплектного Python"
 $py = Join-Path $stage 'python\python.exe'
 if (-not (Test-Path -LiteralPath $py)) { throw "В стенде нет python\python.exe" }
 if ($RefreshPython) {
-  & $py -m pip install --no-warn-script-location -r (Join-Path $root 'requirements.txt')
+  # В embeddable-сборке Python НЕТ pip (проверено: «No module named pip»), поэтому
+  # ставим зависимости pip'ом окружения разработки в site-packages стенда. Так же
+  # обновляются и колёса: lxml для python-docx, et-xmlfile для openpyxl и прочее.
+  $devPy = Join-Path $root '.venv\Scripts\python.exe'
+  if (-not (Test-Path -LiteralPath $devPy)) { throw "Нет окружения разработки: $devPy" }
+  & $devPy -m pip install --no-warn-script-location --upgrade --no-compile `
+    --target (Join-Path $stage 'python\Lib\site-packages') -r (Join-Path $root 'requirements.txt')
   if ($LASTEXITCODE -ne 0) { throw 'pip install в комплектный Python не удался' }
+  if ($WithCuda) {
+    Step "CUDA для распознавания (опция -WithCuda, ~2 ГБ)"
+    & $devPy -m pip install --no-warn-script-location --upgrade --no-compile `
+      --target (Join-Path $stage 'python\Lib\site-packages') nvidia-cublas-cu12 nvidia-cudnn-cu12
+    if ($LASTEXITCODE -ne 0) { throw 'pip install CUDA-библиотек не удался' }
+  }
 }
-& $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice; print('зависимости ок')"
+& $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice, docx, openpyxl, pypdf; print('зависимости ок')"
 if ($LASTEXITCODE -ne 0) { throw 'В комплектном Python не хватает зависимостей (запустите build.ps1 -RefreshPython)' }
+
+# Байткод, снятый при сборке, помнит пути сборочной машины (co_filename в .pyc) —
+# в поставке ему делать нечего: получатель увидел бы в ней F:\Кара\.venv\...
+# (pip тоже компилирует .pyc, поэтому он ставится с --no-compile и подчищается тут).
+$pyc = @(Get-ChildItem (Join-Path $stage 'python') -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.Extension -eq '.pyc' })
+foreach ($item in $pyc) { Remove-Item -LiteralPath $item.FullName -Force -ErrorAction SilentlyContinue }
+Get-ChildItem (Join-Path $stage 'python') -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
+  ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+Write-Host ("Байткод в поставке: удалено {0} файлов" -f $pyc.Count)
 
 # --- tkinter в комплектном Python ---
 # Embeddable-сборка Python идёт без tkinter, а диалоги «Настройка…» и «API-ключ…»
@@ -142,6 +170,18 @@ if ($LASTEXITCODE -ne 0) { throw 'tkinter не импортируется в к�
 Step "Проверка соответствия стенда исходникам"
 & (Join-Path $root 'scripts\verify_stage.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'Стенд не прошёл проверку' }
+
+# Последняя уборка перед упаковкой: проверки выше тоже запускают Python, а он мог
+# оставить байткод (несмотря на PYTHONDONTWRITEBYTECODE у уже собранных пакетов).
+$pycLeft = @(Get-ChildItem (Join-Path $stage 'python') -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.Extension -eq '.pyc' })
+foreach ($item in $pycLeft) { Remove-Item -LiteralPath $item.FullName -Force -ErrorAction SilentlyContinue }
+Get-ChildItem (Join-Path $stage 'python') -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
+  ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+if ($pycLeft.Count -gt 0) { Write-Host ("Убрано байткода перед упаковкой: {0}" -f $pycLeft.Count) }
+# И исходники ядра: тот же смысл — в поставке не должно быть чужих путей.
+Get-ChildItem (Join-Path $stage 'core') -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
+  ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 
 # --- установщик ---
 if (-not $SkipInstaller) {

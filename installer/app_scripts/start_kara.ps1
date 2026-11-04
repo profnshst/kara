@@ -40,8 +40,12 @@ function Test-KaraPort([int]$Port) {
 }
 
 & (Join-Path $PSScriptRoot 'stop_kara.ps1')
+# Порт берём из окружения: ядро и окно читают KARA_BRIDGE_PORT (и BRIDGE_PORT как
+# историческое имя). При жёстком 9876 с нестандартным портом лаунчер ждал бы
+# впустую и поднимал окно раньше ядра.
+$bridgePort = if ($env:KARA_BRIDGE_PORT) { [int]$env:KARA_BRIDGE_PORT } elseif ($env:BRIDGE_PORT) { [int]$env:BRIDGE_PORT } else { 9876 }
 foreach ($i in 1..20) {
-  if (-not (Test-KaraPort 9876)) { break }
+  if (-not (Test-KaraPort $bridgePort)) { break }
   Start-Sleep -Milliseconds 200
 }
 
@@ -56,7 +60,7 @@ $exe = Join-Path $root 'preview\Kara.exe'
 
 Start-Process -FilePath $pyw -ArgumentList '-u', '-m', 'core.main' -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $coreOut -RedirectStandardError $coreErr
 foreach ($i in 1..20) {
-  if (Test-KaraPort 9876) { break }
+  if (Test-KaraPort $bridgePort) { break }
   Start-Sleep -Milliseconds 200
 }
 if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -RedirectStandardOutput $winOut -RedirectStandardError $winErr }

@@ -28,6 +28,12 @@ const BRIDGE_TIMEOUT_S := 25.0
 const SLEEP_POLL_S := 0.25
 const QUIT_CONFIRM_MS := 3000
 const BACKOFF_STEPS: Array[float] = [1.0, 2.0, 4.0, 8.0, 30.0]
+#: Отступ области окна вокруг отрисованной фигуры (пиксели).
+const CONTENT_MARGIN := 12.0
+#: Через сколько после изменения сцены замерять область (кадры должны устояться).
+const CONTENT_MEASURE_DELAY := 0.4
+#: Ниже этой доли площади замер считается мусором и не применяется.
+const CONTENT_MIN_AREA := 0.08
 const VRM_SHAPES := {
 	"blink": 13,
 	"blink_l": 15,
@@ -131,8 +137,15 @@ var model_error := ""
 var passthrough_dirty := true
 var passthrough_block := false
 # Последняя область, отправленная в window_set_mouse_passthrough (SetWindowRgn):
-# 0 точек — всё окно, 3 точки — форма вне окна (сквозной клик), 4 — силуэт.
+# 0 точек — всё окно, 4 — силуэт.
 var passthrough_poly := PackedVector2Array()
+#: Реально отрисованная область аватара в пикселях окна (по альфе кадра).
+#: Именно она задаёт форму окна: у скиннед-меша габариты «в покое» в разы больше
+#: самой фигуры, и расчёт по ним обрезал Кару с боков и снизу.
+var content_rect := Rect2()
+#: Таймер до замера области; -1 — замер не запланирован.
+var content_measure_wait := -1.0
+var content_measuring := false
 var ui_mode := "dialog"
 var win_visible := false
 var win_alpha := 0.0
@@ -322,9 +335,11 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_UP:
 			camera.position.z = maxf(camera.position.z - cam_step, cam_min)
 			passthrough_dirty = true
+			_schedule_content_measure(true)
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
 			camera.position.z = minf(camera.position.z + cam_step, cam_max)
 			passthrough_dirty = true
+			_schedule_content_measure(true)
 	elif event is InputEventMouseMotion and drag_active:
 		DisplayServer.window_set_position(DisplayServer.window_get_position() + Vector2i(get_viewport().get_mouse_position()) - drag_off)
 		passthrough_dirty = true
@@ -345,6 +360,11 @@ func _process(delta: float) -> void:
 	avatar_root.position.y = sin(bob_time * 1.3) * 0.005 + sin(bob_time * 0.9 + 1.7) * 0.002
 	_poll_bridge(delta)
 	_update_window_fade(delta)
+	if content_measure_wait >= 0.0:
+		content_measure_wait -= delta
+		if content_measure_wait < 0.0:
+			content_measure_wait = -1.0
+			_measure_content_rect()
 	if passthrough_dirty:
 		_update_passthrough()
 	_animate_led()
@@ -408,6 +428,8 @@ func _load_model(index: int) -> void:
 	_update_hint()
 	# Модель появилась — область захвата мыши считаем заново по её габаритам.
 	passthrough_dirty = true
+	# ... и замеряем реально отрисованную фигуру: габариты скиннед-меша не годятся.
+	_schedule_content_measure(true)
 
 func _model_error(text: String) -> void:
 	# Провал загрузки не должен оставлять приложение невидимым и молчащим:
@@ -576,6 +598,10 @@ func _update_window_fade(delta: float) -> void:
 		win_alpha = move_toward(win_alpha, target, delta / maxf(fade_seconds, 0.05))
 		if (was <= 0.0) != (win_alpha <= 0.0):
 			_apply_passthrough(win_alpha > 0.0)
+			if win_alpha > 0.0:
+				# Окно только что стало видимым: фигура могла сместиться (зум,
+				# смена модели) — обновляем замер области.
+				_schedule_content_measure()
 		_apply_window_alpha()
 
 func _apply_window_alpha() -> void:
@@ -592,9 +618,14 @@ func _apply_window_alpha() -> void:
 		_set_fade_alpha(m as Material, win_alpha)
 
 func _apply_passthrough(block: bool) -> void:
+	var changed := passthrough_block != block
 	passthrough_block = block
 	passthrough_dirty = true
 	_update_passthrough()
+	if changed:
+		# Смена «ловлю мышь / пропускаю» — тоже повод перерисовать окно: при
+		# скрытии Кары система иначе оставляет на экране куски прежнего кадра.
+		_force_repaint()
 
 func _update_passthrough() -> void:
 	# Пересчитывается не каждый кадр, а по флагу passthrough_dirty:
@@ -611,21 +642,78 @@ func _update_passthrough() -> void:
 		# Подложка/подсказка — полноэкранные наложения, а SetWindowRgn обрезает
 		# и отрисовку тоже: в этих режимах ловим (и рисуем) окно целиком.
 		poly = PackedVector2Array()
-	elif not passthrough_block:
-		# Окно скрыто: трюк с формой вне окна — мышь проходит сквозь.
-		poly = PackedVector2Array([Vector2(-100, -100), Vector2(-98, -100), Vector2(-100, -98)])
 	else:
-		var r := _silhouette_rect()
-		poly = PackedVector2Array([
-			r.position,
-			Vector2(r.end.x, r.position.y),
-			r.end,
-			Vector2(r.position.x, r.end.y),
-		])
+		if not passthrough_block:
+			# Окно скрыто: форма из трёх точек вне окна — мышь проходит сквозь
+			# (на Windows это SetWindowRgn). Флаг WINDOW_FLAG_MOUSE_PASSTHROUGH
+			# для этого не годится: проверено на 4.7.2 — он не выставляет
+			# WS_EX_TRANSPARENT ни одному окну процесса.
+			#
+			# Меняем форму только здесь и только при скрытии/показе: смену формы
+			# Windows не перерисовывает сам, поэтому ниже вызываем _force_repaint.
+			poly = PackedVector2Array([Vector2(-100, -100), Vector2(-98, -100), Vector2(-100, -98)])
+		else:
+			poly = _region_poly()
 	# Последняя отправленная область: нужна проверкам и диагностике (ровно то,
 	# что ушло в SetWindowRgn). Поведение не меняется.
+	var changed := poly != passthrough_poly
 	passthrough_poly = poly
 	DisplayServer.window_set_mouse_passthrough(poly)
+	if changed and not drag_mode and not drag_active:
+		# Область действительно изменилась (загрузка модели, зум) — просим
+		# систему перерисовать окно, иначе останутся старые пиксели.
+		_force_repaint()
+
+
+func _region_poly() -> PackedVector2Array:
+	var r := _silhouette_rect()
+	return PackedVector2Array([
+		r.position,
+		Vector2(r.end.x, r.position.y),
+		r.end,
+		Vector2(r.position.x, r.end.y),
+	])
+
+
+func _force_repaint() -> void:
+	# Сдвиг на пиксель и обратно: Windows перерисовывает окно целиком, иначе
+	# SetWindowRgn оставляет на экране куски прежнего кадра («хвост причёски»
+	# при исчезании Кары).
+	var pos := DisplayServer.window_get_position()
+	DisplayServer.window_set_position(pos + Vector2i(1, 0))
+	DisplayServer.window_set_position(pos)
+
+
+func _schedule_content_measure(invalidate: bool = false) -> void:
+	# Замер читает кадр с GPU: делаем это не каждый кадр, а по событию.
+	if invalidate:
+		content_rect = Rect2()
+	content_measure_wait = CONTENT_MEASURE_DELAY
+
+
+func _measure_content_rect() -> void:
+	if content_measuring or avatar == null or not avatar.visible or win_alpha < 0.5:
+		return
+	content_measuring = true
+	await RenderingServer.frame_post_draw
+	content_measuring = false
+	if avatar == null or not avatar.visible or win_alpha < 0.5:
+		return
+	var img := get_viewport().get_texture().get_image()
+	if img == null:
+		return
+	var used := Rect2(img.get_used_rect())
+	if used.size.x <= 0.0 or used.size.y <= 0.0:
+		return
+	var win_size := Vector2(DisplayServer.window_get_size())
+	used = used.grow(CONTENT_MARGIN).intersection(Rect2(Vector2.ZERO, win_size))
+	if used.size.x * used.size.y < win_size.x * win_size.y * CONTENT_MIN_AREA:
+		return
+	if used == content_rect:
+		return
+	content_rect = used
+	passthrough_dirty = true
+
 
 func _silhouette_rect() -> Rect2:
 	# Область окна, которую занимает Кара. Координаты локальные для окна:
@@ -633,45 +721,46 @@ func _silhouette_rect() -> Rect2:
 	# координаты клиентской области.
 	#
 	# ВАЖНО: SetWindowRgn обрезает не только ввод, но и отрисовку. Ошибка в
-	# прямоугольнике = невидимая Кара. Именно это и произошло: вместо мировой
-	# точки бралась локальная поза кости, проекция оказалась за пределами окна,
-	# прямоугольник выродился в полоску 32 px — и окно обрезалось до 2.6% площади.
-	# Поэтому прямоугольник считаем по проекции габаритов модели, а при любой
-	# неопределённости отдаём заведомо валидную область.
+	# прямоугольнике = обрезанная Кара. Именно это и произошло: расчёт по
+	# габаритам скиннед-меша (bind-поза) давал 2272x4623 px при реальных
+	# 500x740 — прямоугольник падал в «безопасные» 70% окна и срезал по 40 px
+	# с боков и 135 px снизу. Поэтому основной источник — замер отрисованных
+	# пикселей, а при любой неопределённости отдаём окно целиком.
 	var win_size := Vector2(DisplayServer.window_get_size())
-	var safe := _safe_rect(win_size)
+	var full := Rect2(Vector2.ZERO, win_size)
+	var measured := content_rect
+	if measured.size.x > 0.0 and measured.size.y > 0.0:
+		if hint.visible:
+			# Подсказка — часть того же окна, отрезать её нельзя.
+			measured = measured.merge(Rect2(hint.position, hint.size).grow(8.0))
+		measured = measured.intersection(full)
+		if measured.size.x >= win_size.x * 0.15 and measured.size.y >= win_size.y * 0.15:
+			return measured
 	var cam := get_viewport().get_camera_3d()
 	if cam == null or avatar == null:
-		return safe
+		return full
 	var aabb := _combined_aabb(avatar)
 	if aabb.size.length() <= 0.0:
-		return safe
+		return full
 	var min_p := Vector2(INF, INF)
 	var max_p := Vector2(-INF, -INF)
 	for i in 8:
 		var point: Vector3 = avatar.global_transform * aabb.get_endpoint(i)
 		if cam.is_position_behind(point):
-			return safe
+			return full
 		var projected := cam.unproject_position(point)
 		if not (is_finite(projected.x) and is_finite(projected.y)):
-			return safe
+			return full
 		min_p = min_p.min(projected)
 		max_p = max_p.max(projected)
 	var rect := Rect2(min_p, max_p - min_p).grow(16.0)
 	if hint.visible:
-		# Подсказка — часть того же окна, отрезать её нельзя.
 		rect = rect.merge(Rect2(hint.position, hint.size).grow(8.0))
-	rect = rect.intersection(Rect2(Vector2.ZERO, win_size))
+	rect = rect.intersection(full)
 	if rect.size.x < win_size.x * 0.15 or rect.size.y < win_size.y * 0.15:
-		return safe
+		return full
 	return rect
 
-
-func _safe_rect(win_size: Vector2) -> Rect2:
-	# Заведомо валидная область: 70% окна по центру. Лучше занять лишнее
-	# место, чем обрезать аватар до невидимости.
-	var size := Vector2(win_size.x * 0.7, win_size.y * 0.7)
-	return Rect2((win_size - size) * 0.5, size)
 
 func _set_drag_mode(on: bool) -> void:
 	if drag_mode == on:

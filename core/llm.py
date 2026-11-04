@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from datetime import datetime
 
 from openai import OpenAI
@@ -441,6 +442,29 @@ class Llm:
             return "Готово: %s" % text
         return "Готово."
 
+    #: Модель иногда присылает разметку вызова инструмента ПРЯМО В ТЕКСТ ответа
+    #: («<|DSML|invoke name="browser">…»). Пользователю это показывать нельзя: это не
+    #: ответ, а сломанный вызов. Живая проверка 04.11.2026: Кара «ответила» ровно
+    #: такой разметкой, и письмо агента осталось без ответа.
+    TOOL_MARKUP_RE = re.compile(
+        r"<\|?\s*/?\s*DSML|</?DSML|<\s*/?\s*(?:invoke|parameter|function_calls)\b|antml:",
+        re.IGNORECASE,
+    )
+
+    def looks_like_tool_markup(self, text: str) -> bool:
+        """Похож ли текст ответа на разметку вызова инструмента."""
+        return bool(text) and bool(self.TOOL_MARKUP_RE.search(text))
+
+    def strip_tool_markup(self, text: str) -> str:
+        """Убирает разметку вызова из текста, оставляя обычные слова."""
+        if not text:
+            return ""
+        cleaned = self.TOOL_MARKUP_RE.sub(" ", text)
+        cleaned = re.sub(
+            r"</?(?:invoke|parameter|function_calls)[^>]*>", " ", cleaned, flags=re.I
+        )
+        return re.sub(r"\s{2,}", " ", cleaned).strip()
+
     def ask(self, text: str, image_b64=None, images=None, extra_text=None) -> str:
         if self._client is None:
             raise RuntimeError("API-ключ не настроен")
@@ -465,6 +489,7 @@ class Llm:
         self._history[0] = {"role": "system", "content": self._system_prompt()}
         draft = self._history[:-1] + [message]
         answer = ""
+        asked_again = False
         for turn in range(SEARCH_MAX_TURNS + 1):
             kwargs = {"model": ZVENOAI_MODEL, "messages": draft, "stream": False}
             if turn < SEARCH_MAX_TURNS:
@@ -474,10 +499,24 @@ class Llm:
             calls = getattr(msg, "tool_calls", None) or []
             if not calls or turn >= SEARCH_MAX_TURNS:
                 answer = (msg.content or "").strip()
+                if self.looks_like_tool_markup(answer):
+                    if not asked_again:
+                        # Просим словами: разметка вызова в тексте — сломанный ход.
+                        asked_again = True
+                        _log.warning("Модель прислала разметку инструмента текстом — переспрашиваю")
+                        draft = draft + [
+                            {
+                                "role": "user",
+                                "content": "Ответь обычным текстом, без разметки вызова инструментов. "
+                                "Если нужно действие — вызови инструмент штатно.",
+                            }
+                        ]
+                        answer = ""
+                        continue
+                    # Разметка осталась и после просьбы — показывать её нельзя,
+                    # берём последний результат инструмента словами.
+                    answer = self._fallback_answer(draft)
                 if not answer:
-                    # Модель иногда возвращает пустой ответ после цепочки
-                    # инструментов — тогда Кара молчала (живая проверка 04.11.2026,
-                    # ответы по 0 символов после работы с браузером).
                     answer = self._fallback_answer(draft)
                 break
             draft = draft + [self._assistant_tool_msg(msg)]

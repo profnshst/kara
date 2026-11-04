@@ -700,5 +700,40 @@ class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn("не нашла", result["reason"])
 
 
+class ToolMarkupLeakTests(unittest.TestCase):
+    """Разметка вызова инструмента не должна попадать в ответ пользователю.
+
+    Живая проверка 04.11.2026: Кара «ответила» текстом
+    `<invoke name="browser"><parameter name="action">click_text</parameter>…`,
+    то есть модель прислала вызов инструмента прямо в content.
+    """
+
+    def _llm(self):
+        from core import llm as llm_mod
+
+        return llm_mod.Llm.__new__(llm_mod.Llm)
+
+    def test_markup_is_detected(self):
+        llm = self._llm()
+        for text in (
+            '<|DSML|invoke name="browser">',
+            '<invoke name="browser">',
+            "</invoke>",
+            'antml:invoke',
+        ):
+            self.assertTrue(llm.looks_like_tool_markup(text), text)
+
+    def test_normal_answer_is_not_markup(self):
+        llm = self._llm()
+        for text in ("", "Я нажала «Заказы».", "Погода в Твери: −3 °C.", "Готово: открыла Яндекс."):
+            self.assertFalse(llm.looks_like_tool_markup(text), text)
+
+    def test_markup_stripped_leaves_words(self):
+        llm = self._llm()
+        cleaned = llm.strip_tool_markup('<|DSML|invoke name="browser"> Готово: открыла Яндекс.')
+        self.assertNotIn("DSML", cleaned)
+        self.assertIn("открыла Яндекс", cleaned)
+
+
 if __name__ == "__main__":
     unittest.main()

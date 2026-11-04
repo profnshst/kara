@@ -847,5 +847,29 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         pass
 
 
+class BridgeSanitizerTests(unittest.TestCase):
+    """Мост — последний рубеж: разметка вызова не уходит клиенту ни при каком пути."""
+
+    def setUp(self):
+        from core import bridge
+
+        self.bridge = bridge
+
+    def test_markup_replaced_in_answer(self):
+        payload = {"type": "chat_assistant", "text": "<invoke name=browser><parameter name=action>x</parameter></invoke>"}
+        self.assertEqual(self.bridge._clean_outgoing(payload)["text"], "Готово.")
+
+    def test_normal_answer_untouched(self):
+        payload = {"type": "chat_assistant", "text": "Готово: открыла Яндекс."}
+        self.assertIs(self.bridge._clean_outgoing(payload), payload)
+
+    def test_other_types_untouched(self):
+        payload = {"type": "chat_note", "text": "<invoke name=browser>"}
+        self.assertIs(self.bridge._clean_outgoing(payload), payload)
+
+    def test_non_dict_untouched(self):
+        self.assertEqual(self.bridge._clean_outgoing("строка"), "строка")
+
+
 if __name__ == "__main__":
     unittest.main()

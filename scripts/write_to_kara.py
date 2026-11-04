@@ -62,6 +62,13 @@ async def main() -> int:
         additional_headers={"X-Kara-Token": token},
         max_size=8 * 1024 * 1024,
     ) as ws:
+        # Сначала вычитываем «залежавшиеся» сообщения прошлого хода: иначе на
+        # письмо можно принять чужой ответ (так и вышло 04.11.2026 — в протокол
+        # попадал ответ на предыдущий вопрос).
+        stale = Chat(ws)
+        await stale.pump(2.0)
+        if stale.answers or stale.echoes:
+            print("(вычитано лишних сообщений: ответов %d, эхо %d)" % (len(stale.answers), len(stale.echoes)))
         await ws.send(
             json.dumps(
                 {"type": "chat_user", "text": args.text, "files": [], "voice": False, "source": "agent"},

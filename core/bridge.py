@@ -15,6 +15,7 @@ import contextvars
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 
@@ -24,6 +25,28 @@ from websockets.exceptions import ConnectionClosed
 from . import log, paths
 
 _log = log.get("kara.bridge")
+
+#: Разметка вызова инструмента, которую модель иногда присылает В ТЕКСТ ответа
+#: («<|DSML|invoke name="browser">…»). Пользователю её показывать нельзя, а
+#: проверок в ядре может не хватить: разные пути, разные версии. Поэтому чистим
+#: на самом выходе — в мосте, через который уходит всё.
+_TOOL_MARKUP_RE = re.compile(
+    r"<\|?\s*/?\s*DSML|</?DSML|<\s*/?\s*(?:invoke|parameter|function_calls)\b|antml:",
+    re.IGNORECASE,
+)
+
+
+def _clean_outgoing(payload: dict) -> dict:
+    """Не выпускает клиентам служебную разметку вызова инструмента."""
+    if not isinstance(payload, dict) or payload.get("type") != "chat_assistant":
+        return payload
+    text = payload.get("text")
+    if isinstance(text, str) and _TOOL_MARKUP_RE.search(text):
+        _log.warning("Убрал разметку вызова инструмента из ответа клиенту")
+        cleaned = dict(payload)
+        cleaned["text"] = "Готово."
+        return cleaned
+    return payload
 
 TOKEN_FILE = "bridge.token"
 TOKEN_ENV = "KARA_BRIDGE_TOKEN"
@@ -165,6 +188,7 @@ class Bridge:
         """Отправляет сообщение только одному клиенту."""
         if client is None:
             return
+        payload = _clean_outgoing(payload)
         try:
             await client.send(json.dumps(payload, ensure_ascii=False))
         except Exception:
@@ -184,6 +208,7 @@ class Bridge:
         if not self._clients:
             return
         skip = self._current
+        payload = _clean_outgoing(payload)
         data = json.dumps(payload, ensure_ascii=False)
         await asyncio.gather(
             *(c.send(data) for c in list(self._clients) if c is not skip),
@@ -193,7 +218,7 @@ class Bridge:
     async def send(self, payload: dict) -> None:
         if not self._clients:
             return
-        data = json.dumps(payload, ensure_ascii=False)
+        data = json.dumps(_clean_outgoing(payload), ensure_ascii=False)
         await asyncio.gather(
             *(c.send(data) for c in list(self._clients)), return_exceptions=True
         )

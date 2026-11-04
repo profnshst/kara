@@ -315,6 +315,8 @@ class Kara:
         self._browser = None
         #: True, пока идёт ход, начатый просьбой пользователя (голос/текст/буфер).
         self._user_asked = False
+        #: Предупредили ли, что говорим запасным голосом Windows.
+        self._told_about_fallback = False
         self.pending_shot = None
         self._serve = None
         self._loop = None
@@ -670,6 +672,15 @@ class Kara:
             # видно, на каком именно шаге это случилось.
             _log.debug("Озвучка: синтез %d символов", len(spoken))
             mp3, words = await self.tts.synth_cued(spoken)
+            if getattr(self.tts, "used_fallback", False) and not self._told_about_fallback:
+                # Один раз за сессию: иначе при сбое облака окно забьётся заметками.
+                self._told_about_fallback = True
+                await self._send(
+                    {
+                        "type": "chat_note",
+                        "text": "Облачный голос сейчас недоступен — говорю встроенным голосом Windows.",
+                    }
+                )
             await self.bridge.send(
                 {"type": "state", "state": "talking", "text": spoken, "words": words}
             )

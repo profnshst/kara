@@ -136,9 +136,12 @@ class TtsTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
 
     async def test_synth_gives_up_and_cleans_up(self):
         FakeCommunicate.scripts = [[RuntimeError("сервис молчит")]]
-        with self.assertLogs("kara.tts", level="WARNING"):
-            with self.assertRaises(RuntimeError):
-                await self.engine.synth_cued("Проверка")
+        # Запасного встроенного голоса здесь нет намеренно: проверяем именно
+        # «сдался и убрал за собой», когда ни облако, ни Windows не помогли.
+        with mock.patch.object(tts, "sapi_available", lambda: False):
+            with self.assertLogs("kara.tts", level="WARNING"):
+                with self.assertRaises(RuntimeError):
+                    await self.engine.synth_cued("Проверка")
 
         self.assertEqual(FakeCommunicate.calls, tts.ATTEMPTS)
         self.assertEqual(leftovers(self.tempdir), [])
@@ -147,9 +150,10 @@ class TtsTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         # Реальный сервис на текст из пробелов отвечает пустым потоком БЕЗ
         # исключения: наружу ушёл бы mp3 на 0 байт, который не проигрывается.
         FakeCommunicate.scripts = [[]]
-        with self.assertLogs("kara.tts", level="WARNING"):
-            with self.assertRaises(RuntimeError):
-                await self.engine.synth_cued("...")
+        with mock.patch.object(tts, "sapi_available", lambda: False):
+            with self.assertLogs("kara.tts", level="WARNING"):
+                with self.assertRaises(RuntimeError):
+                    await self.engine.synth_cued("...")
         self.assertEqual(leftovers(self.tempdir), [])
 
     async def test_synth_rejects_blank_text_without_network(self):

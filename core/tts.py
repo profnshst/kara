@@ -1,4 +1,7 @@
 import asyncio
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import edge_tts
@@ -15,6 +18,70 @@ _log = log.get("kara.tts")
 ATTEMPTS = 3
 RETRY_PAUSE = 0.2
 
+# Запасной голос — встроенный синтез Windows (System.Speech). Он работает без
+# интернета, поэтому Кара не замолкает, когда облако отказывает. Так было
+# 04.11.2026: сервис Microsoft три минуты на каждую фразу отвечал «No audio was
+# received», и Кара молчала, хотя распознавание и ответы работали.
+SAPI_TIMEOUT = 90.0
+
+_SAPI_SCRIPT = """
+Add-Type -AssemblyName System.Speech
+$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+try {
+  $ru = $synth.GetInstalledVoices() |
+    Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'ru*' } |
+    Select-Object -First 1
+  if ($ru) { $synth.SelectVoice($ru.VoiceInfo.Name) }
+  $synth.SetOutputToWaveFile($env:KARA_SAPI_OUT)
+  $synth.Speak($env:KARA_SAPI_TEXT)
+} finally {
+  $synth.Dispose()
+}
+"""
+
+
+def sapi_available() -> bool:
+    """Есть ли встроенный голос Windows (запасной путь озвучки)."""
+    return sys.platform == "win32"
+
+
+def sapi_wav(text: str, out: Path) -> bool:
+    """Пишет речь встроенным голосом Windows в WAV. Возвращает успех.
+
+    Текст передаём переменной окружения: так кириллица доходит без возни с
+    кавычками и кодировкой командной строки.
+    """
+    if not sapi_available():
+        return False
+    env = dict(os.environ)
+    env["KARA_SAPI_TEXT"] = text
+    env["KARA_SAPI_OUT"] = str(out)
+    try:
+        done = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                _SAPI_SCRIPT,
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=SAPI_TIMEOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        _log.warning("Встроенный голос Windows не сработал: %s", e.__class__.__name__)
+        return False
+    if done.returncode != 0 or not out.exists() or out.stat().st_size <= 0:
+        _log.warning("Встроенный голос Windows не дал звука (код %s)", done.returncode)
+        return False
+    return True
+
 
 def remove(path) -> None:
     """Удаляет mp3 после воспроизведения — временные файлы не копятся."""
@@ -29,6 +96,8 @@ def remove(path) -> None:
 class Tts:
     def __init__(self, voice: str):
         self._voice = voice
+        #: True, если последний синтез сделан запасным голосом Windows.
+        self.used_fallback = False
 
     async def _synth_once(self, text: str, out: Path) -> list:
         """Одна попытка синтеза; файл каждый раз перезаписывается с нуля."""
@@ -78,7 +147,28 @@ class Tts:
                 if attempt < ATTEMPTS:
                     await asyncio.sleep(RETRY_PAUSE * attempt)
             raise last
-        except BaseException:
-            # Недописанный файл не нужен: синтез не удался или был отменён.
+        except asyncio.CancelledError:
             remove(out)
+            raise
+        except BaseException as e:  # noqa: BLE001 — облако не отдало аудио
+            # Запасной путь: встроенный голос Windows. Без него Кара молчит
+            # ровно тогда, когда сервис недоступен, — а это самое обидное.
+            wav = paths.temp_file(prefix="kara_sapi_", suffix=".wav")
+            loop = asyncio.get_running_loop()
+            ok = False
+            if sapi_available():
+                try:
+                    ok = await loop.run_in_executor(None, sapi_wav, text, wav)
+                except Exception as se:  # noqa: BLE001
+                    _log.warning("Запасная озвучка не сработала: %s", se.__class__.__name__)
+            if ok:
+                _log.warning(
+                    "Облачный голос недоступен (%s) — говорю встроенным голосом Windows",
+                    e,
+                )
+                self.used_fallback = True
+                remove(out)
+                return str(wav), []
+            remove(out)
+            remove(wav)
             raise

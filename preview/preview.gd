@@ -1405,7 +1405,10 @@ func _poll_bridge(delta: float) -> void:
 				_chat_paste_result(msg as Dictionary)
 			elif msg is Dictionary and msg.get("type") == "chat_assistant":
 				_chat_unlock()
-				_chat_append("[b][color=#ff9ed2]Кара:[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
+				# Разметка вызова инструмента — служебная: если модель прислала её
+				# текстом, в окне её показывать нельзя (живая проверка 04.11.2026).
+				var spoken := _chat_strip_markup(str((msg as Dictionary).get("text", "")))
+				_chat_append("[b][color=#ff9ed2]Кара:[/color][/b] " + _chat_esc(spoken))
 			elif msg is Dictionary and msg.get("type") == "chat_note":
 				_chat_append("[color=#8b93a2][i]" + _chat_esc(str((msg as Dictionary).get("text", ""))) + "[/i][/color]")
 			elif msg is Dictionary and msg.get("type") == "chat_show":
@@ -1878,6 +1881,16 @@ func _chat_pick_files() -> void:
 func _chat_clear_files() -> void:
 	chat_files = PackedStringArray()
 	_chat_refresh_attach()
+
+func _chat_strip_markup(text: String) -> String:
+	# Модель иногда присылает вызов инструмента прямо в текст ответа
+	# («<invoke name="browser">…»). Показывать это пользователю нельзя: заменяем
+	# на короткое «Готово.», чтобы в окне не было служебного мусора.
+	var low := text.to_lower()
+	if low.contains("<invoke") or low.contains("<parameter") or low.contains("dsml") or low.contains("antml:"):
+		return "Готово."
+	return text
+
 
 func _chat_refresh_attach() -> void:
 	if chat_attach == null:

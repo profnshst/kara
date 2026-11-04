@@ -65,10 +65,18 @@ async def main() -> int:
         # Сначала вычитываем «залежавшиеся» сообщения прошлого хода: иначе на
         # письмо можно принять чужой ответ (так и вышло 04.11.2026 — в протокол
         # попадал ответ на предыдущий вопрос).
-        stale = Chat(ws)
-        await stale.pump(2.0)
-        if stale.answers or stale.echoes:
-            print("(вычитано лишних сообщений: ответов %d, эхо %d)" % (len(stale.answers), len(stale.echoes)))
+        drained = 0
+        drain_deadline = time.monotonic() + 2.0
+        while time.monotonic() < drain_deadline:
+            try:
+                await asyncio.wait_for(ws.recv(), timeout=0.5)
+                drained += 1
+            except asyncio.TimeoutError:
+                continue
+            except Exception:
+                break
+        if drained:
+            log("(вычитано лишних сообщений: %d)" % drained)
         await ws.send(
             json.dumps(
                 {"type": "chat_user", "text": args.text, "files": [], "voice": False, "source": "agent"},

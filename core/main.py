@@ -1284,7 +1284,9 @@ class Kara:
             if not query:
                 return "Скажи, что искать."
             submit = bool(args.get("submit", True))
-            result = browser.search(query, submit=submit)
+            # url не обязателен, но полезен: «поищи в Яндексе» — значит сначала
+            # открой Яндекс, иначе поле поиска ищется на чужой странице.
+            result = browser.search(query, submit=submit, url=str(args.get("url") or "").strip())
             if not result.get("ok"):
                 return "Поиск не вышел: %s" % (result.get("reason") or "поле не найдено")
             return "Поиск: %s" % result.get("reason")

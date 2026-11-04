@@ -614,8 +614,8 @@ class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
                 return {"ok": False, "reason": "не нашла на странице «нет такого»"}
             return {"ok": True, "reason": "нажала «%s»" % label}
 
-        def search(self, query, submit=True):
-            self.calls.append(("search", query, submit))
+        def search(self, query, submit=True, url=""):
+            self.calls.append(("search", query, submit, url))
             return {"ok": True, "reason": "запрос «%s» введён (input#text)" % query}
 
     def make_kara(self, fake):
@@ -645,7 +645,15 @@ class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara = self.make_kara(fake)
         result = kara.run_tool("browser", {"action": "search", "query": "погода Тверь"})
         self.assertIn("Поиск", result)
-        self.assertEqual(fake.calls[0], ("search", "погода Тверь", True))
+        self.assertEqual(fake.calls[0], ("search", "погода Тверь", True, ""))
+
+    def test_search_action_passes_url(self):
+        fake = self.FakeBrowser()
+        kara = self.make_kara(fake)
+        kara.run_tool(
+            "browser", {"action": "search", "query": "погода", "url": "https://ya.ru"}
+        )
+        self.assertEqual(fake.calls[0], ("search", "погода", True, "https://ya.ru"))
 
     def test_search_without_query(self):
         kara = self.make_kara(self.FakeBrowser())
@@ -799,6 +807,44 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara.llm = llm_mod.Llm.__new__(llm_mod.Llm)
         kara.note_problem = lambda what, detail="": None
         self.assertEqual(kara._clean_answer("Готово: открыла Яндекс."), "Готово: открыла Яндекс.")
+
+
+    def test_module_search_opens_url_first(self):
+        """«Поищи в Яндексе» — сначала открыть Яндекс, потом искать поле."""
+        from core import browser as browser_mod
+
+        b = browser_mod.Browser(profile="Default", visible=True)
+        opened = []
+
+        def fake_open(url):
+            opened.append(url)
+            return {"url": url, "title": "Яндекс"}
+
+        with mock.patch.object(b, "open", fake_open), mock.patch.object(
+            b, "_ensure_session", lambda: "s"
+        ), mock.patch.object(b, "_find_node", lambda sel, s: object()), mock.patch.object(
+            b, "type_text", lambda sel, text, submit=False: {"ok": True, "reason": "ок"}
+        ):
+            result = b.search("погода Тверь", url="https://ya.ru")
+        self.assertTrue(result["ok"])
+        self.assertEqual(opened, ["https://ya.ru"], "адрес не открыт перед поиском")
+
+    def test_module_search_reports_which_page_it_looked_at(self):
+        from core import browser as browser_mod
+
+        b = browser_mod.Browser(profile="Default", visible=True)
+        with mock.patch.object(b, "_ensure_session", lambda: "s"), mock.patch.object(
+            b, "_find_node", lambda sel, s: None
+        ), mock.patch.object(b, "_page_hint", lambda s: "Автодок"), mock.patch.object(
+            b, "_page_url", lambda s: "https://avtodok.ru/"
+        ):
+            result = b.search("погода")
+        self.assertFalse(result["ok"])
+        self.assertIn("Автодок", result["reason"], "не ясно, на какой странице искали")
+
+    def test_search_action_passes_url(self):
+        # Перенесено в BrowserActionTests: здесь нет ни FakeBrowser, ни make_kara.
+        pass
 
 
 if __name__ == "__main__":

@@ -501,13 +501,22 @@ class Browser:
         'input[type="text"]',
     )
 
-    def search(self, query: str, submit: bool = True) -> dict:
+    def search(self, query: str, submit: bool = True, url: str = "") -> dict:
         """Находит поле поиска на странице и печатает в него запрос.
 
         Живая проверка 04.11.2026: Кара не угадала селектор поисковой строки
         Яндекса и сказала «поля не нашла». Пусть селекторы знает инструмент:
         пробуем типовые и честно сообщаем, если ни одного нет.
+
+        Если передан url, сначала открываем его: «поищи в Яндексе» без открытой
+        страницы Яндекса иначе ищет поле на чужой странице (так и вышло в живом
+        прогоне, когда Кара сказала «не нашла поле поиска на странице»).
         """
+        if url:
+            try:
+                self.open(url)
+            except BrowserError as e:
+                return {"ok": False, "reason": "не удалось открыть %s: %s" % (url, _short(e))}
         session = self._ensure_session()
         for selector in self.SEARCH_SELECTORS:
             try:
@@ -519,7 +528,25 @@ class Browser:
             if result.get("ok"):
                 result["reason"] = "запрос «%s» введён (%s)" % (query, selector)
             return result
-        return {"ok": False, "reason": "не нашла поле поиска на странице"}
+        return {
+            "ok": False,
+            "reason": "не нашла поле поиска на странице «%s» (%s) — открой нужный сайт"
+            % (self._page_hint(session), self._page_url(session)),
+        }
+
+    def _page_hint(self, session: str) -> str:
+        """Заголовок страницы для понятных сообщений об ошибке."""
+        try:
+            return self._eval_string(_JS_TITLE, session).strip()[:60] or "без заголовка"
+        except BrowserError:
+            return "без заголовка"
+
+    def _page_url(self, session: str) -> str:
+        """Адрес страницы для понятных сообщений об ошибке."""
+        try:
+            return self._eval_string(_JS_LOCATION, session).strip()[:80] or "адрес неизвестен"
+        except BrowserError:
+            return "адрес неизвестен"
 
     def click_text(self, text: str) -> dict:
         """Нажимает ссылку или кнопку по её ТЕКСТУ (CSS-селектор не нужен).

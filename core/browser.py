@@ -518,21 +518,63 @@ class Browser:
             except BrowserError as e:
                 return {"ok": False, "reason": "не удалось открыть %s: %s" % (url, _short(e))}
         session = self._ensure_session()
+        before = self._eval_string(_JS_LOCATION, session)
+        tried = []
         for selector in self.SEARCH_SELECTORS:
             try:
                 if self._find_node(selector, session) is None:
                     continue
             except BrowserError:
                 continue
+            tried.append(selector)
             result = self.type_text(selector, query, submit=submit)
-            if result.get("ok"):
+            if not result.get("ok"):
+                continue
+            if not submit:
                 result["reason"] = "запрос «%s» введён (%s)" % (query, selector)
-            return result
+                return result
+            # Проверяем, что поиск ДЕЙСТВИТЕЛЬНО ушёл: живой прогон 04.11.2026
+            # показал, что после ввода страница остаётся на месте (Кара: «вижу
+            # главную Яндекса, а не выдачу»).
+            if self._page_changed(session, before):
+                return {
+                    "ok": True,
+                    "reason": "запрос «%s» отправлен (%s), страница: %s"
+                    % (query, selector, self._page_url(session)),
+                }
+            # Кнопка «Найти» рядом: жмём её и снова проверяем.
+            for label in ("Найти", "Искать", "Search", "Поиск"):
+                try:
+                    pressed = self.click_text(label)
+                except BrowserError:
+                    continue
+                if pressed.get("ok") and self._page_changed(session, before):
+                    return {
+                        "ok": True,
+                        "reason": "запрос «%s» отправлен кнопкой «%s» (%s)"
+                        % (query, label, selector),
+                    }
+        if tried:
+            return {
+                "ok": False,
+                "reason": "запрос введён (%s), но страница не сменилась — поиск не ушёл"
+                % ", ".join(tried),
+            }
         return {
             "ok": False,
             "reason": "не нашла поле поиска на странице «%s» (%s) — открой нужный сайт"
             % (self._page_hint(session), self._page_url(session)),
         }
+
+    def _page_changed(self, session: str, before: str) -> bool:
+        """Сменилась ли страница после отправки (ждём до ~6 с)."""
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            now = self._eval_string(_JS_LOCATION, session)
+            if now and now != before:
+                return True
+        return False
 
     def _page_hint(self, session: str) -> str:
         """Заголовок страницы для понятных сообщений об ошибке."""

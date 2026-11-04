@@ -655,6 +655,35 @@ class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         )
         self.assertEqual(fake.calls[0], ("search", "погода", True, "https://ya.ru"))
 
+    def test_search_verifies_page_changed_and_retries(self):
+        """Живой прогон 04.11.2026: страница оставалась на месте — поиск не ушёл."""
+        from core import browser as browser_mod
+
+        b = browser_mod.Browser(profile="Default", visible=True)
+        typed = []
+
+        def fake_find(selector, session):
+            return object() if selector in ("input#text", "textarea#text") else None
+
+        def fake_type(selector, text, submit=False):
+            typed.append(selector)
+            return {"ok": True, "reason": "ок"}
+
+        state = {"n": 0}
+
+        def fake_changed(session, before):
+            state["n"] += 1
+            return state["n"] > 1  # первый селектор не сработал, второй — да
+
+        with mock.patch.object(b, "_ensure_session", lambda: "s"), mock.patch.object(
+            b, "_eval_string", lambda expr, session: "https://ya.ru/"
+        ), mock.patch.object(b, "_find_node", fake_find), mock.patch.object(
+            b, "type_text", fake_type
+        ), mock.patch.object(b, "_page_changed", fake_changed):
+            result = b.search("погода")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(typed, ["input#text", "textarea#text"], "не перебрал селекторы")
+
     def test_search_without_query(self):
         kara = self.make_kara(self.FakeBrowser())
         self.assertIn("что искать", kara.run_tool("browser", {"action": "search"}))
@@ -676,6 +705,8 @@ class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             return {"ok": True, "reason": "ок"}
 
         with mock.patch.object(b, "_ensure_session", lambda: "s"), mock.patch.object(
+            b, "_eval_string", lambda expr, session: "https://x/"
+        ), mock.patch.object(b, "_page_changed", lambda session, before: True), mock.patch.object(
             b, "_find_node", fake_find
         ), mock.patch.object(b, "type_text", fake_type):
             result = b.search("погода", submit=True)
@@ -822,6 +853,8 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
         with mock.patch.object(b, "open", fake_open), mock.patch.object(
             b, "_ensure_session", lambda: "s"
+        ), mock.patch.object(b, "_eval_string", lambda expr, session: "https://ya.ru/"), mock.patch.object(
+            b, "_page_changed", lambda session, before: True
         ), mock.patch.object(b, "_find_node", lambda sel, s: object()), mock.patch.object(
             b, "type_text", lambda sel, text, submit=False: {"ok": True, "reason": "ок"}
         ):
@@ -834,6 +867,8 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
         b = browser_mod.Browser(profile="Default", visible=True)
         with mock.patch.object(b, "_ensure_session", lambda: "s"), mock.patch.object(
+            b, "_eval_string", lambda expr, session: "https://avtodok.ru/"
+        ), mock.patch.object(
             b, "_find_node", lambda sel, s: None
         ), mock.patch.object(b, "_page_hint", lambda s: "Автодок"), mock.patch.object(
             b, "_page_url", lambda s: "https://avtodok.ru/"

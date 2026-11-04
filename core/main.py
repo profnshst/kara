@@ -463,6 +463,7 @@ class Kara:
         self._closed = True
         self._closing = True
         self._stop_mouse_ptt()
+        self._stop_browser()
         try:
             audio.stop()
         except Exception:
@@ -482,6 +483,22 @@ class Kara:
         await self.stop()
         _log.info("Кара остановлена")
 
+    def _stop_browser(self) -> None:
+        """Закрывает браузер, если Кара его поднимала.
+
+        Иначе после выхода Кары остаётся висеть окно Edge с её вкладками — при
+        работе в видимом режиме это выглядит как «Кара ушла, а браузер остался».
+        """
+        browser = self._browser
+        if browser is None:
+            return
+        try:
+            browser.close()
+        except Exception as e:  # noqa: BLE001 — выход важнее уборки
+            _log.warning("Не удалось закрыть браузер: %s", e.__class__.__name__)
+        finally:
+            self._browser = None
+
     def _stop_mouse_ptt(self) -> None:
         """Снимает хук мыши, если он был поставлен."""
         if self.mouse_ptt is None:
@@ -500,6 +517,7 @@ class Kara:
         self._closed = True
         self._closing = True
         self._stop_mouse_ptt()
+        self._stop_browser()
         try:
             audio.stop()
         except Exception:

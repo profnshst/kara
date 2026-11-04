@@ -356,6 +356,27 @@ class BrowserToolTests(ToolCase):
         self.assertIn("Нужен CSS-селектор", kara.run_tool("browser", {"action": "click"}))
         self.assertIn("Нужен адрес", kara.run_tool("browser", {"action": "open"}))
 
+    def test_browser_is_closed_on_shutdown(self):
+        """Иначе после выхода Кары остаётся висеть окно Edge с её вкладками."""
+        kara, browser = self.make_browser_kara()
+        closed = []
+        browser.close = lambda: closed.append(True)
+        kara._browser = browser
+        kara._stop_browser()
+        self.assertEqual(closed, [True], "браузер не закрыт")
+        self.assertIsNone(kara._browser, "ссылка на браузер не очищена")
+
+    def test_browser_close_error_does_not_break_shutdown(self):
+        kara, browser = self.make_browser_kara()
+
+        def boom():
+            raise RuntimeError("браузер уже закрыт")
+
+        browser.close = boom
+        kara._browser = browser
+        kara._stop_browser()  # не должно бросить
+        self.assertIsNone(kara._browser)
+
 
 class LlmToolContractTests(ToolCase):
     def test_new_tools_declared(self):

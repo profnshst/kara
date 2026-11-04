@@ -12,6 +12,10 @@ import asyncio
 import atexit
 import base64
 import faulthandler
+import html
+import shutil
+import uuid
+from pathlib import Path
 import os
 import re
 import signal
@@ -62,6 +66,19 @@ TURN_TIMEOUT = 150.0
 SHOW_MAX_LINKS = 3
 SHOW_MAX_TEXT = 4000
 SHOW_MAX_TITLE = 120
+# Сколько ждём ответа на «записать файл?» / «отправить форму?» в окне.
+# Владелец выбрал вариант «спрашивать перед записью и отправкой»: без ответа
+# считаем отказом, а не действуем наугад.
+CONFIRM_TIMEOUT = 60.0
+
+#: Папка по умолчанию для созданных Карой документов (выбор владельца).
+SAVE_DIR_NAME = "Кара"
+#: Сколько текста страницы отдаём модели из браузера.
+BROWSER_TEXT_CHARS = 9000
+#: Какие расширения считаем таблицами Excel и документами Word.
+XLSX_EXTS = {".xlsx", ".xlsm"}
+DOCX_EXTS = {".docx"}
+CREATE_EXTS = {".docx", ".pdf"}
 # Адрес показываем только с http/https — остальные схемы отбрасываем.
 URL_OK_RE = re.compile(r"^https?://[^\s<>\"']+$", re.I)
 URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"')\]]+")
@@ -76,6 +93,115 @@ F_SCANS = {
 }
 
 _kara_ref = None
+
+
+def markup_to_blocks(text: str) -> list:
+    """Простая разметка → блоки для core.docs.create_docx.
+
+    Модель присылает обычный текст, а не структуру: «# Заголовок» — заголовок,
+    «- пункт» — пункт списка, строки с «|» — таблица, остальное — абзацы. Так
+    проще и модели, и человеку, который диктует текст голосом.
+    """
+    blocks: list = []
+    items: list = []
+    rows: list = []
+
+    def flush() -> None:
+        if items:
+            blocks.append({"type": "list", "items": items[:]})
+            items.clear()
+        if rows:
+            blocks.append({"type": "table", "rows": [r[:] for r in rows]})
+            rows.clear()
+
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            flush()
+            continue
+        if line.startswith(("- ", "• ", "* ")):
+            if rows:
+                flush()
+            items.append(line[2:].strip())
+            continue
+        if line.startswith("|") and line.count("|") >= 2:
+            if items:
+                flush()
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            # Строка-разделитель markdown (|---|---|) в документе не нужна.
+            if all(re.fullmatch(r":?-{2,}:?", c or "-") for c in cells):
+                continue
+            rows.append(cells)
+            continue
+        flush()
+        if line.startswith("#"):
+            level = len(line) - len(line.lstrip("#"))
+            blocks.append(
+                {
+                    "type": "heading",
+                    "text": line[level:].strip() or " ",
+                    "level": min(max(level, 1), 9),
+                }
+            )
+        else:
+            blocks.append({"type": "paragraph", "text": line})
+    flush()
+    return blocks
+
+
+def markup_to_html(text: str, title: str = "") -> str:
+    """Та же разметка → HTML: его печатает в PDF сам Edge (без Office)."""
+    parts = [
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>",
+        "body{font-family:'Segoe UI',Arial,sans-serif;font-size:14px;line-height:1.5;margin:32px}",
+        "h1{font-size:22px}h2{font-size:18px}h3{font-size:16px}",
+        "table{border-collapse:collapse;margin:8px 0}td,th{border:1px solid #999;padding:6px 10px}",
+        "</style></head><body>",
+    ]
+    if title.strip():
+        parts.append("<h1>%s</h1>" % html.escape(title.strip(), quote=False))
+    items: list = []
+    rows: list = []
+
+    def flush() -> None:
+        if items:
+            parts.append("<ul>%s</ul>" % "".join("<li>%s</li>" % html.escape(i, quote=False) for i in items))
+            items.clear()
+        if rows:
+            body = "".join(
+                "<tr>%s</tr>" % "".join("<td>%s</td>" % html.escape(c, quote=False) for c in r) for r in rows
+            )
+            parts.append("<table>%s</table>" % body)
+            rows.clear()
+
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            flush()
+            continue
+        if line.startswith(("- ", "• ", "* ")):
+            if rows:
+                flush()
+            items.append(line[2:].strip())
+            continue
+        if line.startswith("|") and line.count("|") >= 2:
+            if items:
+                flush()
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if all(re.fullmatch(r":?-{2,}:?", c or "-") for c in cells):
+                continue
+            rows.append(cells)
+            continue
+        flush()
+        if line.startswith("#"):
+            level = len(line) - len(line.lstrip("#"))
+            tag = "h%d" % min(max(level, 1), 6)
+            parts.append("<%s>%s</%s>" % (tag, html.escape(line[level:].strip(), quote=False), tag))
+        else:
+            parts.append("<p>%s</p>" % html.escape(line, quote=False))
+    flush()
+    parts.append("</body></html>")
+    return "".join(parts)
 
 
 def welcome_marker():
@@ -145,9 +271,16 @@ class Kara:
         self.llm = Llm()
         self.llm.reminder_tool = self.reminder_tool
         self.llm.show_tool = self.show_in_chat
+        # Документы, Excel и браузер выполняет ядро: у него есть пути,
+        # подтверждения и окно, а llm.py остаётся транспортом.
+        self.llm.tool_handler = self.run_tool
+        # Долгосрочная память подмешивается в системный промпт при каждом запросе.
+        self.llm.memory_provider = self._memory_text
         self.stt = None
         self.mic = Mic()
         self.mouse_ptt = None
+        #: Браузер поднимается по требованию и живёт до выхода Кары.
+        self._browser = None
         self.pending_shot = None
         self._serve = None
         self._loop = None
@@ -160,6 +293,9 @@ class Kara:
         # что показанная ссылка не выдумана, и что её уже не показывали.
         self._known_urls = set()
         self._shown_urls = set()
+        # Ожидающие ответа запросы подтверждения: id → (событие, результат).
+        # Инструменты модели работают в рабочем потоке и ждут ответа кнопок в окне.
+        self._confirm_waiters: dict = {}
         self.settings = load_settings()
 
     def note_known_urls(self, *texts) -> None:
@@ -523,6 +659,8 @@ class Kara:
             self._events.put_nowait(("chat", payload))
         elif kind == "get_settings":
             await self.bridge.send({"type": "settings", "settings": self.settings})
+        elif kind == "confirm_result":
+            self._resolve_confirm(payload)
         elif kind == "chat_clipboard_paste":
             loop = asyncio.get_running_loop()
 
@@ -569,6 +707,427 @@ class Kara:
                 _log.warning("Настройки не сохранены: %s", errors)
             else:
                 _log.info("Настройки сохранены")
+
+    # --- подтверждения пользователя -----------------------------------------
+    def request_confirm(self, text: str, kind: str = "action", timeout: float = CONFIRM_TIMEOUT) -> bool:
+        """Спрашивает у пользователя разрешение и ждёт ответа кнопок в окне.
+
+        Вызывается ИЗ РАБОЧЕГО ПОТОКА (инструменты модели выполняются в executor),
+        поэтому результат получаем через run_coroutine_threadsafe. Любая
+        неопределённость — нет окна, ошибка, таймаут — считается отказом:
+        молча записывать файл или отправлять форму нельзя.
+        """
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self.bridge.has_clients():
+            _log.info("Подтверждение «%s» недоступно: окно не подключено — считаю отказом", kind)
+            return False
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._confirm_async(text, kind, timeout), loop
+            )
+            return bool(future.result(timeout=timeout + 5.0))
+        except Exception as e:  # noqa: BLE001 — отказ важнее причины
+            _log.warning("Подтверждение не получено (%s) — считаю отказом", e.__class__.__name__)
+            return False
+
+    async def _confirm_async(self, text: str, kind: str, timeout: float) -> bool:
+        token = uuid.uuid4().hex
+        done = asyncio.Event()
+        holder = {"ok": False}
+        self._confirm_waiters[token] = (done, holder)
+        try:
+            await self.bridge.send(
+                {
+                    "type": "confirm_request",
+                    "id": token,
+                    "kind": kind,
+                    "text": text,
+                    "ok_text": "Разрешить",
+                    "cancel_text": "Отмена",
+                }
+            )
+            _log.info("Спрашиваю подтверждение (%s)", kind)
+            try:
+                await asyncio.wait_for(done.wait(), timeout)
+            except asyncio.TimeoutError:
+                _log.info("Подтверждение не пришло за %.0f с — считаю отказом", timeout)
+                return False
+            return bool(holder["ok"])
+        finally:
+            self._confirm_waiters.pop(token, None)
+
+    def _resolve_confirm(self, payload: dict) -> None:
+        token = str(payload.get("id") or "")
+        entry = self._confirm_waiters.get(token)
+        if entry is None:
+            # Ответ на неизвестный/просроченный запрос: молча игнорируем.
+            return
+        done, holder = entry
+        holder["ok"] = bool(payload.get("ok"))
+        done.set()
+        _log.info("Ответ пользователя: %s", "разрешил" if holder["ok"] else "отказал")
+
+    # --- инструменты модели: документы, Excel, браузер ------------------------
+    def _docs_module(self):
+        """Модуль документов: одна точка загрузки (её подменяют тесты)."""
+        from importlib import import_module
+
+        return import_module(".docs", __package__)
+
+    def _browser_classes(self):
+        """Классы браузера: одна точка загрузки."""
+        from importlib import import_module
+
+        module = import_module(".browser", __package__)
+        return module.Browser, module.BrowserError
+
+    def run_tool(self, name: str, args: dict) -> str:
+        """Выполняет инструмент, названный моделью (вызывается из рабочего потока).
+
+        Возвращаем строку: она уходит модели как результат инструмента. Любая
+        ошибка превращается в понятную фразу, а не в исключение — иначе один
+        сбойный вызов ломает весь ход.
+        """
+        try:
+            if name == "read_document":
+                return self._tool_read_document(args)
+            if name == "create_document":
+                return self._tool_create_document(args)
+            if name == "edit_document":
+                return self._tool_edit_document(args)
+            if name == "excel":
+                return self._tool_excel(args)
+            if name == "browser":
+                return self._tool_browser(args)
+            if name == "remember":
+                return self._tool_remember(args)
+            if name == "list_capabilities":
+                from . import capabilities
+
+                return capabilities.describe(str(args.get("topic") or ""))
+        except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
+            _log.warning("Инструмент %s не сработал: %s", name, e.__class__.__name__)
+            return "Не получилось: %s." % e
+        return "Неизвестный инструмент."
+
+    def _memory_module(self):
+        """Модуль долгосрочной памяти: одна точка загрузки (её подменяют тесты)."""
+        from importlib import import_module
+
+        return import_module(".memory", __package__)
+
+    def _memory_text(self) -> str:
+        """Текст долгосрочной памяти для промпта (пусто, если памяти нет)."""
+        try:
+            return self._memory_module().load()
+        except Exception:  # noqa: BLE001 — без памяти Кара работает как раньше
+            return ""
+
+    def _tool_remember(self, args: dict) -> str:
+        memory_mod = self._memory_module()
+
+        action = str(args.get("action") or "add").strip().lower()
+        if action == "list":
+            facts = memory_mod.facts()
+            if not facts:
+                return "Пока ничего важного не запоминала."
+            return "Я помню:\n" + "\n".join("- %s" % fact for fact in facts[:50])
+        if action == "add":
+            text = str(args.get("text") or "").strip()
+            if not text:
+                return "Не поняла, что запомнить."
+            result = memory_mod.add(text)
+            # Прозрачность: пользователь должен видеть, что Кара записала.
+            if result.startswith("Запомнила"):
+                self._note_to_gui("Запомнила: %s" % text)
+            return result
+        if action in ("replace", "forget"):
+            find = str(args.get("find") or "").strip()
+            if not find:
+                return "Не поняла, о каком факте речь — назови фрагмент."
+            if action == "forget":
+                return memory_mod.forget(find)
+            text = str(args.get("text") or "").strip()
+            if not text:
+                return "Не поняла, на что заменить."
+            result = memory_mod.replace(find, text)
+            if result.startswith("Запомнила") or "заменила" in result.lower():
+                self._note_to_gui("Память обновлена: %s" % text)
+            return result
+        return "Не поняла действие памяти: нужно add, replace, forget или list."
+
+    def _save_dir(self) -> Path:
+        """Папка для созданных файлов: Documents\\Кара (учитываем OneDrive)."""
+        home = Path.home()
+        candidates = [home / "Documents", home / "OneDrive" / "Documents", home / "Документы"]
+        base = next((p for p in candidates if p.is_dir()), home / "Documents")
+        target = base / SAVE_DIR_NAME
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def _unique_path(self, directory: Path, name: str) -> Path:
+        """Свободное имя в папке: «отчёт (2).docx» вместо перезаписи."""
+        candidate = directory / name
+        if not candidate.exists():
+            return candidate
+        stem, suffix = candidate.stem, candidate.suffix
+        for index in range(2, 100):
+            candidate = directory / ("%s (%d)%s" % (stem, index, suffix))
+            if not candidate.exists():
+                return candidate
+        raise RuntimeError("слишком много файлов с таким именем")
+
+    def _search_dirs(self) -> list:
+        home = Path.home()
+        dirs = [self._save_dir(), home / "Desktop", home / "Documents", home / "Downloads"]
+        dirs.append(home / "OneDrive" / "Desktop")
+        dirs.append(home / "OneDrive" / "Documents")
+        seen = []
+        for d in dirs:
+            if d.is_dir() and d not in seen:
+                seen.append(d)
+        return seen
+
+    def _resolve_file(self, name: str, allowed: set):
+        """Ищет файл по имени: полный путь или поиск в понятных папках.
+
+        Возвращает (путь, "") либо (None, текст для модели). Рекурсии по всему
+        диску нет намеренно: искать файлы по всей системе — не дело голосового
+        ассистента, а пользователю нужен предсказуемый результат.
+        """
+        raw = (name or "").strip().strip('"')
+        if not raw:
+            return None, "Не поняла, какой файл нужен — назови имя."
+        candidate = Path(raw)
+        if candidate.is_file():
+            if candidate.suffix.lower() not in allowed:
+                return None, "Это не тот тип файла: нужен %s." % ", ".join(sorted(allowed))
+            return candidate, ""
+        if candidate.is_absolute():
+            return None, "Файл не найден: %s" % raw
+        matches = []
+        for directory in self._search_dirs():
+            try:
+                for item in directory.glob("*"):
+                    if item.is_file() and item.name.lower() == raw.lower():
+                        matches.append(item)
+            except OSError:
+                continue
+        if not matches:
+            return None, "Файл «%s» не найден в Documents, на рабочем столе и в загрузках." % raw
+        if len(matches) > 1:
+            return None, "Нашла несколько файлов с таким именем: %s. Уточни, какой нужен." % "; ".join(
+                str(m) for m in matches[:5]
+            )
+        if matches[0].suffix.lower() not in allowed:
+            return None, "Это не тот тип файла: нужен %s." % ", ".join(sorted(allowed))
+        return matches[0], ""
+
+    def _note_to_gui(self, text: str) -> None:
+        """Сообщение в окно из рабочего потока инструмента."""
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self.bridge.has_clients():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self.bridge.send({"type": "chat_note", "text": text}), loop
+            )
+        except Exception:  # noqa: BLE001 — сообщение в окно не важнее результата
+            pass
+
+    def _tool_read_document(self, args: dict) -> str:
+        docs_mod = self._docs_module()
+
+        path, err = self._resolve_file(str(args.get("name") or ""), DOCX_EXTS | XLSX_EXTS | {".pdf", ".txt", ".md", ".csv"})
+        if path is None:
+            return err
+        text = docs_mod.read_document(str(path))
+        _log.info("Прочитала документ: %s (%d символов)", path.name, len(text))
+        return "Файл %s:\n%s" % (path.name, text)
+
+    def _tool_create_document(self, args: dict) -> str:
+        docs_mod = self._docs_module()
+
+        file_name = Path(str(args.get("file_name") or "").strip()).name
+        content = str(args.get("content") or "")
+        if not file_name or not content.strip():
+            return "Нужны имя файла и текст документа."
+        suffix = Path(file_name).suffix.lower()
+        if suffix not in CREATE_EXTS:
+            return "Пока умею создавать только .docx и .pdf."
+        directory = self._save_dir()
+        target = self._unique_path(directory, file_name)
+        if not self.request_confirm(
+            "Создать файл «%s» в папке «%s»?" % (target.name, directory.name), "file_write"
+        ):
+            return "Пользователь не разрешил запись — файл не создан."
+        title = str(args.get("title") or "")
+        if suffix == ".docx":
+            docs_mod.create_docx(str(target), title, markup_to_blocks(content))
+        else:
+            docs_mod.pdf_from_html(markup_to_html(content, title), str(target))
+        _log.info("Создала документ: %s (%d КБ)", target.name, target.stat().st_size // 1024)
+        self._note_to_gui("Файл сохранён: %s" % target)
+        return "Файл создан: %s" % target
+
+    def _tool_edit_document(self, args: dict) -> str:
+        docs_mod = self._docs_module()
+
+        path, err = self._resolve_file(str(args.get("name") or ""), DOCX_EXTS)
+        if path is None:
+            return err
+        find = str(args.get("find") or "")
+        replace = str(args.get("replace") or "")
+        append = str(args.get("append") or "")
+        if not find and not append:
+            return "Скажи, что изменить: что заменить или что дописать."
+        edits = []
+        if find:
+            edits.append({"op": "replace", "find": find, "replace": replace})
+        if append:
+            edits.append({"op": "append_paragraph", "text": append})
+        # Владелец выбрал «всегда копия»: исходный документ не трогаем никогда.
+        target = self._unique_path(path.parent, "%s (Кара)%s" % (path.stem, path.suffix))
+        if not self.request_confirm(
+            "Изменить копию «%s»? Исходный файл останется как есть." % path.name, "file_write"
+        ):
+            return "Пользователь не разрешил правку — ничего не изменила."
+        docs_mod.edit_docx(str(path), str(target), edits)
+        _log.info("Правка документа сохранена в копию: %s", target.name)
+        self._note_to_gui("Правка сохранена: %s" % target)
+        return "Готово. Правка в копии: %s (исходный файл не менялся)" % target
+
+    def _tool_excel(self, args: dict) -> str:
+        docs_mod = self._docs_module()
+
+        action = str(args.get("action") or "read").strip().lower()
+        path, err = self._resolve_file(str(args.get("name") or ""), XLSX_EXTS)
+        exists = path is not None and path.is_file() if path is not None else False
+        if action == "read":
+            if path is None:
+                return err
+            return docs_mod.xlsx_read(str(path), args.get("sheet"), args.get("cell_range"))
+        if action != "write":
+            return "Не поняла действие: нужно read или write."
+        cells = args.get("cells")
+        if not isinstance(cells, dict) or not cells:
+            return "Для записи нужен объект cells: адрес ячейки → значение."
+        sheet = str(args.get("sheet") or "").strip()
+        if path is not None and exists and not sheet:
+            # Лист не назван, а файл существует: показать содержимое и спросить имя,
+            # иначе можно случайно создать второй лист рядом с исходным.
+            preview = docs_mod.xlsx_read(str(path))
+            return "Уточни имя листа — вот что есть в файле:\n%s" % preview
+        if path is None and not sheet:
+            sheet = "Sheet1"
+        if path is None:
+            directory = self._save_dir()
+            path = self._unique_path(directory, Path(str(args.get("name"))).name)
+        target = path
+        if exists:
+            # «Всегда копия»: правим копию рядом с оригиналом, не сам файл.
+            target = self._unique_path(path.parent, "%s (Кара)%s" % (path.stem, path.suffix))
+        if not self.request_confirm(
+            "Записать данные в «%s»?" % target.name, "file_write"
+        ):
+            return "Пользователь не разрешил запись — таблица не изменена."
+        if exists and target != path:
+            shutil.copy2(path, target)
+        docs_mod.xlsx_write(str(target), sheet, cells)
+        self._note_to_gui("Таблица сохранена: %s" % target)
+        return "Записала в %s (лист «%s»)" % (target, sheet)
+
+    def _browser_session(self):
+        """Поднимает браузер по требованию. Возвращает (browser, текст_ошибки)."""
+        if self._browser is not None:
+            return self._browser, ""
+        try:
+            Browser, BrowserError = self._browser_classes()
+        except Exception:
+            return None, "Браузер сейчас недоступен: модуль не загрузился."
+        browser = Browser(profile="Default", visible=True)
+        try:
+            browser.start()
+        except BrowserError as e:
+            if "restart" not in str(e).lower():
+                return None, "Браузер недоступен: %s" % e
+            # Владелец выбрал «перезапускать Edge с моим подтверждением».
+            if not self.request_confirm(
+                "Чтобы работать с вашими вкладками и входами, нужно перезапустить Edge. Перезапустить?",
+                "browser_restart",
+            ):
+                return None, "Пользователь не разрешил перезапуск Edge."
+            try:
+                browser.start(restart=True)
+            except BrowserError as e2:
+                return None, "Не удалось запустить Edge: %s" % e2
+        self._browser = browser
+        return browser, ""
+
+    def _tool_browser(self, args: dict) -> str:
+        action = str(args.get("action") or "").strip().lower()
+        browser, err = self._browser_session()
+        if browser is None:
+            return err
+        if action == "open":
+            url = str(args.get("url") or "").strip()
+            if not url:
+                return "Нужен адрес страницы."
+            info = browser.open(url)
+            return "Открыла: %s (%s)" % (info.get("title") or url, info.get("url") or url)
+        if action == "text":
+            text = browser.text(BROWSER_TEXT_CHARS)
+            return text or "На странице нет текста."
+        if action == "click":
+            selector = str(args.get("selector") or "").strip()
+            if not selector:
+                return "Нужен CSS-селектор элемента."
+            result = browser.click(selector)
+            if not result.get("ok"):
+                return "Не нашла элемент «%s»: %s" % (selector, result.get("reason") or "не найдено")
+            return "Нажала «%s»." % selector
+        if action in ("type", "submit"):
+            selector = str(args.get("selector") or "").strip()
+            if not selector:
+                return "Нужен CSS-селектор поля."
+            submit = action == "submit" or bool(args.get("submit"))
+            text = str(args.get("text") or "")
+            if submit and not self.request_confirm(
+                "Отправить форму на текущей странице?", "form_submit"
+            ):
+                return "Пользователь не разрешил отправку формы."
+            result = browser.type_text(selector, text, submit=submit)
+            if not result.get("ok"):
+                return "Не нашла поле «%s»: %s" % (selector, result.get("reason") or "не найдено")
+            return "Заполнила «%s»%s." % (selector, " и отправила форму" if submit else "")
+        if action == "screenshot":
+            png = browser.screenshot()
+            path = paths.temp_file(prefix="kara_page_", suffix=".png")
+            path.write_bytes(png)
+            self._attach_shot(png)
+            self._note_to_gui("Скриншот страницы: %s" % path)
+            return "Скриншот страницы сделан — посмотри на него."
+        if action == "tabs":
+            tabs = browser.tabs()
+            if not tabs:
+                return "Открытых вкладок нет."
+            return "Вкладки:\n" + "\n".join(
+                "%s — %s" % (t.get("title") or "без имени", t.get("url") or "") for t in tabs[:10]
+            )
+        return "Не поняла действие браузера: %s." % action
+
+    def _attach_shot(self, png: bytes) -> None:
+        """Отдаёт скриншот страницы модели (следующим сообщением в том же ходе)."""
+        try:
+            from PIL import Image
+            import io
+
+            with Image.open(io.BytesIO(png)) as img:
+                buf = io.BytesIO()
+                img.convert("RGB").save(buf, "JPEG", quality=VISION_JPEG_QUALITY)
+            self.llm.tool_images.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Скриншот страницы не удалось приложить: %s", e.__class__.__name__)
 
     async def do_chat(self, payload: dict) -> None:
         loop = asyncio.get_running_loop()

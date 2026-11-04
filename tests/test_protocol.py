@@ -27,9 +27,12 @@ CORE_TO_GUI = {
     "chat_clipboard_paste_result", "reminder",
     # Кара сама показывает в окне ссылки и текст (инструмент show_in_chat).
     "chat_show",
+    # Ядро спрашивает разрешение перед записью файла и отправкой формы,
+    # ответ приходит кнопками из окна.
+    "confirm_request",
 }
 # Сообщения окна, которые обязано понимать ядро.
-GUI_TO_CORE = {"chat_user", "get_settings", "chat_clipboard_paste"}
+GUI_TO_CORE = {"chat_user", "get_settings", "chat_clipboard_paste", "confirm_result"}
 
 
 def _read(path: Path) -> str:
@@ -54,7 +57,11 @@ class ProtocolContractTests(unittest.TestCase):
     def test_core_sends_no_unknown_types(self):
         text = self.main + self.tray + self.bridge
         sent = set(re.findall(r'"type"\s*:\s*"([^"]+)"', text))
-        allowed = CORE_TO_GUI | {"pong", "save_settings"}
+        # «type» есть и у блоков документа (markup_to_blocks): это структура для
+        # core/docs.py, по мосту такие словари не ходят — держим их отдельно,
+        # чтобы проверка не ловила их как неизвестные сообщения окну.
+        doc_blocks = {"heading", "paragraph", "list", "table"}
+        allowed = CORE_TO_GUI | {"pong", "save_settings"} | doc_blocks
         self.assertEqual(sent - allowed, set())
         # save_settings по мосту не ходит: это внутренний вызов трея.
         self.assertNotIn('"type": "save_settings"', self.preview)

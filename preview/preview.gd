@@ -24,6 +24,9 @@ const SETTINGS_PATH := "res://preview/settings.cfg"
 # Пользовательский слой настроек: сюда реально пишет save().
 const USER_SETTINGS_PATH := "user://settings.cfg"
 const HEARTBEAT_S := 10.0
+#: Через сколько прятать панель подтверждения, если ответа нет. Чуть больше
+#: таймаута ядра (CONFIRM_TIMEOUT = 60 с), чтобы панель не пропала раньше.
+const CONFIRM_UI_TIMEOUT := 65.0
 const BRIDGE_TIMEOUT_S := 25.0
 const SLEEP_POLL_S := 0.25
 const QUIT_CONFIRM_MS := 3000
@@ -202,6 +205,17 @@ var chat_input: TextEdit
 var chat_attach: Button
 var chat_voice: CheckButton
 var chat_send_btn: Button
+#: Кнопка «Добавить файл» и диалог выбора (нативный, системный).
+var chat_file_btn: Button
+var chat_file_dialog: FileDialog
+#: Панель подтверждения («Разрешить»/«Отмена») и её состояние.
+var confirm_panel: PanelContainer
+var confirm_label: Label
+var confirm_id := ""
+var confirm_deadline := 0.0
+# Тестовый шов: e2e-сцена подменяет отправку ответа, чтобы не поднимать мост.
+# В обычной работе пусто → ответ уходит в сокет.
+var confirm_send_callable := Callable()
 var chat_files := PackedStringArray()
 var chat_pending := false
 var chat_placed := false
@@ -217,6 +231,14 @@ var chat_log_raw := ""
 const CHAT_PANEL_BG := Color(0.13, 0.14, 0.18)
 const CHAT_INPUT_BG := Color(0.19, 0.2, 0.25)
 const CHAT_MAX_FILES := 8
+#: Фильтры диалога выбора файла. Порядок — как в core/chatcontent.py: сначала то,
+#: что Кара читает как документ, потом картинки, потом всё остальное.
+#: (PackedStringArray в const нельзя — не константное выражение, собираем на месте.)
+const CHAT_FILE_FILTERS := [
+	"*.txt, *.md, *.pdf, *.docx, *.xlsx, *.csv, *.json, *.log, *.py, *.js, *.ts, *.html, *.xml, *.yml ; Что Кара читает",
+	"*.png, *.jpg, *.jpeg, *.webp, *.bmp, *.gif ; Картинки",
+	"*.* ; Все файлы",
+]
 const CHAT_TIMEOUT_MS := 180_000
 # Лог чата живёт всю сессию: без предела RichTextLabel копит абзацы и память.
 const CHAT_MAX_LINES := 400
@@ -374,6 +396,7 @@ func _process(delta: float) -> void:
 	_animate_gaze(delta)
 	_animate_breath(delta)
 	_check_chat_timeout()
+	_confirm_tick()
 
 func _check_chat_timeout() -> void:
 	if chat_pending and chat_unlock_at > 0 and Time.get_ticks_msec() > chat_unlock_at:
@@ -1389,6 +1412,8 @@ func _poll_bridge(delta: float) -> void:
 			elif msg is Dictionary and msg.get("type") == "reminder":
 				_chat_open(false)
 				_chat_append("[b][color=#ffd350]Напоминание:[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
+			elif msg is Dictionary and msg.get("type") == "confirm_request":
+				_confirm_show(msg as Dictionary)
 		if got_packet:
 			last_packet_ms = Time.get_ticks_msec()
 		# Хартбит: раз в 10 с отправляем ping, чтобы ядро подтверждало жизнь.
@@ -1585,6 +1610,10 @@ func _build_chat_window() -> void:
 	chat_attach.add_theme_font_size_override("font_size", 13)
 	chat_attach.pressed.connect(_chat_clear_files)
 	vbox.add_child(chat_attach)
+	# Панель подтверждения: Кара обязана спросить перед записью файла и перед
+	# отправкой формы на сайте. Ответ — кнопками, а не «модель решила сама»:
+	# иначе подтверждение ничего не значит.
+	_build_confirm_panel(vbox)
 	chat_input = TextEdit.new()
 	chat_input.placeholder_text = "Напиши Каре… Enter — отправить, Shift+Enter — новая строка"
 	chat_input.custom_minimum_size = Vector2(0, 64)
@@ -1613,6 +1642,14 @@ func _build_chat_window() -> void:
 	clear_btn.add_theme_font_size_override("font_size", 13)
 	clear_btn.pressed.connect(func() -> void: chat_log.clear())
 	row.add_child(clear_btn)
+	# «Добавить файл»: раньше файлы можно было только перетащить в окно, и о такой
+	# возможности никто не догадывался. Кнопка открывает системный диалог Windows.
+	chat_file_btn = Button.new()
+	chat_file_btn.text = "Добавить файл"
+	chat_file_btn.tooltip_text = "Показать Каре документ, картинку или текст (до %d файлов)" % CHAT_MAX_FILES
+	chat_file_btn.add_theme_font_size_override("font_size", 13)
+	chat_file_btn.pressed.connect(_chat_pick_files)
+	row.add_child(chat_file_btn)
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	row.add_child(spacer)
@@ -1727,6 +1764,93 @@ func _chat_files_dropped(files: PackedStringArray) -> void:
 		if not chat_files.has(f):
 			chat_files.append(f)
 	_chat_refresh_attach()
+
+
+func _build_confirm_panel(parent: Control) -> void:
+	# Подтверждение спрашиваем КНОПКАМИ, а не «модель решила сама»: иначе
+	# подтверждение ничего не значит. Панель живёт в окне чата и появляется
+	# автоматически, когда ядро просит разрешение.
+	confirm_panel = PanelContainer.new()
+	confirm_panel.visible = false
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 6)
+	confirm_label = Label.new()
+	confirm_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	confirm_label.add_theme_font_size_override("font_size", 14)
+	box.add_child(confirm_label)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	var ok_btn := Button.new()
+	ok_btn.text = "Разрешить"
+	ok_btn.pressed.connect(func() -> void: _confirm_answer(true))
+	row.add_child(ok_btn)
+	var no_btn := Button.new()
+	no_btn.text = "Отмена"
+	no_btn.pressed.connect(func() -> void: _confirm_answer(false))
+	row.add_child(no_btn)
+	box.add_child(row)
+	confirm_panel.add_child(box)
+	parent.add_child(confirm_panel)
+
+
+func _confirm_show(msg: Dictionary) -> void:
+	var token := str(msg.get("id", ""))
+	if token.is_empty() or confirm_panel == null:
+		return
+	confirm_id = token
+	confirm_label.text = str(msg.get("text", "Разрешить действие?"))
+	confirm_panel.visible = true
+	# Показываем окно: вопрос, которого никто не видит, — не подтверждение.
+	_chat_open(false)
+	confirm_deadline = Time.get_ticks_msec() / 1000.0 + CONFIRM_UI_TIMEOUT
+
+
+func _confirm_answer(ok: bool) -> void:
+	if confirm_id.is_empty():
+		return
+	var token := confirm_id
+	_confirm_hide()
+	var payload := {"type": "confirm_result", "id": token, "ok": ok}
+	if confirm_send_callable.is_valid():
+		confirm_send_callable.call(payload)
+	else:
+		ws.send_text(JSON.stringify(payload))
+	_chat_append("[color=#8b93a2][i]%s[/i][/color]" % ("Вы разрешили" if ok else "Вы отменили"))
+
+
+func _confirm_hide() -> void:
+	confirm_id = ""
+	confirm_deadline = 0.0
+	if confirm_panel != null:
+		confirm_panel.visible = false
+
+
+func _confirm_tick() -> void:
+	# Ядро снимет ожидание по своему таймауту; панель убираем сами, чтобы она
+	# не висела с уже недействительным вопросом.
+	if confirm_panel != null and confirm_panel.visible and confirm_deadline > 0.0:
+		if Time.get_ticks_msec() / 1000.0 > confirm_deadline:
+			_confirm_hide()
+			_chat_append("[color=#8b93a2][i]Ответа не было — отменила[/i][/color]")
+
+
+func _ensure_file_dialog() -> FileDialog:	# Диалог системный (use_native_dialog): в отдельном окне чата собственный
+	# Godot-диалог выглядел бы ещё одним окном поверх, а привычный проводник
+	# Windows понятнее и умеет то, что нужно (несколько файлов, фильтры, диск).
+	if chat_file_dialog == null:
+		chat_file_dialog = FileDialog.new()
+		chat_file_dialog.use_native_dialog = true
+		chat_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
+		chat_file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
+		chat_file_dialog.title = "Что показать Каре"
+		chat_file_dialog.filters = PackedStringArray(CHAT_FILE_FILTERS)
+		chat_file_dialog.files_selected.connect(_chat_files_dropped)
+		add_child(chat_file_dialog)
+	return chat_file_dialog
+
+
+func _chat_pick_files() -> void:
+	_ensure_file_dialog().popup_centered()
 
 func _chat_clear_files() -> void:
 	chat_files = PackedStringArray()

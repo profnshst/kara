@@ -9,6 +9,8 @@ from PIL import Image
 from .config import VISION_JPEG_QUALITY, VISION_MAX_WIDTH
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+#: Документы: их разбирает core/docs.py (python-docx, pypdf, openpyxl).
+DOC_EXTS = {".pdf", ".docx", ".xlsx", ".xlsm"}
 TEXT_EXTS = {
     ".txt", ".md", ".py", ".js", ".ts", ".json", ".csv", ".log", ".ini",
     ".cfg", ".xml", ".html", ".htm", ".css", ".yml", ".yaml", ".c", ".cpp",
@@ -34,6 +36,19 @@ def looks_secret(path: Path) -> bool:
     """Имя файла похоже на секрет — такой файл в чат не уходит."""
     name = path.name.lower()
     return any(fnmatch.fnmatch(name, pattern) for pattern in SECRET_PATTERNS)
+
+
+def _load_docs():
+    """Модуль документов подгружается лениво и через одну точку входа.
+
+    Почему не «from . import docs»: если модуль уже загружен, пакетный атрибут
+    core.docs отдаёт его раньше, чем sys.modules, и подмена в тестах перестаёт
+    действовать (проверки начинали работать с настоящим парсером). Здесь ровно
+    одна функция — её и подменяют тесты, и её же можно убрать, если библиотек нет.
+    """
+    from importlib import import_module
+
+    return import_module(".docs", __package__)
 
 
 def decode_text(data: bytes) -> str:
@@ -122,6 +137,29 @@ def build_attachments(paths) -> tuple:
                 notes.append("Не смогла прочитать файл: %s" % p.name)
                 continue
             content = decode_text(data)
+            if KEY_PATTERN.search(content):
+                notes.append("В файле %s найден ключ API — не отправляю" % p.name)
+                continue
+            texts.append("Файл %s:\n%s" % (p.name, content))
+            continue
+        if ext in DOC_EXTS:
+            # Разбор документов живёт отдельным модулем: он же нужен инструментам
+            # создания и правки. Импорт ленивый — если библиотек нет (их поставляет
+            # сборка), чат продолжает работать и честно говорит об этом.
+            try:
+                docs_mod = _load_docs()
+            except Exception:
+                notes.append("Такой формат пока не читаю: %s" % p.name)
+                continue
+            try:
+                content = docs_mod.read_document(str(p))
+            except Exception as e:
+                notes.append("Не смогла прочитать документ: %s (%s)" % (p.name, e.__class__.__name__))
+                continue
+            if not content.strip():
+                notes.append("В документе %s нет текста" % p.name)
+                continue
+            # Ключ API может лежать и внутри документа — проверяем извлечённый текст.
             if KEY_PATTERN.search(content):
                 notes.append("В файле %s найден ключ API — не отправляю" % p.name)
                 continue

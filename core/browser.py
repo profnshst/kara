@@ -1,0 +1,949 @@
+"""Управление Microsoft Edge через CDP (Chrome DevTools Protocol).
+
+Зачем: владелец хочет, чтобы Кара открывала страницы в ЕГО Edge — с его
+логинами и cookies, в видимом окне, — умела читать текст, нажимать кнопки,
+заполнять формы и печатать HTML в PDF.
+
+Только stdlib и уже имеющийся `websockets` (синхронный API
+`websockets.sync.client`): ни Node, ни Playwright, ни MCP не используются.
+
+ПОЧЕМУ СИНХРОННО
+Инструменты модели вызываются из рабочего потока; асинхронный мост здесь
+только мешал бы. Все обращения к CDP — синхронные, с таймаутами: ни один вызов
+не может висеть бесконечно (по умолчанию 20 с, `BrowserError` по истечении).
+
+БЕЗОПАСНОСТЬ (работаем в реальном профиле пользователя)
+* содержимое страниц, cookies и введённый текст в лог НЕ попадают (только
+  длины через `log.content`);
+* в публичном API нет «выполнить произвольный JS»: `Runtime.evaluate`
+  вызывается только с внутренними константными выражениями;
+* навигация ограничена схемами http/https: `file://`, `javascript:`, `data:`
+  и прочие отклоняются с `BrowserError`;
+* чужие окна Edge не трогаются: закрываем только созданные нами вкладки
+  (или экземпляр, который запустили сами).
+
+ТИПОВОЙ СЦЕНАРИЙ
+::
+
+    browser = Browser(profile="Default", visible=True)
+    browser.start()                       # при работающем Edge — только подключение
+    browser.open("https://example.com")   # наша вкладка в Edge пользователя
+    text = browser.text()[:200]           # текст страницы — не в лог, а в ответ
+    browser.click("button#send")
+    browser.type_text("input[name=q]", "погода", submit=True)
+    pdf = browser.print_to_pdf("<h1>Отчёт</h1>", r"C:\\Temp\\report.pdf")
+    browser.close()
+
+`start(restart=False)` никогда не закрывает работающий Edge: если он уже
+запущен и CDP-порт недоступен, поднимается `BrowserError` с объяснением.
+`restart=True` закрывает работающий Edge и запускает свой — согласие у
+пользователя спрашивает ВЫЗЫВАЮЩИЙ, модуль лишь выполняет.
+
+ДВА БЕЗОПАСНЫХ ИСКЛЮЧЕНИЯ для «Edge уже запущен» (профиль пользователя при этом
+не трогается, потому что у нашего экземпляра ДРУГОЙ каталог профиля):
+* `visible=False` (headless, служебная печать PDF) — поднимается отдельный
+  служебный экземпляр на изолированном профиле (см. `headless_data_dir`): иначе
+  генерация PDF ломалась бы всегда, когда у владельца открыт Edge;
+* каталог профиля задан явно через `KARA_EDGE_USER_DATA_DIR` — это заведомо
+  отдельный профиль, соседство с Edge пользователя безопасно.
+
+Переменные окружения (для отладки и тестов, не часть публичного API):
+``KARA_EDGE_PATH`` — прямой путь к msedge.exe;
+``KARA_EDGE_USER_DATA_DIR`` — каталог профиля вместо
+``%LOCALAPPDATA%\\Microsoft\\Edge\\User Data``;
+``KARA_EDGE_HEADLESS_DIR`` — каталог служебного headless-профиля.
+"""
+
+import base64
+import ctypes
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from . import log
+
+try:  # CDP-клиент; на не-Windows модуль всё равно обязан импортироваться.
+    from websockets.sync.client import connect as _ws_connect
+except Exception:  # pragma: no cover - зависит от сборки
+    _ws_connect = None
+
+_log = log.get("kara.browser")
+
+DEFAULT_TIMEOUT = 20.0
+MAX_HTML_CHARS = 200_000
+PORT_WAIT_STEP = 0.15
+ACTIVE_PORT_FILE = "DevToolsActivePort"
+EDGE_EXE = "msedge.exe"
+ALLOWED_SCHEMES = ("http", "https")
+
+# Внутренние константные выражения. Публичного «выполни JS» в модуле нет.
+_JS_TEXT = "(document.body && document.body.innerText) || ''"
+_JS_HTML = "(document.documentElement && document.documentElement.outerHTML) || ''"
+_JS_READY = "document.readyState"
+_JS_TITLE = "document.title"
+_JS_LOCATION = "location.href"
+
+
+class BrowserError(RuntimeError):
+    """Понятная ошибка работы с Edge/CDP."""
+
+
+# ---------------------------------------------------------------------------
+# Поиск и состояние Edge
+# ---------------------------------------------------------------------------
+
+
+def _edge_candidates() -> list:
+    """Возможные пути к msedge.exe (KARA_EDGE_PATH переопределяет поиск)."""
+    override = (os.environ.get("KARA_EDGE_PATH") or "").strip()
+    if override:
+        return [override]
+    paths = []
+    for variable in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        base = (os.environ.get(variable) or "").strip()
+        if base:
+            paths.append(
+                os.path.join(base, "Microsoft", "Edge", "Application", EDGE_EXE)
+            )
+    return paths
+
+
+def edge_path() -> str:
+    """Путь к msedge.exe или None, если Edge не найден. Не бросает исключений."""
+    for candidate in _edge_candidates():
+        try:
+            if os.path.isfile(candidate):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _process_names() -> set:
+    """Имена процессов в нижнем регистре. Пустое множество, если не узнать."""
+    if sys.platform != "win32":
+        return set()
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+
+    class PROCESSENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_int32),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_char * 260),
+        ]
+
+    names = set()
+    snapshot = None
+    try:
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # SNAPPROCESS
+        if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+            return set()
+        entry = PROCESSENTRY32()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+        ok = kernel32.Process32First(snapshot, ctypes.byref(entry))
+        while ok:
+            names.add(entry.szExeFile.decode("mbcs", "ignore").lower())
+            ok = kernel32.Process32Next(snapshot, ctypes.byref(entry))
+    except Exception as e:  # скан процессов не должен ронять модуль
+        _log.debug("Не удалось перечислить процессы: %s", e)
+        return set()
+    finally:
+        if snapshot:
+            try:
+                kernel32.CloseHandle(ctypes.c_void_p(snapshot))
+            except Exception:
+                pass
+    return names
+
+
+def edge_running() -> bool:
+    """Запущен ли уже Edge (любой экземпляр пользователя)."""
+    try:
+        names = _process_names()
+    except Exception:
+        return False
+    return any(name == EDGE_EXE or name.startswith("msedge") for name in names)
+
+
+def user_data_dir() -> str:
+    """Каталог профилей Edge: KARA_EDGE_USER_DATA_DIR или %LOCALAPPDATA%."""
+    override = (os.environ.get("KARA_EDGE_USER_DATA_DIR") or "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    base = (
+        (os.environ.get("LOCALAPPDATA") or "").strip()
+        or (os.environ.get("APPDATA") or "").strip()
+        or os.path.expanduser("~")
+    )
+    return os.path.join(base, "Microsoft", "Edge", "User Data")
+
+
+def headless_data_dir() -> str:
+    """Отдельный профиль для служебных headless-экземпляров (печать PDF).
+
+    Он не пересекается с профилем владельца, поэтому headless-экземпляр можно
+    поднимать, даже когда Edge пользователя уже запущен.
+    """
+    override = (os.environ.get("KARA_EDGE_HEADLESS_DIR") or "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    from . import paths
+
+    return str(paths.DATA_DIR / "edge-headless")
+
+
+def _launch_args(path: str, port: int, data_dir: str, profile: str, visible: bool) -> list:
+    """Командная строка запуска Edge. Видимость — единственное отличие."""
+    args = [
+        path,
+        "--remote-debugging-port=%d" % int(port),
+        "--user-data-dir=%s" % data_dir,
+        "--profile-directory=%s" % (profile or "Default"),
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if not visible:
+        args.append("--headless=new")
+    return args
+
+
+def _free_port() -> int:
+    """Свободный локальный порт для CDP."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _read_active_port(folder: str):
+    """Порт из DevToolsActivePort — файла, который Chrome/Edge пишет сам."""
+    try:
+        with open(
+            os.path.join(folder, ACTIVE_PORT_FILE), "r", encoding="utf-8", errors="replace"
+        ) as handle:
+            first = handle.readline().strip()
+        return int(first) if first else None
+    except (OSError, ValueError):
+        return None
+
+
+def _short(error) -> str:
+    """Короткое описание исключения без простыней трейсбека."""
+    text = " ".join(str(error).split())
+    return text[:200] if text else error.__class__.__name__
+
+
+def _validate_url(url: str) -> str:
+    """Пропускает только http/https с именем сайта, остальное — BrowserError."""
+    text = (url or "").strip()
+    if not text:
+        raise BrowserError("Пустой адрес")
+    parts = urllib.parse.urlsplit(text)
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise BrowserError(
+            "Адрес отклонён: разрешены только http и https (получено «%s»)"
+            % (scheme or "без схемы")
+        )
+    if not parts.netloc:
+        raise BrowserError("Адрес отклонён: не указан сайт")
+    return text
+
+
+def _quad_center(quads):
+    """Центр первого видимого прямоугольника из DOM.getContentQuads."""
+    for quad in quads or ():
+        if not quad or len(quad) < 8:
+            continue
+        xs = [float(quad[i]) for i in range(0, 8, 2)]
+        ys = [float(quad[i]) for i in range(1, 8, 2)]
+        center_x = (min(xs) + max(xs)) / 2.0
+        center_y = (min(ys) + max(ys)) / 2.0
+        if center_x < 0 or center_y < 0:
+            continue
+        return center_x, center_y
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Браузер
+# ---------------------------------------------------------------------------
+
+
+class Browser:
+    """Синхронная обёртка над Edge по CDP. Один экземпляр — одна наша вкладка."""
+
+    def __init__(self, profile: str = "Default", port: int = 0, visible: bool = True, timeout: float = 20.0):
+        self.profile = profile or "Default"
+        self.port = int(port or 0)
+        self.visible = bool(visible)
+        self.timeout = float(timeout)
+        self._proc = None
+        self._ws = None
+        self._next_id = 0
+        self._session_id = None
+        self._target_id = None
+        self._owned = set()
+        self._enabled = set()
+        self._started_by_us = False
+        self._data_dir = None
+
+    # --- доступность -------------------------------------------------------
+
+    @staticmethod
+    def available() -> bool:
+        """Edge найден и CDP-клиент на месте.
+
+        Реальный канал поднимается в start(); здесь проверяется только то, что
+        запуск вообще возможен.
+        """
+        return edge_path() is not None and _ws_connect is not None
+
+    # --- запуск и остановка ------------------------------------------------
+
+    def start(self, restart: bool = False) -> None:
+        """Подключается к Edge или запускает свой экземпляр.
+
+        Если Edge уже запущен:
+        * ``restart=False`` — ничего не ломаем, пытаемся подключиться к его
+          CDP-порту (порт из аргумента, либо DevToolsActivePort профиля). Если
+          порта нет: для headless или при явно заданном своём каталоге профиля
+          поднимаем ОТДЕЛЬНЫЙ экземпляр (он не мешает Edge пользователя), иначе
+          поднимаем ``BrowserError`` с объяснением;
+        * ``restart=True`` — закрываем работающий Edge и запускаем свой
+          (согласие пользователя спрашивает вызывающий).
+
+        Повторный вызов на работающем экземпляре ничего не делает.
+        """
+        if self._ws is not None:
+            return
+        path = edge_path()
+        if not path:
+            raise BrowserError("Microsoft Edge не найден (msedge.exe)")
+        if _ws_connect is None:
+            raise BrowserError("Нет модуля websockets — CDP недоступен")
+
+        running = edge_running()
+        if running and not restart:
+            if self._attach_running():
+                return
+            if self._can_launch_beside():
+                data_dir = user_data_dir() if self._explicit_user_dir() else headless_data_dir()
+                _log.info(
+                    "Edge уже запущен: поднимаю отдельный экземпляр "
+                    "(изолированный профиль, headless=%s)",
+                    not self.visible,
+                )
+                self._launch(path, data_dir)
+                self._connect()
+                return
+            raise BrowserError(
+                "Edge уже запущен, но его CDP-порт недоступен. "
+                "Чтобы Кара управляла Edge с вашим профилем, нужен перезапуск "
+                "Edge (restart=True) — это закрывает текущие окна."
+            )
+        if running and restart:
+            _log.warning("Закрываю работающий Edge по restart=True")
+            self._close_running_edge()
+        self._launch(path)
+        self._connect()
+
+    def _explicit_user_dir(self) -> bool:
+        return bool((os.environ.get("KARA_EDGE_USER_DATA_DIR") or "").strip())
+
+    def _can_launch_beside(self) -> bool:
+        """Можно ли поднять свой Edge рядом с работающим, не тронув чужой.
+
+        Только если у нас гарантированно ДРУГОЙ каталог профиля: явно заданный
+        (KARA_EDGE_USER_DATA_DIR) или служебный headless-профиль.
+        """
+        return self._explicit_user_dir() or not self.visible
+
+    def close(self) -> None:
+        """Закрывает нашу вкладку или наш экземпляр Edge. Чужое не трогает."""
+        websocket = self._ws
+        if websocket is None:
+            self._terminate()
+            self._reset()
+            return
+        try:
+            if self._started_by_us:
+                try:
+                    self._call("Browser.close", timeout=min(self.timeout, 5.0))
+                except BrowserError:
+                    pass
+                self._wait_process_exit()
+            else:
+                for target_id in list(self._owned):
+                    try:
+                        self._call("Target.closeTarget", {"targetId": target_id})
+                    except BrowserError:
+                        pass
+        finally:
+            try:
+                websocket.close()
+            except Exception:
+                pass
+            self._terminate()
+            self._reset()
+
+    # --- страницы ----------------------------------------------------------
+
+    def open(self, url: str) -> dict:
+        """Открывает адрес в нашей вкладке (создаёт её при первом вызове)."""
+        target = _validate_url(url)
+        session = self._ensure_session()
+        _log.debug("Открываю адрес (%s)", log.content(target))
+        self._call("Page.navigate", {"url": target}, session_id=session)
+        self._wait_ready(session)
+        try:
+            current = self._eval_string(_JS_LOCATION, session)
+            title = self._eval_string(_JS_TITLE, session)
+        except BrowserError:
+            current, title = target, ""
+        return {"url": current or target, "title": title}
+
+    def text(self, max_chars: int = 9000) -> str:
+        """Видимый текст активной (нашей) вкладки."""
+        value = self._eval_string(_JS_TEXT, self._ensure_session())
+        if max_chars and max_chars > 0 and len(value) > max_chars:
+            return value[:max_chars]
+        return value
+
+    def html(self) -> str:
+        """DOM нашей вкладки (outerHTML), не длиннее 200 КБ."""
+        value = self._eval_string(_JS_HTML, self._ensure_session())
+        return value[:MAX_HTML_CHARS]
+
+    def click(self, selector: str) -> dict:
+        """Клик по CSS-селектору через DOM + Input.dispatchMouseEvent."""
+        try:
+            session = self._ensure_session()
+            node = self._find_node(selector, session)
+            if node is None:
+                return {"ok": False, "reason": "Селектор не найден: %s" % selector}
+            self._scroll_into_view(node, session)
+            point = _quad_center(self._content_quads(node, session))
+            if point is None:
+                return {"ok": False, "reason": "Элемент не виден: %s" % selector}
+            self._dispatch_click(point[0], point[1], session)
+            return {"ok": True, "reason": "Клик выполнен"}
+        except BrowserError as e:
+            _log.debug("Клик не удался (%s): %s", log.content(selector), _short(e))
+            return {"ok": False, "reason": str(e)}
+
+    def type_text(self, selector: str, text: str, submit: bool = False) -> dict:
+        """Вводит текст в поле (Input.insertText), при submit — Enter.
+
+        Сам текст нигде не логируется: в нём может быть пароль.
+        """
+        try:
+            session = self._ensure_session()
+            node = self._find_node(selector, session)
+            if node is None:
+                return {"ok": False, "reason": "Селектор не найден: %s" % selector}
+            self._scroll_into_view(node, session)
+            if not self._focus(node, session):
+                point = _quad_center(self._content_quads(node, session))
+                if point is None:
+                    return {"ok": False, "reason": "Поле не видно: %s" % selector}
+                self._dispatch_click(point[0], point[1], session)
+                if not self._focus(node, session):
+                    return {"ok": False, "reason": "Поле не принимает фокус: %s" % selector}
+            self._call("Input.insertText", {"text": text}, session_id=session)
+            if submit:
+                for event_type in ("keyDown", "keyUp"):
+                    self._call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": event_type,
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                            "nativeVirtualKeyCode": 13,
+                        },
+                        session_id=session,
+                    )
+            return {
+                "ok": True,
+                "reason": "Текст введён и отправлен" if submit else "Текст введён",
+            }
+        except BrowserError as e:
+            _log.debug("Ввод не удался (%s): %s", log.content(selector), _short(e))
+            return {"ok": False, "reason": str(e)}
+
+    def screenshot(self) -> bytes:
+        """PNG нашей вкладки (для зрения Кары)."""
+        session = self._ensure_session()
+        result = self._call(
+            "Page.captureScreenshot",
+            {"format": "png", "captureBeyondViewport": False},
+            session_id=session,
+        )
+        data = result.get("data") or ""
+        if not data:
+            raise BrowserError("CDP вернул пустой скриншот")
+        try:
+            return base64.b64decode(data)
+        except ValueError as e:
+            raise BrowserError("CDP вернул некорректный PNG: %s" % _short(e))
+
+    def print_to_pdf(self, html: str, path: str) -> str:
+        """Печатает HTML в PDF через Page.printToPDF. Возвращает путь.
+
+        Печать идёт в отдельной временной вкладке, поэтому текущая страница не
+        подменяется; вкладка закрывается сразу после печати.
+        """
+        document = html if isinstance(html, str) else str(html)
+        target_path = os.path.abspath(str(path))
+        target_id, session = self._new_page()
+        try:
+            tree = self._call("Page.getFrameTree", session_id=session)
+            frame_id = ((tree.get("frameTree") or {}).get("frame") or {}).get("id")
+            if not frame_id:
+                raise BrowserError("CDP не сообщил frameId для печати")
+            self._call(
+                "Page.setDocumentContent",
+                {"frameId": frame_id, "html": document},
+                session_id=session,
+            )
+            self._wait_ready(session, timeout=min(self.timeout, 5.0))
+            result = self._call(
+                "Page.printToPDF",
+                {
+                    "printBackground": True,
+                    "preferCSSPageSize": False,
+                    "transferMode": "ReturnAsBase64",
+                },
+                session_id=session,
+            )
+            data = result.get("data") or ""
+            if not data:
+                raise BrowserError("CDP вернул пустой PDF")
+            try:
+                payload = base64.b64decode(data)
+            except ValueError as e:
+                raise BrowserError("CDP вернул некорректный PDF: %s" % _short(e))
+            folder = os.path.dirname(target_path)
+            try:
+                if folder and not os.path.isdir(folder):
+                    os.makedirs(folder, exist_ok=True)
+                with open(target_path, "wb") as handle:
+                    handle.write(payload)
+            except OSError as e:
+                raise BrowserError("Не удалось записать PDF: %s" % _short(e))
+            _log.info("PDF напечатан: %d КБ", len(payload) // 1024)
+            return target_path
+        finally:
+            self._close_target(target_id)
+
+    def tabs(self) -> list:
+        """Вкладки браузера: [{"id", "title", "url"}]."""
+        return [
+            {
+                "id": page.get("targetId"),
+                "title": page.get("title") or "",
+                "url": page.get("url") or "",
+            }
+            for page in self._pages()
+        ]
+
+    # --- запуск Edge -------------------------------------------------------
+
+    def _profile_dir(self) -> str:
+        return os.path.join(user_data_dir(), self.profile)
+
+    def _candidate_ports(self) -> list:
+        ports = []
+        if self.port:
+            ports.append(self.port)
+        for folder in (user_data_dir(), self._profile_dir()):
+            port = _read_active_port(folder)
+            if port and port not in ports:
+                ports.append(port)
+        return ports
+
+    def _http_json(self, path: str, timeout: float = None):
+        """GET по HTTP-эндпоинту CDP (/json/...). None, если недоступно."""
+        if not self.port:
+            return None
+        url = "http://127.0.0.1:%d%s" % (self.port, path)
+        limit = self.timeout if timeout is None else timeout
+        try:
+            with urllib.request.urlopen(url, timeout=limit) as response:
+                return json.loads(response.read().decode("utf-8", "replace"))
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+
+    def _probe(self, port: int) -> bool:
+        previous = self.port
+        self.port = int(port)
+        try:
+            info = self._http_json("/json/version", timeout=min(self.timeout, 3.0))
+        except Exception:
+            info = None
+        if not info or not info.get("webSocketDebuggerUrl"):
+            self.port = previous
+            return False
+        return True
+
+    def _attach_running(self) -> bool:
+        """Пробует подключиться к уже запущенному Edge, ничего не ломая."""
+        for port in self._candidate_ports():
+            if self._probe(port):
+                self.port = int(port)
+                _log.info("Подключаюсь к уже запущенному Edge (порт %d)", self.port)
+                self._connect()
+                self._started_by_us = False
+                return True
+        return False
+
+    def _launch(self, path: str, data_dir: str = None) -> None:
+        if not self.port:
+            self.port = _free_port()
+        data_dir = data_dir or user_data_dir()
+        self._data_dir = data_dir
+        try:
+            os.makedirs(data_dir, exist_ok=True)
+        except OSError as e:
+            raise BrowserError("Не удалось создать каталог профиля Edge: %s" % _short(e))
+        args = _launch_args(path, self.port, data_dir, self.profile, self.visible)
+        _log.info(
+            "Запускаю Edge: порт %d, профиль %s, видимое окно %s",
+            self.port,
+            self.profile,
+            self.visible,
+        )
+        try:
+            self._proc = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except OSError as e:
+            raise BrowserError("Не удалось запустить Edge: %s" % _short(e))
+        if not self._wait_port():
+            self._terminate()
+            raise BrowserError(
+                "Edge не открыл CDP-порт %d за %.0f с" % (self.port, self.timeout)
+            )
+        self._started_by_us = True
+
+    def _wait_port(self) -> bool:
+        """Ждёт готовности CDP опросом /json/version (без фиксированных пауз)."""
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                _log.warning("Edge завершился при запуске (код %s)", self._proc.returncode)
+                return False
+            if self._http_json("/json/version", timeout=min(self.timeout, 2.0)):
+                return True
+            time.sleep(PORT_WAIT_STEP)
+        return False
+
+    def _connect(self) -> None:
+        info = self._http_json("/json/version", timeout=min(self.timeout, 3.0)) or {}
+        url = info.get("webSocketDebuggerUrl")
+        if not url:
+            raise BrowserError("CDP не сообщил webSocketDebuggerUrl")
+        try:
+            self._ws = self._open_ws(url)
+        except Exception as e:
+            raise BrowserError("Не удалось подключиться к CDP Edge: %s" % _short(e))
+        _log.info("CDP-канал открыт: %s", url.split("/devtools/")[0] + "/devtools/…")
+
+    def _open_ws(self, url: str):
+        """Открывает WebSocket к CDP.
+
+        `legacy=True` — соединение живёт весь срок работы Browser и закрывается
+        в close(); контекстный менеджер websockets здесь не подходит и без этого
+        флага библиотека ругается DeprecationWarning.
+        `max_size=None` — скриншоты и DOM заметно больше мегабайта,
+        `proxy=None` — локальный порт обслуживается напрямую, без системных прокси.
+        """
+        options = dict(
+            open_timeout=self.timeout, close_timeout=2.0, max_size=None, proxy=None
+        )
+        try:
+            return _ws_connect(url, legacy=True, **options)
+        except TypeError:  # старые websockets без параметра legacy
+            return _ws_connect(url, **options)
+
+    def _close_running_edge(self) -> None:
+        """Закрывает работающий Edge (вызывается только при restart=True)."""
+        if sys.platform != "win32":
+            raise BrowserError("Закрыть Edge можно только на Windows")
+        try:
+            subprocess.run(
+                ["taskkill", "/IM", EDGE_EXE],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=min(self.timeout, 10.0),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise BrowserError("Не удалось закрыть Edge: %s" % _short(e))
+        deadline = time.monotonic() + min(self.timeout, 10.0)
+        while time.monotonic() < deadline and edge_running():
+            time.sleep(PORT_WAIT_STEP)
+        if edge_running():
+            try:
+                subprocess.run(
+                    ["taskkill", "/IM", EDGE_EXE, "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=min(self.timeout, 10.0),
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and edge_running():
+                time.sleep(PORT_WAIT_STEP)
+        if edge_running():
+            raise BrowserError("Edge не закрылся — перезапуск отменён")
+
+    def _terminate(self) -> None:
+        """Гасит только наш процесс Edge (если мы его запускали)."""
+        process = self._proc
+        self._proc = None
+        if process is None or process.poll() is not None:
+            return
+        try:
+            process.terminate()
+            process.wait(timeout=3.0)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    def _wait_process_exit(self, timeout: float = 5.0) -> None:
+        process = self._proc
+        if process is None:
+            return
+        try:
+            process.wait(timeout=timeout)
+        except Exception:
+            pass
+
+    # --- CDP ----------------------------------------------------------------
+
+    def _call(self, method: str, params: dict = None, session_id: str = None, timeout: float = None) -> dict:
+        """Одна CDP-команда с таймаутом; события по пути игнорируются."""
+        websocket = self._ws
+        if websocket is None:
+            raise BrowserError("Edge не запущен: сначала start()")
+        limit = self.timeout if timeout is None else timeout
+        self._next_id += 1
+        message_id = self._next_id
+        payload = {"id": message_id, "method": method, "params": params or {}}
+        if session_id:
+            payload["sessionId"] = session_id
+        try:
+            websocket.send(json.dumps(payload))
+        except Exception as e:
+            raise BrowserError("CDP: не удалось отправить %s: %s" % (method, _short(e)))
+        deadline = time.monotonic() + limit
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BrowserError("CDP не ответил на %s за %.1f с" % (method, limit))
+            try:
+                raw = websocket.recv(timeout=remaining)
+            except TimeoutError:
+                raise BrowserError("CDP не ответил на %s за %.1f с" % (method, limit))
+            except Exception as e:
+                raise BrowserError("CDP: соединение оборвано на %s: %s" % (method, _short(e)))
+            if raw is None:
+                raise BrowserError("CDP: соединение закрыто на %s" % method)
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            if data.get("id") != message_id:
+                continue  # событие или ответ на другую команду
+            error = data.get("error")
+            if error:
+                message = error.get("message") if isinstance(error, dict) else str(error)
+                raise BrowserError("%s: %s" % (method, message))
+            return data.get("result") or {}
+
+    def _eval_string(self, expression: str, session_id: str) -> str:
+        """Внутреннее вычисление константного выражения со строковым ответом."""
+        result = self._call(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True, "awaitPromise": False},
+            session_id=session_id,
+        )
+        if result.get("exceptionDetails"):
+            return ""
+        value = (result.get("result") or {}).get("value")
+        if value is None:
+            return ""
+        return value if isinstance(value, str) else str(value)
+
+    def _wait_ready(self, session_id: str, timeout: float = None) -> bool:
+        """Ждёт document.readyState == complete. Не бросает: страница может тормозить."""
+        limit = self.timeout if timeout is None else timeout
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline:
+            try:
+                ready = self._eval_string(_JS_READY, session_id)
+            except BrowserError:
+                return False
+            if ready == "complete":
+                return True
+            time.sleep(PORT_WAIT_STEP)
+        return False
+
+    # --- вкладки -----------------------------------------------------------
+
+    def _pages(self) -> list:
+        result = self._call("Target.getTargets")
+        return [t for t in result.get("targetInfos", []) if t.get("type") == "page"]
+
+    def _create_page(self) -> str:
+        result = self._call("Target.createTarget", {"url": "about:blank"})
+        target_id = result.get("targetId")
+        if not target_id:
+            raise BrowserError("CDP не создал вкладку")
+        self._owned.add(target_id)
+        return target_id
+
+    def _attach(self, target_id: str) -> str:
+        if self._target_id == target_id and self._session_id:
+            return self._session_id
+        result = self._call(
+            "Target.attachToTarget", {"targetId": target_id, "flatten": True}
+        )
+        session_id = result.get("sessionId")
+        if not session_id:
+            raise BrowserError("CDP не подключился к вкладке")
+        self._target_id = target_id
+        self._session_id = session_id
+        self._enable(session_id)
+        return session_id
+
+    def _new_page(self):
+        """Отдельная вкладка (для печати PDF): (targetId, sessionId)."""
+        target_id = self._create_page()
+        try:
+            session_id = self._attach(target_id)
+        except BrowserError:
+            self._close_target(target_id)
+            raise
+        return target_id, session_id
+
+    def _close_target(self, target_id: str) -> None:
+        if not target_id:
+            return
+        self._owned.discard(target_id)
+        if target_id == self._target_id:
+            self._target_id = None
+            self._session_id = None
+        try:
+            self._call("Target.closeTarget", {"targetId": target_id}, timeout=min(self.timeout, 5.0))
+        except BrowserError:
+            pass
+
+    def _ensure_session(self) -> str:
+        """Наша вкладка: существующая или новая. Возвращает sessionId."""
+        if self._ws is None:
+            raise BrowserError("Edge не запущен: сначала start()")
+        alive = {page.get("targetId") for page in self._pages()}
+        target_id = self._target_id if self._target_id in alive else None
+        if target_id is None:
+            for candidate in sorted(self._owned):
+                if candidate in alive:
+                    target_id = candidate
+                    break
+        if target_id is None:
+            self._owned.discard(self._target_id)
+            target_id = self._create_page()
+        return self._attach(target_id)
+
+    def _enable(self, session_id: str) -> None:
+        if session_id in self._enabled:
+            return
+        for method in ("Page.enable", "DOM.enable"):
+            self._call(method, session_id=session_id)
+        self._enabled.add(session_id)
+
+    # --- DOM и ввод ---------------------------------------------------------
+
+    def _find_node(self, selector: str, session_id: str):
+        text = (selector or "").strip()
+        if not text:
+            return None
+        document = self._call("DOM.getDocument", {"depth": 0}, session_id=session_id)
+        root = (document.get("root") or {}).get("nodeId")
+        if not root:
+            return None
+        found = self._call(
+            "DOM.querySelector", {"nodeId": root, "selector": text}, session_id=session_id
+        )
+        node_id = found.get("nodeId") or 0
+        return node_id or None
+
+    def _scroll_into_view(self, node_id: int, session_id: str) -> None:
+        try:
+            self._call(
+                "DOM.scrollIntoViewIfNeeded", {"nodeId": node_id}, session_id=session_id
+            )
+        except BrowserError:
+            pass
+
+    def _content_quads(self, node_id: int, session_id: str) -> list:
+        try:
+            result = self._call(
+                "DOM.getContentQuads", {"nodeId": node_id}, session_id=session_id
+            )
+            return list(result.get("quads") or [])
+        except BrowserError:
+            model = self._call("DOM.getBoxModel", {"nodeId": node_id}, session_id=session_id)
+            content = (model.get("model") or {}).get("content") or []
+            return [content] if len(content) >= 8 else []
+
+    def _dispatch_click(self, x: float, y: float, session_id: str) -> None:
+        for event_type, extra in (
+            ("mouseMoved", {}),
+            ("mousePressed", {"button": "left", "clickCount": 1}),
+            ("mouseReleased", {"button": "left", "clickCount": 1}),
+        ):
+            params = {"type": event_type, "x": x, "y": y}
+            params.update(extra)
+            self._call("Input.dispatchMouseEvent", params, session_id=session_id)
+
+    def _focus(self, node_id: int, session_id: str) -> bool:
+        try:
+            self._call("DOM.focus", {"nodeId": node_id}, session_id=session_id)
+            return True
+        except BrowserError:
+            return False
+
+    # --- служебное ----------------------------------------------------------
+
+    def _reset(self) -> None:
+        self._ws = None
+        self._session_id = None
+        self._target_id = None
+        self._owned.clear()
+        self._enabled.clear()
+        self._started_by_us = False
+        self._proc = None

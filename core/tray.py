@@ -362,11 +362,56 @@ def start_tray(kara, loop) -> None:
 
         asyncio.run_coroutine_threadsafe(clear(), loop)
 
+    def do_show_memory(icon, item) -> None:
+        """Показывает, что Кара помнит: список уходит в окно диалога."""
+
+        async def show() -> None:
+            try:
+                from . import memory as memory_mod
+
+                facts = memory_mod.facts()
+            except Exception as e:  # noqa: BLE001 — память не должна ронять трей
+                _log.warning("Память недоступна: %s", e.__class__.__name__)
+                facts = []
+            if not facts:
+                text = "Пока ничего важного не запоминала."
+            else:
+                text = "\n".join("- %s" % fact for fact in facts)
+            await kara.bridge.send(
+                {
+                    "type": "chat_show",
+                    "title": "Что Кара помнит",
+                    "text": text,
+                    "links": [],
+                }
+            )
+
+        asyncio.run_coroutine_threadsafe(show(), loop)
+
+    def do_clear_memory(icon, item) -> None:
+        """Чистит долгосрочную память (файл memory.md)."""
+
+        async def clear() -> None:
+            try:
+                from . import memory as memory_mod
+
+                await asyncio.to_thread(memory_mod.clear)
+            except Exception as e:  # noqa: BLE001
+                _log.warning("Не удалось очистить память: %s", e.__class__.__name__)
+                return
+            await kara.bridge.send(
+                {"type": "chat_note", "text": "Долгосрочная память очищена."}
+            )
+
+        asyncio.run_coroutine_threadsafe(clear(), loop)
+
     menu = pystray.Menu(
         pystray.MenuItem("Показать", lambda icon, item: send("show")),
         pystray.MenuItem("Скрыть", lambda icon, item: send("hide")),
         pystray.MenuItem("Диалог с Карой…", lambda icon, item: send("chat_open")),
         pystray.MenuItem("Очистить историю", do_clear_history),
+        pystray.MenuItem("Что Кара помнит…", do_show_memory),
+        pystray.MenuItem("Очистить память", do_clear_memory),
         pystray.MenuItem(
             "Автозапуск",
             lambda icon, item: set_autostart(not autostart_enabled()),

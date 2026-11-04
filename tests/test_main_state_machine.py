@@ -238,7 +238,16 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
     async def asyncTearDown(self):
         if self.task is not None and not self.task.done():
             self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+            try:
+                # Ждём ОГРАНИЧЕННО: ход может стоять в executor-потоке (отмена
+                # корутины не прерывает уже запущенную функцию), и при загруженной
+                # машине бесконечное ожидание превращалось в зависание всего
+                # набора — воспроизводилось при двух одновременных прогонах.
+                await asyncio.wait_for(
+                    asyncio.gather(self.task, return_exceptions=True), timeout=5.0
+                )
+            except asyncio.TimeoutError:
+                pass
         _kara_testbase.KaraTestCase.tearDown(self)
 
     async def wait_for(self, predicate, message="условие не выполнено", timeout=4.0):

@@ -10,6 +10,12 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 PrivilegesRequired=lowest
+; Поставка 64-битная (внутри комплектный Python x64) и требует Windows 10+.
+; Без этих строк установка «пройдёт» и на 32-битной Windows, а приложение не
+; запустится: человек получит непонятную ошибку вместо честного отказа.
+MinVersion=10.0
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 OutputDir=..\dist
 OutputBaseFilename=KaraSetup-{#MyAppVersion}

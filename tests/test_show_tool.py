@@ -182,7 +182,9 @@ class RequestTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         sent = client.completions.calls[0]["tools"]
         names = [tool["function"]["name"] for tool in sent]
         self.assertIn(TOOL_NAME, names)
-        self.assertEqual(names, ["web_search", "set_reminder", TOOL_NAME])
+        # Набор инструментов расширяется (документы, Excel, браузер), поэтому
+        # проверяем наличие и порядок первых трёх, а не точный список целиком.
+        self.assertEqual(names[:3], ["web_search", "set_reminder", TOOL_NAME])
 
     def test_tool_call_result_goes_back_to_model(self):
         seen = []

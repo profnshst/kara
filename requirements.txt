@@ -20,6 +20,12 @@ openai==3.41.0
 pillow==13.0.0
 pystray==0.19.5
 
+# --- документы: чтение, создание и правка (core/docs.py, вложения в чате) ---
+# Проверено на комплектном Python: DOCX/XLSX/PDF читаются и создаются.
+python-docx==1.2.0
+pypdf==6.21.4
+openpyxl==3.1.5
+
 # --- прочее ---
 numpy==2.5.4
 python-dotenv==1.2.4

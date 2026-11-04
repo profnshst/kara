@@ -1,4 +1,4 @@
-﻿# Проверка целостности стенда установщика: исходники ядра в stage должны
+# Проверка целостности стенда установщика: исходники ядра в stage должны
 # побайтно совпадать с рабочим деревом. Падает с ненулевым кодом при расхождении.
 #
 #   pwsh -File scripts\verify_stage.ps1
@@ -63,6 +63,10 @@ if (Test-Path -LiteralPath $stagePy) {
   if ($LASTEXITCODE -ne 0) { $problems += 'tkinter не импортируется в комплектном Python — диалоги настроек не откроются' }
   & $stagePy -c "import _tkinter" 2>$null
   if ($LASTEXITCODE -ne 0) { $problems += '_tkinter не импортируется в комплектном Python' }
+  # 3.6. Документы: без этих библиотек Кара не читает и не создаёт документы,
+  # а кнопка «Добавить файл» молча отвечает «формат не читаю».
+  & $stagePy -c "import docx, openpyxl, pypdf" 2>$null
+  if ($LASTEXITCODE -ne 0) { $problems += 'нет библиотек документов (python-docx/openpyxl/pypdf) — вложения не читаются' }
 }
 
 # 4. Версия стенда = версия проекта

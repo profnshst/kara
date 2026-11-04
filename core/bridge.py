@@ -84,6 +84,14 @@ class Bridge:
             await asyncio.sleep(0.5)
         return False
 
+    def has_clients(self) -> bool:
+        """Есть ли сейчас подключённое окно.
+
+        Нужно там, где ядро обязано спросить пользователя (подтверждение записи
+        файла): без окна спрашивать некого, и ждать таймаут бессмысленно.
+        """
+        return bool(self._clients)
+
     def _authorized(self, headers) -> bool:
         """Пускать только клиента с нашим токеном и без заголовка Origin."""
         if headers is None:

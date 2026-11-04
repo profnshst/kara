@@ -735,5 +735,71 @@ class ToolMarkupLeakTests(unittest.TestCase):
         self.assertIn("открыла Яндекс", cleaned)
 
 
+class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Разметка вызова не должна дойти до пользователя ни при каком пути."""
+
+    MARKUP = '<\n<invoke name="browser">\n<parameter name="action">get_text</parameter>\n</invoke>\n</calls>'
+
+    def _llm_with_answers(self, contents):
+        from core import llm as llm_mod
+
+        llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        queue = list(contents)
+
+        class FakeMessage:
+            def __init__(self, text):
+                self.content = text
+                self.tool_calls = None
+
+        class FakeClient:
+            class chat:  # noqa: N801 — повторяем форму клиента openai
+                class completions:  # noqa: N801
+                    @staticmethod
+                    def create(**kwargs):
+                        text = queue.pop(0) if queue else "пусто"
+                        return types.SimpleNamespace(
+                            choices=[types.SimpleNamespace(message=FakeMessage(text))]
+                        )
+
+        llm._client = FakeClient()
+        llm._history = [{"role": "system", "content": "промпт"}]
+        llm.memory_provider = None
+        llm.tool_handler = None
+        llm.tool_images = []
+        return llm
+
+    def test_loop_asks_again_and_falls_back(self):
+        """Модель дважды отдала разметку — пользователь увидит осмысленный ответ."""
+        llm = self._llm_with_answers([self.MARKUP, self.MARKUP])
+        answer = llm.ask("покажи страницу")
+        self.assertFalse(llm.looks_like_tool_markup(answer), answer)
+        self.assertTrue(answer.strip())
+
+    def test_loop_passes_normal_answer_through(self):
+        llm = self._llm_with_answers(["Погода в Твери: −3 °C."])
+        self.assertEqual(llm.ask("погода?"), "Погода в Твери: −3 °C.")
+
+    def test_answer_guard_in_core(self):
+        """Защита на выходе ядра: даже если что-то просочилось — не покажем."""
+        from core import llm as llm_mod
+
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        kara._problems = []
+        kara.note_problem = lambda what, detail="": kara._problems.append(what)
+        cleaned = kara._clean_answer(self.MARKUP)
+        self.assertFalse(llm_mod.Llm.looks_like_tool_markup(kara.llm, cleaned), cleaned)
+        self.assertTrue(cleaned.strip(), "нельзя отдать пустоту вместо ответа")
+        self.assertTrue(kara._problems, "сбой не попал в журнал проблем")
+
+    def test_answer_guard_keeps_normal_text(self):
+        from core import llm as llm_mod
+
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        kara.note_problem = lambda what, detail="": None
+        self.assertEqual(kara._clean_answer("Готово: открыла Яндекс."), "Готово: открыла Яндекс.")
+
+
 if __name__ == "__main__":
     unittest.main()

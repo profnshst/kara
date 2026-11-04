@@ -641,11 +641,13 @@ class Kara:
         try:
             if shot is not None and time.monotonic() - shot.created > VISION_TTL:
                 _log.info("Скриншот устарел — не прикладываю")
+                self.note_problem("Скриншот устарел и не был приложен (голосовой ход)")
                 shot = None
             if shot is not None:
                 _log.info("Прикладываю скриншот: %s", shot.title or "экран")
             await self.bridge.send({"type": "state", "state": "thinking"})
             answer = await self.ask_llm(text, shot.b64 if shot is not None else None)
+            answer = self._clean_answer(answer)
             _log.info("Ответ получен: %s", log.content(answer))
             self._auto_show_answer_links(answer)
             try:
@@ -1329,6 +1331,25 @@ class Kara:
         except Exception as e:  # noqa: BLE001
             _log.warning("Скриншот страницы не удалось приложить: %s", e.__class__.__name__)
 
+    def _clean_answer(self, answer: str) -> str:
+        """Последний рубеж: разметка вызова инструмента не уходит пользователю.
+
+        Модель иногда присылает вызов инструмента прямо в текст ответа (живая
+        проверка 04.11.2026). В llm.py такой ответ переспрашивается, но проверяем
+        и здесь: показать «<invoke name=…>» вместо ответа нельзя ни при каком пути.
+        """
+        text = str(answer or "")
+        looks = getattr(self.llm, "looks_like_tool_markup", None)
+        if looks is not None and looks(text):
+            cleaned = ""
+            strip = getattr(self.llm, "strip_tool_markup", None)
+            if strip is not None:
+                cleaned = strip(text)
+            _log.warning("В ответе была разметка вызова инструмента — убираю")
+            self.note_problem("Ответ модели содержал разметку вызова инструмента")
+            return cleaned or "Готово."
+        return text
+
     async def do_chat(self, payload: dict) -> None:
         loop = asyncio.get_running_loop()
         text = str(payload.get("text") or "").strip()
@@ -1397,12 +1418,17 @@ class Kara:
             self.pending_shot = None
             if shot is not None and time.monotonic() - shot.created > VISION_TTL:
                 _log.info("Скриншот устарел — не прикладываю")
+                # В журнал: если кадр «не дошёл», по этой записи будет видно, что
+                # он был, но устарел (жалоба Кары на «посмотри на экран работает
+                # не всегда»).
+                self.note_problem("Скриншот устарел и не был приложен")
                 shot = None
             if shot is not None:
                 images = images + [shot.b64]
             answer = await self.ask_llm(
                 text, None, images, "\n\n".join(texts + pages) or None
             )
+            answer = self._clean_answer(answer)
             _log.info("Ответ получен: %s", log.content(answer))
             self._auto_show_answer_links(answer)
             await self.bridge.send({"type": "chat_assistant", "text": answer})

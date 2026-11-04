@@ -88,11 +88,16 @@ async def main() -> int:
                 log("    [окно] вопрос: %s -> разрешаю" % " ".join(str(msg.get("text")).split())[:100])
                 await ws.send(json.dumps({"type": "confirm_result", "id": msg.get("id"), "ok": True}))
         log("\n=== Кара: %s" % (answer or "(нет ответа)"))
+        if answer and ("<invoke" in answer or "DSML" in answer or "<parameter" in answer):
+            log("!!! ВНИМАНИЕ: ответ Кары содержит разметку вызова инструмента")
+            exit_code = 2
+        else:
+            exit_code = 0 if answer else 1
         if notes:
             log("=== заметки в окне: %s" % " | ".join(notes[:6]))
     if args.transcript:
         Path(args.transcript).write_text("\n".join(lines), encoding="utf-8")
-    return 0 if answer else 1
+    return exit_code
 
 
 if __name__ == "__main__":

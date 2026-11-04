@@ -46,8 +46,16 @@ async def main() -> int:
     lines = []
 
     def log(line):
-        print(line)
+        # Сначала пишем в протокол (UTF-8), потом печатаем: консоль Windows не
+        # умеет печатать любые символы (полноширинные, эмодзи) и падала с
+        # UnicodeEncodeError, теряя ответ Кары.
         lines.append(line)
+        if args.transcript:
+            Path(args.transcript).write_text("\n".join(lines), encoding="utf-8")
+        try:
+            print(line)
+        except UnicodeEncodeError:
+            print(line.encode("ascii", "replace").decode("ascii"))
 
     async with websockets.connect(
         "ws://127.0.0.1:9876",

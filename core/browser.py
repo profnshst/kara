@@ -748,9 +748,18 @@ class Browser:
         флага библиотека ругается DeprecationWarning.
         `max_size=None` — скриншоты и DOM заметно больше мегабайта,
         `proxy=None` — локальный порт обслуживается напрямую, без системных прокси.
+        `ping_interval=None` — ВАЖНО: websockets по умолчанию шлёт keepalive-пинги,
+        а CDP на них не отвечает, и соединение умирает с «keepalive ping timeout,
+        no close frame received» (живая проверка 04.11.2026: Кара поднимала Edge,
+        думала над ответом дольше 20 с — и связь рвалась до первой команды). Живучесть
+        канала проверяем сами: следующая команда просто упадёт с понятной ошибкой.
         """
         options = dict(
-            open_timeout=self.timeout, close_timeout=2.0, max_size=None, proxy=None
+            open_timeout=self.timeout,
+            close_timeout=2.0,
+            max_size=None,
+            proxy=None,
+            ping_interval=None,
         )
         try:
             return _ws_connect(url, legacy=True, **options)

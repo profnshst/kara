@@ -535,5 +535,32 @@ class EdgeLaunchTests(unittest.TestCase):
         self.assertIn("--remote-debugging-port=", seen["args"])
 
 
+    def test_cdp_connection_disables_keepalive_pings(self):
+        """CDP не отвечает на пинги websockets — иначе связь рвётся через 20 с.
+
+        Живая проверка 04.11.2026: Кара поднимала Edge, потом думала над ответом
+        дольше 20 с, и соединение умирало с «keepalive ping timeout, no close
+        frame received» ещё до первой команды.
+        """
+        from core import browser
+
+        seen = {}
+
+        class FakeWs:
+            def close(self):
+                pass
+
+        def fake_connect(url, **kwargs):
+            seen["kwargs"] = kwargs
+            return FakeWs()
+
+        b = browser.Browser(profile="Default", visible=True)
+        with mock.patch.object(browser, "_ws_connect", fake_connect):
+            b._open_ws("ws://127.0.0.1:1234/devtools/browser/abc")
+        self.assertIn("ping_interval", seen["kwargs"], "пинги не отключены")
+        self.assertIsNone(seen["kwargs"]["ping_interval"])
+        self.assertIsNone(seen["kwargs"]["max_size"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1267,6 +1267,25 @@ class Kara:
             if not result.get("ok"):
                 return "Не нашла элемент «%s»: %s" % (selector, result.get("reason") or "не найдено")
             return "Нажала «%s»." % selector
+        if action in ("click_text", "press"):
+            # Нажать по ТЕКСТУ: селектор знать не надо — удобно для живых сайтов
+            # («Заказы», «Войти», «Купить»). Кара сама просила такую возможность.
+            label = str(args.get("text") or args.get("selector") or "").strip()
+            if not label:
+                return "Скажи, по какому тексту нажать (например «Заказы»)."
+            result = browser.click_text(label)
+            if not result.get("ok"):
+                return "Не получилось нажать «%s»: %s" % (label, result.get("reason") or "не нашла")
+            return "Нажала: %s" % result.get("reason")
+        if action == "search":
+            query = str(args.get("query") or args.get("text") or "").strip()
+            if not query:
+                return "Скажи, что искать."
+            submit = bool(args.get("submit", True))
+            result = browser.search(query, submit=submit)
+            if not result.get("ok"):
+                return "Поиск не вышел: %s" % (result.get("reason") or "поле не найдено")
+            return "Поиск: %s" % result.get("reason")
         if action in ("type", "submit"):
             selector = str(args.get("selector") or "").strip()
             if not selector:

@@ -597,5 +597,108 @@ class EmptyAnswerTests(unittest.TestCase):
         self.assertTrue(text.endswith("…"))
 
 
+class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Действия браузера без CSS-селекторов: поиск и нажатие по тексту.
+
+    Живая проверка 04.11.2026: Кара не угадала селектор поисковой строки Яндекса
+    («поля не нашла»), а для «Заказов» на живом сайте селектор знать невозможно.
+    """
+
+    class FakeBrowser:
+        def __init__(self):
+            self.calls = []
+
+        def click_text(self, label):
+            self.calls.append(("click_text", label))
+            if label == "нет такого":
+                return {"ok": False, "reason": "не нашла на странице «нет такого»"}
+            return {"ok": True, "reason": "нажала «%s»" % label}
+
+        def search(self, query, submit=True):
+            self.calls.append(("search", query, submit))
+            return {"ok": True, "reason": "запрос «%s» введён (input#text)" % query}
+
+    def make_kara(self, fake):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara._browser_session = lambda: (fake, "")
+        kara._note_to_gui = lambda text: None
+        return kara
+
+    def test_click_text_action(self):
+        fake = self.FakeBrowser()
+        kara = self.make_kara(fake)
+        result = kara.run_tool("browser", {"action": "click_text", "text": "Заказы"})
+        self.assertIn("Нажала", result)
+        self.assertEqual(fake.calls[0], ("click_text", "Заказы"))
+
+    def test_click_text_not_found_is_explained(self):
+        kara = self.make_kara(self.FakeBrowser())
+        result = kara.run_tool("browser", {"action": "click_text", "text": "нет такого"})
+        self.assertIn("Не получилось нажать", result)
+
+    def test_click_text_without_label(self):
+        kara = self.make_kara(self.FakeBrowser())
+        self.assertIn("по какому тексту", kara.run_tool("browser", {"action": "click_text"}))
+
+    def test_search_action(self):
+        fake = self.FakeBrowser()
+        kara = self.make_kara(fake)
+        result = kara.run_tool("browser", {"action": "search", "query": "погода Тверь"})
+        self.assertIn("Поиск", result)
+        self.assertEqual(fake.calls[0], ("search", "погода Тверь", True))
+
+    def test_search_without_query(self):
+        kara = self.make_kara(self.FakeBrowser())
+        self.assertIn("что искать", kara.run_tool("browser", {"action": "search"}))
+
+    def test_module_search_tries_common_selectors(self):
+        from core import browser as browser_mod
+
+        b = browser_mod.Browser(profile="Default", visible=True)
+        tried = []
+
+        def fake_find(selector, session):
+            tried.append(selector)
+            return object() if selector == 'input[name="q"]' else None
+
+        typed = {}
+
+        def fake_type(selector, text, submit=False):
+            typed.update(selector=selector, text=text, submit=submit)
+            return {"ok": True, "reason": "ок"}
+
+        with mock.patch.object(b, "_ensure_session", lambda: "s"), mock.patch.object(
+            b, "_find_node", fake_find
+        ), mock.patch.object(b, "type_text", fake_type):
+            result = b.search("погода", submit=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(typed["selector"], 'input[name="q"]')
+        self.assertEqual(typed["text"], "погода")
+        self.assertIn("input#text", tried, "типовые селекторы должны проверяться")
+
+    def test_module_click_text_uses_real_mouse_event(self):
+        from core import browser as browser_mod
+
+        b = browser_mod.Browser(profile="Default", visible=True)
+        clicks = []
+        with mock.patch.object(b, "_ensure_session", lambda: "s"), mock.patch.object(
+            b, "_eval_string", lambda expr, session: '{"x": 100, "y": 200, "t": "заказы"}'
+        ), mock.patch.object(b, "_dispatch_click", lambda x, y, session: clicks.append((x, y))):
+            result = b.click_text("Заказы")
+        self.assertTrue(result["ok"])
+        self.assertEqual(clicks, [(100, 200)], "клик должен быть настоящим событием мыши")
+
+    def test_module_click_text_reports_missing(self):
+        from core import browser as browser_mod
+
+        b = browser_mod.Browser(profile="Default", visible=True)
+        with mock.patch.object(b, "_ensure_session", lambda: "s"), mock.patch.object(
+            b, "_eval_string", lambda expr, session: ""
+        ):
+            result = b.click_text("Заказы")
+        self.assertFalse(result["ok"])
+        self.assertIn("не нашла", result["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

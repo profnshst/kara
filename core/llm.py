@@ -251,15 +251,26 @@ TOOLS = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["open", "text", "click", "type", "submit", "screenshot", "tabs"],
-                        "description": "Что сделать в браузере",
+                        "enum": [
+                            "open",
+                            "text",
+                            "click",
+                            "click_text",
+                            "search",
+                            "type",
+                            "submit",
+                            "screenshot",
+                            "tabs",
+                        ],
+                        "description": "Что сделать в браузере: open — открыть адрес; text — прочитать страницу; click_text — нажать ссылку или кнопку по её ТЕКСТУ (селектор не нужен, удобно для «Заказы», «Войти»); search — найти поле поиска и ввести запрос; click/type/submit — по CSS-селектору; screenshot — снимок; tabs — список вкладок",
                     },
                     "url": {"type": "string", "description": "Адрес для open (только http/https)"},
                     "selector": {
                         "type": "string",
                         "description": "CSS-селектор элемента для click и type",
                     },
-                    "text": {"type": "string", "description": "Текст для ввода в поле"},
+                    "text": {"type": "string", "description": "Текст для type или подпись элемента для click_text"},
+                    "query": {"type": "string", "description": "Что искать для action=search"},
                     "submit": {
                         "type": "boolean",
                         "description": "Отправить форму после ввода (нужно разрешение пользователя)",

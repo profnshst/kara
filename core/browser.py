@@ -489,6 +489,70 @@ class Browser:
         value = self._eval_string(_JS_HTML, self._ensure_session())
         return value[:MAX_HTML_CHARS]
 
+    #: Частые селекторы поля поиска: модель не обязана знать разметку сайта.
+    SEARCH_SELECTORS = (
+        "input#text",
+        "textarea#text",
+        'input[name="text"]',
+        'textarea[name="text"]',
+        'input[type="search"]',
+        'input[name="q"]',
+        'input[name="query"]',
+        'input[type="text"]',
+    )
+
+    def search(self, query: str, submit: bool = True) -> dict:
+        """Находит поле поиска на странице и печатает в него запрос.
+
+        Живая проверка 04.11.2026: Кара не угадала селектор поисковой строки
+        Яндекса и сказала «поля не нашла». Пусть селекторы знает инструмент:
+        пробуем типовые и честно сообщаем, если ни одного нет.
+        """
+        session = self._ensure_session()
+        for selector in self.SEARCH_SELECTORS:
+            try:
+                if self._find_node(selector, session) is None:
+                    continue
+            except BrowserError:
+                continue
+            result = self.type_text(selector, query, submit=submit)
+            if result.get("ok"):
+                result["reason"] = "запрос «%s» введён (%s)" % (query, selector)
+            return result
+        return {"ok": False, "reason": "не нашла поле поиска на странице"}
+
+    def click_text(self, text: str) -> dict:
+        """Нажимает ссылку или кнопку по её ТЕКСТУ (CSS-селектор не нужен).
+
+        Нужно для живых сайтов: модель не знает разметку, но видит слово «Заказы».
+        Ищем видимый элемент с таким текстом и жмём по его центру настоящим
+        событием мыши (не el.click(): часть сайтов слушает только реальные клики).
+        """
+        session = self._ensure_session()
+        literal = json.dumps(text, ensure_ascii=False)
+        expression = (
+            "(function(){var want=%s.toLowerCase();"
+            "var nodes=[].slice.call(document.querySelectorAll("
+            "'a,button,[role=button],input[type=submit],summary'));"
+            "for(var i=0;i<nodes.length;i++){var el=nodes[i];"
+            "var t=((el.innerText||el.value||'')+'').trim().toLowerCase();"
+            "if(t.indexOf(want)<0)continue;el.scrollIntoView({block:'center'});"
+            "var r=el.getBoundingClientRect();"
+            "if(r.width<2||r.height<2)continue;"
+            "return JSON.stringify({x:Math.round(r.left+r.width/2),"
+            "y:Math.round(r.top+r.height/2),t:t.slice(0,60)});}"
+            "return '';})()" % literal
+        )
+        raw = self._eval_string(expression, session)
+        if not raw:
+            return {"ok": False, "reason": "не нашла на странице «%s»" % text}
+        try:
+            point = json.loads(raw)
+        except ValueError:
+            return {"ok": False, "reason": "не поняла, куда нажимать"}
+        self._dispatch_click(int(point.get("x", 0)), int(point.get("y", 0)), session)
+        return {"ok": True, "reason": "нажала «%s»" % (point.get("t") or text)}
+
     def click(self, selector: str) -> dict:
         """Клик по CSS-селектору через DOM + Input.dispatchMouseEvent."""
         try:

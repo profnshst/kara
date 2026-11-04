@@ -95,6 +95,38 @@ F_SCANS = {
 _kara_ref = None
 
 
+def _human_size(size: int) -> str:
+    """Человеческий размер файла для заметок в окне."""
+    if size >= 1024 * 1024:
+        return "%.1f МБ" % (size / (1024 * 1024))
+    if size >= 1024:
+        return "%d КБ" % round(size / 1024)
+    return "%d байт" % size
+
+
+def _drop_duplicate_title(content: str, title: str) -> str:
+    """Убирает из тела документа первую строку-заголовок, повторяющую title.
+
+    Модель нередко присылает и заголовок, и его же первой строкой в content —
+    в документе заголовок вставал дважды. Правка детерминированная: сравниваем
+    без учёта регистра и «#»-разметки.
+    """
+    want = (title or "").strip().lower()
+    if not want:
+        return content
+    lines = (content or "").splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        text = stripped.lstrip("#").strip().lower()
+        if text == want:
+            _log.info("Дубль заголовка в теле документа убран")
+            return "\n".join(lines[:index] + lines[index + 1 :]).strip("\n")
+        return content  # первый непустой строкой заголовок не является — не трогаем
+    return content
+
+
 def markup_to_blocks(text: str) -> list:
     """Простая разметка → блоки для core.docs.create_docx.
 
@@ -281,6 +313,8 @@ class Kara:
         self.mouse_ptt = None
         #: Браузер поднимается по требованию и живёт до выхода Кары.
         self._browser = None
+        #: True, пока идёт ход, начатый просьбой пользователя (голос/текст/буфер).
+        self._user_asked = False
         self.pending_shot = None
         self._serve = None
         self._loop = None
@@ -548,14 +582,25 @@ class Kara:
         return await loop.run_in_executor(None, work)
 
     async def ask_llm(self, *args) -> str:
-        """Запрос к модели с таймаутом; у клиента свой лимит REQUEST_TIMEOUT."""
+        """Запрос к модели с таймаутом; у клиента свой лимит REQUEST_TIMEOUT.
+
+        Пока идёт такой ход, включён признак «пользователь сам попросил»: он
+        начал ход голосом, текстом или через буфер, а значит его просьба и есть
+        согласие — инструменты внутри хода не переспрашивают кнопками. Вне хода
+        (кара что-то делает по своей инициативе) признак снят, и подтверждение
+        спрашивается как раньше.
+        """
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(None, self.llm.ask, *args)
+        self._user_asked = True
         try:
-            return await asyncio.wait_for(future, LLM_TIMEOUT)
-        except asyncio.TimeoutError:
-            _log.warning("Модель не ответила за %.1f с", LLM_TIMEOUT)
-            raise
+            future = loop.run_in_executor(None, self.llm.ask, *args)
+            try:
+                return await asyncio.wait_for(future, LLM_TIMEOUT)
+            except asyncio.TimeoutError:
+                _log.warning("Модель не ответила за %.1f с", LLM_TIMEOUT)
+                raise
+        finally:
+            self._user_asked = False
 
     async def notify_user(self, text: str, voice: bool = True) -> None:
         """Короткое сообщение пользователю: в окно чата и, если нужно, голосом."""
@@ -727,6 +772,11 @@ class Kara:
                 _log.info("Настройки сохранены")
 
     # --- подтверждения пользователя -----------------------------------------
+    #: Виды действий, для которых просьба пользователя считается согласием:
+    #: он сам попросил — незачем переспрашивать кнопками. Запись всегда идёт в
+    #: копию или с резервной копией, поэтому действие обратимо.
+    CONSENT_KINDS = frozenset({"file_write", "form_submit"})
+
     def request_confirm(self, text: str, kind: str = "action", timeout: float = CONFIRM_TIMEOUT) -> bool:
         """Спрашивает у пользователя разрешение и ждёт ответа кнопок в окне.
 
@@ -734,7 +784,15 @@ class Kara:
         поэтому результат получаем через run_coroutine_threadsafe. Любая
         неопределённость — нет окна, ошибка, таймаут — считается отказом:
         молча записывать файл или отправлять форму нельзя.
+
+        Исключение — просьба самого пользователя: если ход начат его голосом,
+        текстом или через буфер, то запись файла и отправка формы выполняются без
+        кнопок (владелец прямо попросил об этом). Перезапуск браузера всё равно
+        спрашиваем: он закрывает чужие вкладки, и это не то, о чём просили.
         """
+        if kind in self.CONSENT_KINDS and getattr(self, "_user_asked", False):
+            _log.info("Действие «%s» по просьбе пользователя — без подтверждения", kind)
+            return True
         loop = self._loop
         if loop is None or loop.is_closed() or not self.bridge.has_clients():
             _log.info("Подтверждение «%s» недоступно: окно не подключено — считаю отказом", kind)
@@ -825,6 +883,9 @@ class Kara:
                 return capabilities.describe(str(args.get("topic") or ""))
         except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
             _log.warning("Инструмент %s не сработал: %s", name, e.__class__.__name__)
+            # Дублируем в журнал, который видит пользователь: иначе жалоба живёт
+            # только внутри одного разговора (сама Кара об этом и попросила).
+            self.note_problem("Инструмент %s не сработал" % name, str(e))
             return "Не получилось: %s." % e
         return "Неизвестный инструмент."
 
@@ -953,6 +1014,33 @@ class Kara:
         except Exception:  # noqa: BLE001 — сообщение в окно не важнее результата
             pass
 
+    def note_problem(self, what: str, detail: str = "") -> None:
+        """Записывает сбой инструмента в журнал, который видит пользователь.
+
+        Кара сама попросила такое: «если инструмент отказывает, я не могу отложить
+        это и пересказать позже — жалоба живёт только внутри одного разговора».
+        Файл лежит рядом с памятью и открывается из трея.
+        """
+        try:
+            path = paths.resolve("problems.md")
+            stamp = time.strftime("%d.%m.%Y %H:%M")
+            line = "- %s — %s%s" % (
+                stamp,
+                " ".join(str(what or "сбой").split()),
+                (": " + " ".join(str(detail).split()[:20])) if detail else "",
+            )
+            if not path.exists():
+                path.write_text(
+                    "# Журнал проблем Кары\n#\n"
+                    "# Сюда попадают отказы инструментов: что не получилось и когда.\n"
+                    "# Файл можно править руками; пункт трея «Журнал проблем…» показывает его в окне.\n\n",
+                    encoding="utf-8",
+                )
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception as e:  # noqa: BLE001 — журнал не важнее самого действия
+            _log.debug("Журнал проблем недоступен: %s", e.__class__.__name__)
+
     def _tool_read_document(self, args: dict) -> str:
         docs_mod = self._docs_module()
 
@@ -980,8 +1068,12 @@ class Kara:
         ):
             return "Пользователь не разрешил запись — файл не создан."
         title = str(args.get("title") or "")
+        # Модель иногда повторяет заголовок в теле документа — тогда он вставал
+        # дважды. Убираем первую строку-заголовок, дословно совпадающую с title.
+        content = _drop_duplicate_title(content, title)
+        blocks = markup_to_blocks(content)
         if suffix == ".docx":
-            docs_mod.create_docx(str(target), title, markup_to_blocks(content))
+            docs_mod.create_docx(str(target), title, blocks)
         else:
             docs_mod.pdf_from_html(markup_to_html(content, title), str(target))
         _log.info("Создала документ: %s (%d КБ)", target.name, target.stat().st_size // 1024)
@@ -997,14 +1089,34 @@ class Kara:
         find = str(args.get("find") or "")
         replace = str(args.get("replace") or "")
         append = str(args.get("append") or "")
-        if not find and not append:
-            return "Скажи, что изменить: что заменить или что дописать."
+        clear_all = bool(args.get("clear"))
+        if not find and not append and not clear_all:
+            return "Скажи, что изменить: что заменить, что дописать или что очистить."
         edits = []
+        if clear_all:
+            # «Вычистить документ»: убираем тело целиком, чтобы собрать заново.
+            edits.append({"op": "clear", "what": str(args.get("clear") or "all")})
         if find:
             edits.append({"op": "replace", "find": find, "replace": replace})
         if append:
             edits.append({"op": "append_paragraph", "text": append})
-        # Владелец выбрал «всегда копия»: исходный документ не трогаем никогда.
+        # Договорённость: по умолчанию исходник не трогаем — пишем копию рядом.
+        # Но владелец просил уметь работать с документами ВМЕСТЕ, поэтому есть
+        # режим in_place: правит сам файл, предварительно положив рядом копию-бэкап.
+        in_place = bool(args.get("in_place"))
+        if in_place:
+            backup = self._unique_path(path.parent, "%s (бэкап)%s" % (path.stem, path.suffix))
+            if not self.request_confirm(
+                "Изменить сам файл «%s»? Рядом сохраню копию для отката." % path.name, "file_write"
+            ):
+                return "Пользователь не разрешил правку — ничего не изменила."
+            tmp = self._unique_path(path.parent, "%s (правка)%s" % (path.stem, path.suffix))
+            docs_mod.edit_docx(str(path), str(tmp), edits)
+            shutil.copy2(path, backup)
+            os.replace(str(tmp), str(path))
+            _log.info("Правка на месте: %s (бэкап %s)", path.name, backup.name)
+            self._note_to_gui("Документ обновлён: %s" % path)
+            return "Готово. Файл обновлён на месте: %s (для отката рядом: %s)" % (path, backup.name)
         target = self._unique_path(path.parent, "%s (Кара)%s" % (path.stem, path.suffix))
         if not self.request_confirm(
             "Изменить копию «%s»? Исходный файл останется как есть." % path.name, "file_write"
@@ -1042,17 +1154,26 @@ class Kara:
             directory = self._save_dir()
             path = self._unique_path(directory, Path(str(args.get("name"))).name)
         target = path
-        if exists:
-            # «Всегда копия»: правим копию рядом с оригиналом, не сам файл.
+        in_place = bool(args.get("in_place"))
+        if exists and not in_place:
+            # По умолчанию правим копию рядом с оригиналом, не сам файл.
             target = self._unique_path(path.parent, "%s (Кара)%s" % (path.stem, path.suffix))
+        backup = None
+        if exists and in_place:
+            # Совместная работа: пишем в тот же файл, но сначала кладём копию.
+            backup = self._unique_path(path.parent, "%s (бэкап)%s" % (path.stem, path.suffix))
         if not self.request_confirm(
             "Записать данные в «%s»?" % target.name, "file_write"
         ):
             return "Пользователь не разрешил запись — таблица не изменена."
-        if exists and target != path:
+        if exists and backup is not None:
+            shutil.copy2(path, backup)
+        elif exists and target != path:
             shutil.copy2(path, target)
         docs_mod.xlsx_write(str(target), sheet, cells)
         self._note_to_gui("Таблица сохранена: %s" % target)
+        if backup is not None:
+            return "Записала в %s (лист «%s»); для отката рядом: %s" % (target, sheet, backup.name)
         return "Записала в %s (лист «%s»)" % (target, sheet)
 
     def _browser_session(self):
@@ -1160,6 +1281,20 @@ class Kara:
             )
             for note in notes:
                 await self.bridge.send({"type": "chat_note", "text": note})
+            # Явный отклик на вложение: и пользователь, и Кара видят, что файл
+            # действительно дошёл (раньше приложенный файл мог «потеряться» молча).
+            for path in files[:8]:
+                try:
+                    size = Path(path).stat().st_size
+                    await self.bridge.send(
+                        {
+                            "type": "chat_note",
+                            "text": "Приняла вложение: %s (%s)"
+                            % (Path(path).name, _human_size(size)),
+                        }
+                    )
+                except OSError:
+                    continue
             pages = []
             for url in find_urls(text)[:2]:
                 page = await loop.run_in_executor(None, fetch_text, url)

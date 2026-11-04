@@ -1,0 +1,230 @@
+"""Правки по итогам работы владельца с Карой: согласие просьбой, совместные
+документы, журнал проблем, современный формат docx, отклик на вложение.
+
+Каждый пункт появился из конкретной жалобы: спрашивали разрешение там, где
+пользователь сам попросил; правки уходили в копию, и работать над одним файлом
+вместе не получалось; Word показывал «Режим совместимости»; приложенный файл
+мог «потеряться» молча; Кара просила журнал отказов, который можно пересказать
+позже.
+"""
+
+import asyncio
+import json
+import sys
+import types
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _kara_testbase  # noqa: E402
+
+from core import docs  # noqa: E402
+from core import main as main_mod  # noqa: E402
+
+
+class FakeDocs:
+    def __init__(self):
+        self.calls = []
+
+    def edit_docx(self, src, dst, edits, overwrite=False):
+        self.calls.append(("edit_docx", src, dst, edits))
+        Path(dst).write_text("правка", encoding="utf-8")
+        return dst
+
+
+class ConsentTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    def make_kara(self):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.bridge = types.SimpleNamespace(has_clients=lambda: False)
+        kara._loop = None
+        kara._confirm_waiters = {}
+        kara._user_asked = False
+        return kara
+
+    def test_user_request_is_consent_for_writes(self):
+        kara = self.make_kara()
+        kara._user_asked = True
+        for kind in ("file_write", "form_submit"):
+            self.assertTrue(kara.request_confirm("Записать файл?", kind), kind)
+
+    def test_self_initiated_action_still_asks(self):
+        kara = self.make_kara()
+        kara._user_asked = False
+        # Окна нет — значит отказано, но попытка спросить была (иначе теряется
+        # сама защита: без окна действие выполнять нельзя).
+        self.assertFalse(kara.request_confirm("Записать файл?", "file_write"))
+
+    def test_browser_restart_asks_even_on_request(self):
+        """Перезапуск Edge закрывает чужие вкладки — об этом стоит спросить."""
+        kara = self.make_kara()
+        kara._user_asked = True
+        self.assertFalse(kara.request_confirm("Перезапустить Edge?", "browser_restart"))
+
+
+class JointDocumentTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    def make_kara(self, confirm=True):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.llm = types.SimpleNamespace(tool_images=[])
+        kara.bridge = types.SimpleNamespace(has_clients=lambda: False)
+        kara._loop = None
+        kara._user_asked = True
+        kara._docs = FakeDocs()
+        kara._docs_module = lambda: kara._docs
+        kara._notes = []
+        kara._note_to_gui = lambda text: kara._notes.append(text)
+        kara.request_confirm = lambda text, kind="action", timeout=None: confirm
+        from importlib import import_module
+
+        kara._save_dir = lambda: self.tempdir
+        kara._search_dirs = lambda: [self.tempdir]
+        return kara
+
+    def test_edit_in_place_updates_file_and_keeps_backup(self):
+        src = self.tempdir / "Совместная работа.docx"
+        src.write_text("исходный текст", encoding="utf-8")
+        kara = self.make_kara()
+        result = kara.run_tool("edit_document", {"name": str(src), "append": "новая строка", "in_place": True})
+        self.assertIn("обновлён на месте", result)
+        self.assertEqual(src.read_text(encoding="utf-8"), "правка", "файл должен быть обновлён")
+        backups = list(self.tempdir.glob("* (бэкап).docx"))
+        self.assertEqual(len(backups), 1, "рядом должна лежать копия для отката")
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), "исходный текст")
+
+    def test_edit_without_in_place_writes_copy(self):
+        src = self.tempdir / "Отчёт.docx"
+        src.write_text("исходный текст", encoding="utf-8")
+        kara = self.make_kara()
+        result = kara.run_tool("edit_document", {"name": str(src), "append": "строка"})
+        self.assertIn("в копии", result)
+        self.assertEqual(src.read_text(encoding="utf-8"), "исходный текст", "исходник не меняем")
+        self.assertTrue(list(self.tempdir.glob("* (Кара).docx")))
+
+    def test_clear_is_passed_to_module(self):
+        src = self.tempdir / "Отчёт.docx"
+        src.write_text("x", encoding="utf-8")
+        kara = self.make_kara()
+        kara.run_tool("edit_document", {"name": str(src), "clear": "all", "append": "заново"})
+        edits = kara._docs.calls[0][3]
+        self.assertEqual(edits[0].get("op"), "clear", "очистка тела документа не передана")
+        self.assertEqual(edits[1].get("op"), "append_paragraph")
+
+    def test_edit_without_instructions(self):
+        src = self.tempdir / "Отчёт.docx"
+        src.write_text("x", encoding="utf-8")
+        kara = self.make_kara()
+        self.assertIn("что очистить", kara.run_tool("edit_document", {"name": str(src)}))
+
+
+class TitleDedupTests(unittest.TestCase):
+    def test_duplicate_heading_removed(self):
+        self.assertEqual(
+            main_mod._drop_duplicate_title("# Отчёт\nТело документа", "Отчёт"),
+            "Тело документа",
+        )
+        self.assertEqual(
+            main_mod._drop_duplicate_title("Отчёт\nТело", "отчёт"),
+            "Тело",
+        )
+
+    def test_other_first_line_kept(self):
+        text = "Кратко о главном\n# Отчёт\nТело"
+        self.assertEqual(main_mod._drop_duplicate_title(text, "Отчёт"), text)
+
+    def test_empty_title_keeps_everything(self):
+        self.assertEqual(main_mod._drop_duplicate_title("# Отчёт\nТело", ""), "# Отчёт\nТело")
+
+
+class ModernDocxTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    def _xml(self, path, name):
+        with zipfile.ZipFile(path) as z:
+            return z.read(name).decode("utf-8")
+
+    def test_created_docx_is_word_2013(self):
+        target = self.tempdir / "Современный.docx"
+        docs.create_docx(str(target), "Отчёт", [{"type": "paragraph", "text": "тело"}])
+        settings = self._xml(target, "word/settings.xml")
+        self.assertIn('w:val="15"', settings, "документ остался в режиме совместимости")
+        self.assertNotIn('w:val="14"', settings)
+        self.assertIn("16.0000", self._xml(target, "docProps/app.xml"))
+
+    def test_edited_docx_is_word_2013(self):
+        src = self.tempdir / "Источник.docx"
+        docs.create_docx(str(src), "Отчёт", [{"type": "paragraph", "text": "тело"}])
+        dst = self.tempdir / "Копия.docx"
+        docs.edit_docx(str(src), str(dst), [{"op": "append_paragraph", "text": "добавлено"}])
+        self.assertIn('w:val="15"', self._xml(dst, "word/settings.xml"))
+
+    def test_clear_removes_body(self):
+        src = self.tempdir / "Чистка.docx"
+        docs.create_docx(str(src), "Старое", [{"type": "paragraph", "text": "первый"}, {"type": "paragraph", "text": "второй"}])
+        dst = self.tempdir / "Чистка (новая).docx"
+        docs.edit_docx(str(src), str(dst), [{"op": "clear"}, {"op": "append_paragraph", "text": "Заново"}])
+        text = docs.read_document(str(dst))
+        self.assertIn("Заново", text)
+        self.assertNotIn("первый", text, "тело документа не очистилось")
+
+
+class AttachmentFeedbackTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    def test_attachment_note_is_sent(self):
+        bridge = types.SimpleNamespace(sent=[], has_clients=lambda: True)
+
+        async def send(payload):
+            bridge.sent.append(payload)
+
+        bridge.send = send
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.bridge = bridge
+        kara.llm = types.SimpleNamespace()
+        kara._user_asked = False
+        kara._known_urls = set()
+        kara._shown_urls = set()
+        kara._browser = None
+        kara._idle = lambda: asyncio.sleep(0)
+
+        async def fake_ask(*args, **kwargs):
+            return "ответ"
+
+        kara.ask_llm = fake_ask
+        doc = self.tempdir / "Вложение.docx"
+        doc.write_bytes(b"x" * 2048)
+
+        with mock.patch.object(main_mod, "build_attachments", lambda files: (["текст файла"], [], [])):
+            asyncio.run(kara.do_chat({"text": "что в файле?", "files": [str(doc)], "voice": False}))
+
+        notes = [p["text"] for p in bridge.sent if p.get("type") == "chat_note"]
+        self.assertTrue(
+            any("Приняла вложение" in n and "Вложение.docx" in n for n in notes),
+            "нет заметки о принятом вложении: %s" % notes,
+        )
+        self.assertTrue(any("2 КБ" in n for n in notes), "размер вложения не показан: %s" % notes)
+
+
+class ProblemJournalTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    def test_failure_is_recorded_in_journal(self):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.run_tool("browser", {"action": "летать"})  # не должно падать
+        from core import paths
+
+        path = paths.resolve("problems.md")
+        self.assertTrue(path.exists(), "журнал проблем не создан")
+        body = path.read_text(encoding="utf-8")
+        self.assertIn("Журнал проблем Кары", body)
+        self.assertIn("не сработал", body)
+
+    def test_journal_appends_without_header_duplication(self):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.note_problem("первый сбой")
+        kara.note_problem("второй сбой")
+        from core import paths
+
+        body = paths.resolve("problems.md").read_text(encoding="utf-8")
+        self.assertEqual(body.count("# Журнал проблем Кары"), 1, "заголовок продублирован")
+        self.assertIn("первый сбой", body)
+        self.assertIn("второй сбой", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

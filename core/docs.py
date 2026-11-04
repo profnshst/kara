@@ -135,6 +135,68 @@ def _prepare_output(dst, overwrite: bool, suffix: str = "") -> Path:
     return p
 
 
+#: Word 2013+ — без плашки «Режим совместимости» и с полным оформлением.
+DOCX_COMPAT_MODE = "15"
+DOCX_APP_VERSION = "16.0000"
+
+
+def _modernize_docx(target: Path) -> None:
+    """Помечает .docx документом Word 2013+.
+
+    Шаблон python-docx объявляет в нём compatibilityMode=14 и AppVersion 14.0000,
+    и Word показывает «Режим совместимости», урезая часть оформления. Переписываем
+    два XML внутри архива (word/settings.xml и docProps/app.xml), остальное не
+    трогаем; при любой неудаче документ остаётся как есть — это не критично.
+    """
+    if target.suffix.lower() not in (".docx", ".docm"):
+        return
+    import re
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(target) as z:
+            items = {name: z.read(name) for name in z.namelist()}
+        changed = False
+        settings = items.get("word/settings.xml")
+        if settings:
+            text = settings.decode("utf-8")
+            new = re.sub(
+                r'(w:name="compatibilityMode"[^>]*w:val=")14(")',
+                r"\g<1>%s\g<2>" % DOCX_COMPAT_MODE,
+                text,
+            )
+            if new != text:
+                items["word/settings.xml"] = new.encode("utf-8")
+                changed = True
+        app = items.get("docProps/app.xml")
+        if app:
+            text = app.decode("utf-8")
+            new = re.sub(
+                r"(<AppVersion>)14\.0000(</AppVersion>)",
+                r"\g<1>%s\g<2>" % DOCX_APP_VERSION,
+                text,
+            )
+            if new != text:
+                items["docProps/app.xml"] = new.encode("utf-8")
+                changed = True
+        if not changed:
+            return
+        temp = target.with_name(target.name + ".kara-zip")
+        with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in items.items():
+                z.writestr(name, data)
+        os.replace(temp, target)
+        _log.debug("Документ помечен как Word 2013+: %s", target.name)
+    except Exception as e:
+        _log.warning("Не удалось снять режим совместимости у %s: %s", target.name, _short(e))
+        try:
+            leftover = target.with_name(target.name + ".kara-zip")
+            if leftover.exists():
+                leftover.unlink()
+        except OSError:
+            pass
+
+
 def _save_atomic(target: Path, write) -> None:
     """Пишем через временный файл: неудача не портит уже существующий файл."""
     temp = target.with_name(target.name + ".kara-tmp")
@@ -397,6 +459,7 @@ def create_docx(path: str, title: str, blocks: list, overwrite: bool = False) ->
     for index, block in enumerate(_blocks_list(blocks)):
         _add_block(doc, block, index)
     _save_atomic(target, doc.save)
+    _modernize_docx(target)
     _log.info("Создан DOCX %s (блоков: %d)", target, len(_blocks_list(blocks)))
     return str(target)
 
@@ -468,6 +531,21 @@ def _apply_edit(doc, edit, index: int) -> None:
         doc.add_heading(_clean(edit.get("text")), level=level)
     elif op == "append_table":
         _add_table(doc, _block_rows(edit, index))
+    elif op == "clear":
+        # «Вычистить документ»: убираем абзацы и таблицы тела, оставляя стили и
+        # параметры страницы (sectPr не трогаем). Нужно, чтобы собрать документ
+        # заново вместе с пользователем, а не править фразу за фразой.
+        what = str(edit.get("what") or "all").strip().lower()
+        if what not in ("all", "body", "text", ""):
+            raise DocError("Правка %d (clear): не понимаю what=%r" % (index + 1, edit.get("what")))
+        body = doc.element.body
+        removed = 0
+        for child in list(body):
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag in ("p", "tbl"):
+                body.remove(child)
+                removed += 1
+        _log.info("Очистка документа: убрано блоков %d", removed)
     elif op == "set_core_property":
         name = str(edit.get("name", "")).strip()
         if name not in CORE_PROPERTIES:
@@ -500,6 +578,7 @@ def edit_docx(src: str, dst: str, edits: list, overwrite: bool = False) -> str:
     for index, edit in enumerate(list(edits or [])):
         _apply_edit(doc, edit, index)
     _save_atomic(target, doc.save)
+    _modernize_docx(target)
     _log.info("DOCX %s сохранён как %s (правок: %d)", source.name, target, len(list(edits or [])))
     return str(target)
 

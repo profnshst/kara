@@ -421,12 +421,32 @@ def start_tray(kara, loop) -> None:
 
         asyncio.run_coroutine_threadsafe(clear(), loop)
 
+    def do_show_problems(icon, item) -> None:
+        """Показывает журнал отказов инструментов (problems.md)."""
+
+        async def show() -> None:
+            try:
+                from . import paths as paths_mod
+
+                path = paths_mod.resolve("problems.md")
+                text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+            except Exception as e:  # noqa: BLE001
+                _log.warning("Журнал проблем недоступен: %s", e.__class__.__name__)
+                text = ""
+            body = text.strip() or "Пока отказов не было."
+            await kara.bridge.send(
+                {"type": "chat_show", "title": "Журнал проблем Кары", "text": body, "links": []}
+            )
+
+        asyncio.run_coroutine_threadsafe(show(), loop)
+
     menu = pystray.Menu(
         pystray.MenuItem("Показать", lambda icon, item: send("show")),
         pystray.MenuItem("Скрыть", lambda icon, item: send("hide")),
         pystray.MenuItem("Диалог с Карой…", lambda icon, item: send("chat_open")),
         pystray.MenuItem("Очистить историю", do_clear_history),
         pystray.MenuItem("Что Кара помнит…", do_show_memory),
+        pystray.MenuItem("Журнал проблем…", do_show_problems),
         pystray.MenuItem("Очистить память", do_clear_memory),
         pystray.MenuItem(
             "Автозапуск",

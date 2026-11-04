@@ -202,7 +202,8 @@ var cam_step := 0.25
 var chat_win: Window
 var chat_log: RichTextLabel
 var chat_input: TextEdit
-var chat_attach: Button
+var chat_attach: Label
+var chat_attach_clear: Button
 var chat_voice: CheckButton
 var chat_send_btn: Button
 #: Кнопка «Добавить файл» и диалог выбора (нативный, системный).
@@ -1603,13 +1604,25 @@ func _build_chat_window() -> void:
 	chat_log.add_theme_font_size_override("italics_font_size", 15)
 	chat_log.add_theme_color_override("default_color", Color(0.87, 0.89, 0.93))
 	vbox.add_child(chat_log)
-	chat_attach = Button.new()
+	# Строка вложений — ПОДПИСЬ, а не кнопка. Раньше клик по ней молча стирал
+	# список (подпись «нажми, чтобы убрать» читалась как «посмотреть файл»), и
+	# вложение выглядело «не дошедшим». Убирает отдельная кнопка.
+	var attach_row := HBoxContainer.new()
+	attach_row.add_theme_constant_override("separation", 6)
+	chat_attach = Label.new()
 	chat_attach.visible = false
-	chat_attach.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	chat_attach.clip_text = true
+	chat_attach.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	chat_attach.add_theme_font_size_override("font_size", 13)
-	chat_attach.pressed.connect(_chat_clear_files)
-	vbox.add_child(chat_attach)
+	attach_row.add_child(chat_attach)
+	chat_attach_clear = Button.new()
+	chat_attach_clear.text = "Убрать"
+	chat_attach_clear.visible = false
+	chat_attach_clear.flat = true
+	chat_attach_clear.add_theme_font_size_override("font_size", 12)
+	chat_attach_clear.pressed.connect(_chat_clear_files)
+	attach_row.add_child(chat_attach_clear)
+	vbox.add_child(attach_row)
 	# Панель подтверждения: Кара обязана спросить перед записью файла и перед
 	# отправкой формы на сайте. Ответ — кнопками, а не «модель решила сама»:
 	# иначе подтверждение ничего не значит.
@@ -1861,13 +1874,17 @@ func _chat_refresh_attach() -> void:
 		return
 	if chat_files.is_empty():
 		chat_attach.visible = false
+		if chat_attach_clear != null:
+			chat_attach_clear.visible = false
 		return
 	var names: Array[String] = []
 	for p in chat_files:
 		names.append(String(p).get_file())
-	chat_attach.text = "Вложения (%d): %s — нажми, чтобы убрать" % [chat_files.size(), ", ".join(names)]
+	chat_attach.text = "Вложения (%d): %s" % [chat_files.size(), ", ".join(names)]
 	chat_attach.tooltip_text = "\n".join(names)
 	chat_attach.visible = true
+	if chat_attach_clear != null:
+		chat_attach_clear.visible = true
 
 func _chat_append(line: String) -> void:
 	if chat_log == null:

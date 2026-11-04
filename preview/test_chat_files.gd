@@ -68,8 +68,14 @@ func _run() -> void:
 	await _frames(2)
 	var files: PackedStringArray = preview.get("chat_files")
 	_check("файлы добавлены (%d)" % files.size(), files.size() == 2)
-	var attach: Button = preview.get("chat_attach")
+	# Строка вложений — ПОДПИСЬ, а не кнопка: раньше клик по ней молча стирал
+	# список, и вложение выглядело «не дошедшим». Убирает отдельная кнопка.
+	var attach_raw = preview.get("chat_attach")
+	var attach: Label = attach_raw
 	_check("строка вложений показывает имена", attach != null and attach.visible and attach.text.contains("a.docx") and attach.text.contains("b.pdf"))
+	_check("строка вложений не кликабельна (подпись, а не кнопка)", not (attach_raw is Button))
+	var clear_btn: Button = preview.get("chat_attach_clear")
+	_check("есть отдельная кнопка «Убрать»", clear_btn != null and clear_btn.visible and clear_btn.text == "Убрать")
 
 	preview._chat_files_dropped(PackedStringArray(["C:/tmp/a.docx"]))
 	await _frames(2)

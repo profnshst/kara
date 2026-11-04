@@ -935,6 +935,30 @@ class FileSearchTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         path, err = kara._resolve_file(str(target), {".docx"})
         self.assertIsNotNone(path, err)
 
+    def test_russian_folder_name_is_understood(self):
+        """Кара: «полный путь с «Документы» не сработал — папка называется иначе»."""
+        docs = self.tempdir / "Documents" / "Личное"
+        docs.mkdir(parents=True)
+        target = docs / "файл.docx"
+        target.write_text("x", encoding="utf-8")
+        kara = self.make_kara(self.tempdir)
+        with mock.patch.object(main_mod.Path, "home", staticmethod(lambda: self.tempdir)):
+            path, err = kara._resolve_file("Документы\\Личное\\файл.docx", {".docx"})
+        self.assertIsNotNone(path, err)
+        self.assertEqual(Path(path).name, "файл.docx")
+
+    def test_unknown_russian_folder_falls_back_to_name_search(self):
+        # «Загрузки» — русское название, реальная папка Downloads: путь должен
+        # превратиться в неё, а не искаться как файл с таким именем.
+        target = self.tempdir / "Downloads" / "отчёт.pdf"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"%PDF-1.4")
+        kara = self.make_kara(self.tempdir)
+        with mock.patch.object(main_mod.Path, "home", staticmethod(lambda: self.tempdir)):
+            path, err = kara._resolve_file("Загрузки\\отчёт.pdf", {".pdf"})
+        self.assertIsNotNone(path, err)
+        self.assertEqual(Path(path).name, "отчёт.pdf")
+
     def test_not_found_asks_for_full_path(self):
         kara = self.make_kara(self.tempdir)
         path, err = kara._resolve_file("нет_такого_файла.docx", {".docx"})

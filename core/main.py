@@ -988,6 +988,40 @@ class Kara:
                 seen.append(d)
         return seen
 
+    #: Русские названия папок → реальные каталоги внутри профиля. Windows хранит
+    #: их по-английски (Documents, Desktop, Downloads), а часть может быть
+    #: перенесена в OneDrive — проверяем оба места.
+    FOLDER_ALIASES = {
+        "рабочий стол": ("Desktop", "OneDrive/Desktop"),
+        "документы": ("Documents", "OneDrive/Documents"),
+        "загрузки": ("Downloads",),
+        "скачанное": ("Downloads",),
+        "изображения": ("Pictures", "OneDrive/Pictures"),
+        "музыка": ("Music",),
+        "видео": ("Videos",),
+    }
+
+    def _alias_candidate(self, raw: str):
+        """Путь, начатый с русского названия папки. Иначе None."""
+        import re as _re
+
+        head_tail = _re.split(r"[\\/]", raw, maxsplit=1)
+        if len(head_tail) != 2:
+            return None
+        head, tail = head_tail[0].strip().lower(), head_tail[1]
+        names = self.FOLDER_ALIASES.get(head)
+        if not names:
+            return None
+        home = Path.home()
+        for name in names:
+            candidate = home / name / tail
+            try:
+                if candidate.is_file():
+                    return candidate, ""
+            except OSError:
+                continue
+        return None
+
     #: Насколько глубоко заглядывать во вложенные папки известных каталогов.
     SEARCH_DEPTH = 4
     #: Сколько файлов просматривать на каждом уровне (защита от гигантских папок).
@@ -1041,6 +1075,11 @@ class Kara:
             return candidate, ""
         if candidate.is_absolute():
             return None, "Файл не найден: %s" % raw
+        # «Документы\Личное\файл.docx»: пользователь называет папку по-русски, а
+        # реальная папка называется Documents (и может лежать в OneDrive).
+        aliased = self._alias_candidate(raw)
+        if aliased is not None:
+            return aliased
         matches = []
         for directory in self._search_dirs():
             try:

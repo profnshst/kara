@@ -86,18 +86,18 @@ class JointDocumentTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         src = self.tempdir / "Совместная работа.docx"
         src.write_text("исходный текст", encoding="utf-8")
         kara = self.make_kara()
-        result = kara.run_tool("edit_document", {"name": str(src), "append": "новая строка", "in_place": True})
+        result = kara.run_tool("edit_document", {"name": str(src), "append": "новая строка"})
         self.assertIn("обновлён на месте", result)
-        self.assertEqual(src.read_text(encoding="utf-8"), "правка", "файл должен быть обновлён")
+        self.assertEqual(src.read_text(encoding="utf-8"), "правка", "по умолчанию правим тот же файл")
         backups = list(self.tempdir.glob("* (бэкап).docx"))
         self.assertEqual(len(backups), 1, "рядом должна лежать копия для отката")
         self.assertEqual(backups[0].read_text(encoding="utf-8"), "исходный текст")
 
-    def test_edit_without_in_place_writes_copy(self):
+    def test_edit_with_as_copy_writes_copy(self):
         src = self.tempdir / "Отчёт.docx"
         src.write_text("исходный текст", encoding="utf-8")
         kara = self.make_kara()
-        result = kara.run_tool("edit_document", {"name": str(src), "append": "строка"})
+        result = kara.run_tool("edit_document", {"name": str(src), "append": "строка", "as_copy": True})
         self.assertIn("в копии", result)
         self.assertEqual(src.read_text(encoding="utf-8"), "исходный текст", "исходник не меняем")
         self.assertTrue(list(self.tempdir.glob("* (Кара).docx")))
@@ -156,6 +156,23 @@ class ModernDocxTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         dst = self.tempdir / "Копия.docx"
         docs.edit_docx(str(src), str(dst), [{"op": "append_paragraph", "text": "добавлено"}])
         self.assertIn('w:val="15"', self._xml(dst, "word/settings.xml"))
+
+    def test_table_has_word_styling(self):
+        """Владелец: «таблицы делает по своему усмотрению, пусть пользуется Word»."""
+        target = self.tempdir / "Таблица.docx"
+        docs.create_docx(
+            str(target),
+            "Отчёт",
+            [{"type": "table", "rows": [["Товар", "Цена"], ["Мышь", 1500]]}],
+        )
+        xml = self._xml(target, "word/document.xml")
+        self.assertIn("<w:tbl>", xml, "таблица не объект Word")
+        self.assertIn("w:tblStyle", xml, "у таблицы нет стиля Word")
+        self.assertIn("<w:b/>", xml, "строка заголовка не выделена полужирным")
+        self.assertIn("tblHeader", xml, "заголовок не повторяется на новых страницах")
+
+    def test_file_limit_is_600_mb(self):
+        self.assertEqual(docs.MAX_FILE_BYTES, 600 * 1024 * 1024)
 
     def test_clear_removes_body(self):
         src = self.tempdir / "Чистка.docx"

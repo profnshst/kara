@@ -31,8 +31,16 @@ from . import log
 _log = log.get("kara.docs")
 
 # Лимиты (заморожены контрактом task-13).
+#: Стиль таблиц по умолчанию: аккуратная сетка Word. Если шаблон его не знает,
+#: _add_table откатится на «Table Grid».
+DEFAULT_TABLE_STYLE = "Light Grid Accent 1"
+
 MAX_TEXT_CHARS = 60000
-MAX_FILE_BYTES = 60 * 1024 * 1024
+#: Порог размера файла, который берёмся разбирать. Владелец попросил поднять до
+#: 600 МБ: большие сканы и выгрузки встречаются часто, а отказ «файл слишком
+#: большой» раздражает сильнее, чем время на разбор. Помним, что docx/xlsx
+#: читаются в память целиком — для них реальным ограничителем становится ОЗУ.
+MAX_FILE_BYTES = 600 * 1024 * 1024
 # Сколько страниц PDF разбираем при чтении: скан на 3000 страниц не должен
 # занимать поток модели на минуты.
 MAX_PDF_PAGES = 300
@@ -414,16 +422,48 @@ def _block_rows(block: dict, index: int) -> list:
     return prepared
 
 
-def _add_table(doc, rows):
+def _add_table(doc, rows, style: str = ""):
+    """Добавляет таблицу Word: со стилем и выделенной строкой заголовка.
+
+    Владелец сказал: «таблицы делает по своему усмотрению, пусть эффективно
+    пользуется Word». Поэтому по умолчанию берём аккуратный встроенный стиль,
+    делаем первую строку полужирной и включаем повтор заголовка на новых
+    страницах — это штатные возможности Word, а не украшательство.
+    """
     table = doc.add_table(rows=len(rows), cols=len(rows[0]))
-    try:
-        table.style = "Table Grid"
-    except Exception:
-        _log.debug("Стиль Table Grid недоступен — таблица без рамок")
+    for candidate in (style, DEFAULT_TABLE_STYLE, "Table Grid"):
+        if not candidate:
+            continue
+        try:
+            table.style = candidate
+            break
+        except Exception:
+            _log.debug("Стиль таблицы %r недоступен — пробую следующий", candidate)
     for r, row in enumerate(rows):
         for c, value in enumerate(row):
-            table.cell(r, c).text = value
+            cell = table.cell(r, c)
+            cell.text = value
+            if r == 0:
+                for paragraph in cell.paragraphs:
+                    for run in paragraph.runs:
+                        run.bold = True
+    if len(rows) > 1:
+        _repeat_header_row(table)
     return table
+
+
+def _repeat_header_row(table) -> None:
+    """Повторять строку заголовка на каждой странице (свойство Word)."""
+    try:
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        tr_pr = table.rows[0]._tr.get_or_add_trPr()
+        header = OxmlElement("w:tblHeader")
+        header.set(qn("w:val"), "true")
+        tr_pr.append(header)
+    except Exception as e:  # noqa: BLE001 — без повтора таблица всё равно валидна
+        _log.debug("Не удалось включить повтор заголовка: %s", _short(e))
 
 
 def _add_block(doc, block, index: int) -> None:

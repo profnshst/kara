@@ -1100,10 +1100,11 @@ class Kara:
             edits.append({"op": "replace", "find": find, "replace": replace})
         if append:
             edits.append({"op": "append_paragraph", "text": append})
-        # Договорённость: по умолчанию исходник не трогаем — пишем копию рядом.
-        # Но владелец просил уметь работать с документами ВМЕСТЕ, поэтому есть
-        # режим in_place: правит сам файл, предварительно положив рядом копию-бэкап.
-        in_place = bool(args.get("in_place"))
+        # Решение владельца: правим САМ файл (у большинства программ есть свой
+        # откат, лишние копии только мешают работать вместе). Копию для отката
+        # всё равно кладём рядом — это и есть «свой откат» у Кары.
+        # Отдельный файл можно попросить явно: as_copy=true.
+        in_place = not bool(args.get("as_copy"))
         if in_place:
             backup = self._unique_path(path.parent, "%s (бэкап)%s" % (path.stem, path.suffix))
             if not self.request_confirm(
@@ -1154,7 +1155,9 @@ class Kara:
             directory = self._save_dir()
             path = self._unique_path(directory, Path(str(args.get("name"))).name)
         target = path
-        in_place = bool(args.get("in_place"))
+        # См. edit_document: по умолчанию пишем в тот же файл, рядом копия для
+        # отката; отдельный файл — только по явной просьбе (as_copy=true).
+        in_place = not bool(args.get("as_copy"))
         if exists and not in_place:
             # По умолчанию правим копию рядом с оригиналом, не сам файл.
             target = self._unique_path(path.parent, "%s (Кара)%s" % (path.stem, path.suffix))
@@ -1190,12 +1193,20 @@ class Kara:
         except BrowserError as e:
             if "restart" not in str(e).lower():
                 return None, "Браузер недоступен: %s" % e
-            # Владелец выбрал «перезапускать Edge с моим подтверждением».
-            if not self.request_confirm(
-                "Чтобы работать с вашими вкладками и входами, нужно перезапустить Edge. Перезапустить?",
-                "browser_restart",
-            ):
-                return None, "Пользователь не разрешил перезапуск Edge."
+            # Владелец разрешил работать в своём профиле и перезапускать Edge.
+            # Спрашиваем один раз за сессию и запоминаем ответ, чтобы не дёргать
+            # его на каждой странице.
+            if self._browser_restart_ok is None:
+                self._browser_restart_ok = self.request_confirm(
+                    "Чтобы работать в ваших вкладках и с вашими входами, нужно перезапустить Edge "
+                    "(текущие окна закроются и восстановятся). Перезапустить?",
+                    "browser_restart",
+                )
+            if not self._browser_restart_ok:
+                return None, (
+                    "Перезапуск Edge не разрешён — браузером не пользуюсь. "
+                    "Закройте Edge вручную и попросите снова."
+                )
             try:
                 browser.start(restart=True)
             except BrowserError as e2:

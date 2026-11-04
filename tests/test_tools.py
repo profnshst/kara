@@ -223,12 +223,14 @@ class CreateDocumentTests(ToolCase):
 
 
 class EditDocumentTests(ToolCase):
-    def test_edit_goes_to_copy_and_source_untouched(self):
+    def test_edit_as_copy_keeps_source_untouched(self):
         src = self.tempdir / "отчёт.docx"
         src.write_text("исходный", encoding="utf-8")
         before = src.read_bytes()
         kara = self.make_kara(confirm=True)
-        result = kara.run_tool("edit_document", {"name": str(src), "find": "12%", "replace": "15%"})
+        result = kara.run_tool(
+            "edit_document", {"name": str(src), "find": "12%", "replace": "15%", "as_copy": True}
+        )
         self.assertIn("копии", result)
         self.assertEqual(src.read_bytes(), before, "исходный файл не должен меняться")
         kind, path_src, dst, edits = kara._docs.calls[0]
@@ -259,21 +261,41 @@ class ExcelToolTests(ToolCase):
         self.assertIn("A1=1", result)
         self.assertEqual(kara._confirm_log, [], "чтение не требует разрешения")
 
-    def test_write_copies_file_and_asks_permission(self):
+    def test_write_with_as_copy_copies_file_and_asks_permission(self):
         path = self.tempdir / "таблица.xlsx"
+        path.write_text("старое", encoding="utf-8")
+        kara = self.make_kara(confirm=True)
+        result = kara.run_tool(
+            "excel",
+            {
+                "action": "write",
+                "name": str(path),
+                "sheet": "Лист1",
+                "cells": {"A1": 5},
+                "as_copy": True,
+            },
+        )
+        self.assertIn("Записала", result)
+        self.assertEqual(len(kara._confirm_log), 1)
+        kind, written, sheet, cells = kara._docs.calls[0]
+        self.assertEqual(kind, "xlsx_write")
+        self.assertNotEqual(Path(written), path, "просили копию — правим копию")
+        self.assertIn("(Кара)", Path(written).name)
+        self.assertEqual(path.read_text(encoding="utf-8"), "старое", "исходник цел")
+
+    def test_write_defaults_to_same_file_with_backup(self):
+        """Решение владельца: пишем в тот же файл, рядом копия для отката."""
+        path = self.tempdir / "таблица2.xlsx"
         path.write_text("старое", encoding="utf-8")
         kara = self.make_kara(confirm=True)
         result = kara.run_tool(
             "excel",
             {"action": "write", "name": str(path), "sheet": "Лист1", "cells": {"A1": 5}},
         )
-        self.assertIn("Записала", result)
-        self.assertEqual(len(kara._confirm_log), 1)
+        self.assertIn("отката", result)
         kind, written, sheet, cells = kara._docs.calls[0]
-        self.assertEqual(kind, "xlsx_write")
-        self.assertNotEqual(Path(written), path, "правим копию, а не исходник")
-        self.assertIn("(Кара)", Path(written).name)
-        self.assertEqual(path.read_text(encoding="utf-8"), "старое", "исходник цел")
+        self.assertEqual(Path(written), path, "по умолчанию пишем тот же файл")
+        self.assertTrue(list(self.tempdir.glob("* (бэкап).xlsx")), "нет копии для отката")
         self.assertEqual(cells, {"A1": 5})
 
     def test_write_without_sheet_for_existing_file_asks_sheet(self):

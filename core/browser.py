@@ -685,38 +685,45 @@ class Browser:
             return _ws_connect(url, **options)
 
     def _close_running_edge(self) -> None:
-        """Закрывает работающий Edge (вызывается только при restart=True)."""
+        """Закрывает работающий Edge (вызывается только при restart=True).
+
+        Edge умеет жить в фоне («Ускоренный запуск»): одного taskkill мало —
+        процессы возвращаются. Поэтому гасим ДЕРЕВО процессов, ждём и при
+        необходимости повторяем жёстко; если Edge всё равно жив, говорим
+        пользователю, что делать, вместо непонятного отказа.
+        """
         if sys.platform != "win32":
             raise BrowserError("Закрыть Edge можно только на Windows")
-        try:
-            subprocess.run(
-                ["taskkill", "/IM", EDGE_EXE],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=min(self.timeout, 10.0),
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as e:
-            raise BrowserError("Не удалось закрыть Edge: %s" % _short(e))
-        deadline = time.monotonic() + min(self.timeout, 10.0)
-        while time.monotonic() < deadline and edge_running():
-            time.sleep(PORT_WAIT_STEP)
-        if edge_running():
+
+        def kill(force: bool) -> None:
+            args = ["taskkill", "/IM", EDGE_EXE, "/T"]
+            if force:
+                args.append("/F")
             try:
                 subprocess.run(
-                    ["taskkill", "/IM", EDGE_EXE, "/F"],
+                    args,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=min(self.timeout, 10.0),
+                    timeout=min(self.timeout, 15.0),
                     check=False,
                 )
-            except (OSError, subprocess.SubprocessError):
-                pass
-            deadline = time.monotonic() + 3.0
+            except (OSError, subprocess.SubprocessError) as e:
+                raise BrowserError("Не удалось закрыть Edge: %s" % _short(e))
+
+        kill(force=False)
+        for attempt in range(3):
+            deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline and edge_running():
                 time.sleep(PORT_WAIT_STEP)
+            if not edge_running():
+                return
+            _log.info("Edge ещё жив — жёсткое закрытие (попытка %d)", attempt + 1)
+            kill(force=True)
         if edge_running():
-            raise BrowserError("Edge не закрылся — перезапуск отменён")
+            raise BrowserError(
+                "Edge не закрывается: похоже, включён «Ускоренный запуск» (Startup boost). "
+                "Закройте Edge вручную (⋮ → Закрыть Microsoft Edge) и повторите."
+            )
 
     def _terminate(self) -> None:
         """Гасит только наш процесс Edge (если мы его запускали)."""

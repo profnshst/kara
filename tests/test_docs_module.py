@@ -150,7 +150,10 @@ class ConstantsTests(DocsTestCase, unittest.TestCase):
         self.assertEqual(docs.MAX_TEXT_CHARS, 60000)
 
     def test_file_size_limit_is_frozen(self):
-        self.assertEqual(docs.MAX_FILE_BYTES, 60 * 1024 * 1024)
+        # Владелец поднял порог до 600 МБ (04.11.2026): большие сканы и выгрузки
+        # встречаются часто, а отказ «файл слишком большой» мешает сильнее, чем
+        # время на разбор.
+        self.assertEqual(docs.MAX_FILE_BYTES, 600 * 1024 * 1024)
 
     def test_doc_error_is_runtime_error(self):
         self.assertTrue(issubclass(docs.DocError, RuntimeError))

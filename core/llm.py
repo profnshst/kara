@@ -413,6 +413,23 @@ class Llm:
         self._api_key = key
         self._client = self._make_client()
 
+    def _fallback_answer(self, draft: list) -> str:
+        """Короткий ответ, если модель вернула пустоту после инструментов.
+
+        Пустой ответ выглядит как «Кара онемела»: в окне ничего, вслух ничего.
+        Лучше отдать последний результат инструмента своими словами.
+        """
+        for item in reversed(draft):
+            if not isinstance(item, dict) or item.get("role") != "tool":
+                continue
+            text = " ".join(str(item.get("content") or "").split())
+            if not text:
+                continue
+            if len(text) > 280:
+                text = text[:279] + "…"
+            return "Готово: %s" % text
+        return "Готово."
+
     def ask(self, text: str, image_b64=None, images=None, extra_text=None) -> str:
         if self._client is None:
             raise RuntimeError("API-ключ не настроен")
@@ -445,7 +462,12 @@ class Llm:
             msg = resp.choices[0].message
             calls = getattr(msg, "tool_calls", None) or []
             if not calls or turn >= SEARCH_MAX_TURNS:
-                answer = msg.content or ""
+                answer = (msg.content or "").strip()
+                if not answer:
+                    # Модель иногда возвращает пустой ответ после цепочки
+                    # инструментов — тогда Кара молчала (живая проверка 04.11.2026,
+                    # ответы по 0 символов после работы с браузером).
+                    answer = self._fallback_answer(draft)
                 break
             draft = draft + [self._assistant_tool_msg(msg)]
             for call in calls:

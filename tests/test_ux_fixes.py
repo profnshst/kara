@@ -562,5 +562,40 @@ class EdgeLaunchTests(unittest.TestCase):
         self.assertIsNone(seen["kwargs"]["max_size"])
 
 
+class EmptyAnswerTests(unittest.TestCase):
+    """Пустой ответ модели не должен превращаться в молчание Кары.
+
+    Живая проверка 04.11.2026: после работы с браузером модель дважды вернула
+    ответ в 0 символов, и Кара не сказала ничего — ни в окне, ни вслух.
+    """
+
+    def _llm(self):
+        from core import llm as llm_mod
+
+        return llm_mod.Llm.__new__(llm_mod.Llm)
+
+    def test_fallback_repeats_last_tool_result(self):
+        llm = self._llm()
+        draft = [
+            {"role": "assistant", "content": None},
+            {"role": "tool", "tool_call_id": "1", "content": "Открыла Яндекс: заголовок «Яндекс»"},
+        ]
+        text = llm._fallback_answer(draft)
+        self.assertTrue(text.startswith("Готово"))
+        self.assertIn("Яндекс", text)
+
+    def test_fallback_without_tool_results(self):
+        llm = self._llm()
+        self.assertEqual(llm._fallback_answer([]), "Готово.")
+        self.assertEqual(llm._fallback_answer([{"role": "assistant", "content": None}]), "Готово.")
+
+    def test_fallback_truncates_long_result(self):
+        llm = self._llm()
+        long_text = "слово " * 200
+        text = llm._fallback_answer([{"role": "tool", "content": long_text}])
+        self.assertLessEqual(len(text), 300, "длинный результат не обрезан")
+        self.assertTrue(text.endswith("…"))
+
+
 if __name__ == "__main__":
     unittest.main()

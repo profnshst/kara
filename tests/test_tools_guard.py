@@ -394,6 +394,58 @@ class CommandPathTests(unittest.TestCase):
         message = self.refused("type " + os.path.join(self.outside, "x.txt"))
         self.assertIn("вне разрешённой области", message)
 
+    # --- allow_outside: то же разрешение, что у read_file/write_file -------
+    def test_outside_path_in_command_needs_user_permission(self):
+        target = os.path.join(self.outside, "file.txt")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("снаружи")
+        with self.assertRaises(guard.GuardError):
+            guard.check_command("type " + target, workdir=self.work)
+        self.assertTrue(guard.check_command("type " + target, workdir=self.work,
+                                            allow_outside=True))
+
+    def test_inside_command_is_ok_in_both_modes(self):
+        for allow in (False, True):
+            with self.subTest(allow_outside=allow):
+                self.assertTrue(guard.check_command("dir", workdir=self.work,
+                                                    allow_outside=allow))
+                self.assertTrue(guard.check_command("type file.txt", workdir=self.work,
+                                                    allow_outside=allow))
+
+    @unittest.skipUnless(WINDOWS, "правила путей Windows")
+    def test_system_path_in_command_denied_even_with_permission(self):
+        for command in (r"type C:\Windows\win.ini",
+                        'type "%SystemRoot%\\win.ini"',
+                        'type "C:\\Program Files\\app\\x.txt"'):
+            with self.subTest(command=command):
+                for allow in (False, True):
+                    with self.assertRaises(guard.GuardError) as ctx:
+                        guard.check_command(command, workdir=self.work,
+                                            allow_outside=allow)
+                    self.assertIn("системная папка", str(ctx.exception).lower())
+
+    def test_unquoted_system_path_with_space_splits_into_tokens(self):
+        # «C:\Program Files» без кавычек — это два аргумента: первый вне рабочей
+        # папки (отказ без разрешения), а системным местом их делает только
+        # кавычка — и тогда отказ даже с разрешением (см. тест выше).
+        with self.assertRaises(guard.GuardError):
+            guard.check_command(r"dir C:\Program Files", workdir=self.work)
+        self.assertTrue(guard.check_command("dir C:" + BS + "Program Files",
+                                            workdir=self.work, allow_outside=True))
+
+    def test_device_path_in_command_denied_even_with_permission(self):
+        with self.assertRaises(guard.GuardError):
+            guard.check_command("copy x " + BS + BS + "." + BS + "PhysicalDrive0",
+                                workdir=self.work, allow_outside=True)
+
+    def test_stop_list_ignores_user_permission(self):
+        for command in ("format c:", "net user x /add", "runas /user:admin cmd",
+                        "schtasks /query", "sudo rm -rf /"):
+            with self.subTest(command=command):
+                with self.assertRaises(guard.GuardError) as ctx:
+                    guard.check_command(command, workdir=self.work, allow_outside=True)
+                self.assertIn("подъём прав", str(ctx.exception).lower())
+
 
 class DestructiveTests(unittest.TestCase):
     def test_every_destructive_marker_from_limits_is_destructive(self):

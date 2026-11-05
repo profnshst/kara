@@ -191,7 +191,16 @@ class Dispatcher:
         try:
             command = prepared.get("command")
             if isinstance(command, str):
-                prepared["command"] = guard.check_command(command, workdir=self.ctx.workdir)
+                # Разрешение пользователя должно работать одинаково и для
+                # аргументов-путей, и для путей внутри команды. guard умеет
+                # allow_outside с версии, где это добавили; если его ещё нет —
+                # работаем как раньше (жёсткий отказ).
+                try:
+                    prepared["command"] = guard.check_command(
+                        command, workdir=self.ctx.workdir, allow_outside=self.ctx.allow_outside
+                    )
+                except TypeError:
+                    prepared["command"] = guard.check_command(command, workdir=self.ctx.workdir)
                 outside.extend(self._outside_paths(prepared["command"]))
             for key in ("path", "name", "file"):
                 value = prepared.get(key)

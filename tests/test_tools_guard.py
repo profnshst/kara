@@ -327,6 +327,74 @@ class CommandGuardTests(unittest.TestCase):
             self.assertIn(token.split()[0], source)
 
 
+class CommandPathTests(unittest.TestCase):
+    """Пути ВНУТРИ команды: песочница не обходится аргументом."""
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="kara_guard_cmd_"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.work = os.path.join(self.base, "work")
+        self.outside = os.path.join(self.base, "outside")
+        os.makedirs(self.work)
+        os.makedirs(self.outside)
+
+    def refused(self, command):
+        with self.assertRaises(guard.GuardError) as ctx:
+            guard.check_command(command, workdir=self.work)
+        message = str(ctx.exception)
+        self.assertTrue(CYRILLIC.search(message), message)
+        return message
+
+    def allowed(self, command):
+        return guard.check_command(command, workdir=self.work)
+
+    def test_root_of_drive_is_refused(self):
+        for raw in ("cd / && dir", "cd C:" + BS + " && dir", "dir " + BS,
+                    "dir " + BS + BS + "server" + BS + "share"):
+            with self.subTest(raw=raw):
+                self.refused(raw)
+
+    def test_system_directory_argument_is_refused(self):
+        message = self.refused("type " + r"C:\Windows\System32\drivers\etc\hosts")
+        self.assertIn("системная папка", message.lower())
+        self.refused("dir " + r"C:\Program Files")
+
+    def test_path_outside_workdir_in_command_is_refused(self):
+        victim = os.path.join(self.outside, "victim")
+        os.makedirs(victim)
+        message = self.refused("rmdir /s /q " + victim)
+        self.assertIn("вне рабочей папки", message)
+
+    def test_relative_escape_inside_command_is_refused(self):
+        self.refused("type ..%soutside%sx.txt" % (BS, BS))
+        self.refused("rmdir /s /q ..%soutside" % BS)
+
+    def test_path_inside_workdir_in_command_is_allowed(self):
+        sub = os.path.join(self.work, "sub")
+        os.makedirs(sub)
+        self.allowed("rmdir /s /q " + sub)
+        self.allowed("dir " + self.work)
+        self.allowed("type file.txt")
+        self.allowed("python -c print(1)")
+
+    def test_switches_and_urls_are_not_treated_as_paths(self):
+        for raw in ("dir /s /b", "ipconfig /all", "rmdir /s /q sub",
+                    "curl http://example.com/a/b",
+                    "git clone https://example.com/user/repo",
+                    "ping -n 8 127.0.0.1", "python -c \"print('a/b')\""):
+            with self.subTest(raw=raw):
+                self.allowed(raw)
+
+    def test_paths_are_not_checked_without_workdir(self):
+        # Без рабочей папки сравнивать не с чем — работает только стоп-лист.
+        guard.check_command("dir C:" + BS + "Windows")
+        guard.check_command("type .." + BS + ".." + BS + "secret.txt")
+
+    def test_refusal_names_the_offending_token(self):
+        message = self.refused("type " + os.path.join(self.outside, "x.txt"))
+        self.assertIn("вне разрешённой области", message)
+
+
 class DestructiveTests(unittest.TestCase):
     def test_every_destructive_marker_from_limits_is_destructive(self):
         for marker in DESTRUCTIVE_MARKERS:

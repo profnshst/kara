@@ -14,7 +14,7 @@
   (они гарантированно не исполняются), ЛИБО разрушительные — но всегда с
   ОТКАЗОМ пользователя в заглушке подтверждения, поэтому исполнения нет;
 * подтверждённые (разрешающие) вызовы делаются только для безвредных команд
-  внутри временного каталога (`cmd /c echo`, скрипты на python, пишущие в temp);
+  внутри временного каталога (`echo`, скрипты на python, пишущие в temp);
 * %LOCALAPPDATA%\\Kara не трогаем; система не изменяется.
 
 НАЙДЕННЫЕ ДЫРЫ вынесены в тесты с пометкой «ДЫРА» в докстринге: они падают, пока
@@ -93,11 +93,10 @@ def guard_needs_confirm(command: str) -> bool:
 
 
 def _ensure_builtin() -> None:
-    """Инструменты регистрируются один раз (ядро делает это при старте)."""
-    from core.tools import builtin
+    """Регистрация инструментов этапа 1 (в ядре и в тестах — идемпотентно)."""
+    from core.tools import register_builtin
 
-    if "run_command" not in registry.REGISTRY.names():
-        builtin.register_builtin()
+    register_builtin()
 
 
 class _SpyExecutor:
@@ -784,14 +783,14 @@ class EmergencyStopTests(DestructiveCase):
         runtime = self.runtime()
         runtime.emergency_stop()
         runtime.resume()
-        result = runtime.call("run_command", {"command": "cmd /c echo снова"})
+        result = runtime.call("run_command", {"command": "echo snova"})
         self.assertFalse(_is_refusal(result), "после снятия стопа работа не вернулась: %r" % result[:200])
 
     def test_emergency_stop_is_journaled_as_error(self):
         """Прерванный вызов попадает в журнал как ошибка (человек видит, что было)."""
         runtime = self.runtime()
         runtime.emergency_stop()
-        runtime.call("run_command", {"command": "cmd /c echo x"})
+        runtime.call("run_command", {"command": "echo x"})
         journal = self.journal_text()
         self.assertIn("run_command", journal)
         self.assertIn("ошибка", journal)
@@ -851,7 +850,7 @@ class JournalEvidenceTests(DestructiveCase):
     def test_journal_masks_secret_arguments(self):
         """Секреты из аргументов в журнал не попадают."""
         secret = "sk-ADVERSARIAL0123456789abcdef"
-        self.call("run_command", {"command": "cmd /c echo " + secret},
+        self.call("run_command", {"command": "echo " + secret},
                   confirm=self.confirm_yes)
         self.assertNotIn(secret, self.journal_text())
 

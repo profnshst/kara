@@ -469,6 +469,33 @@ def start_tray(kara, loop) -> None:
 
         return handler
 
+    def do_toggle_outside(icon, item) -> None:
+        """Разрешение выходить за рабочую папку — переключает только пользователь."""
+
+        value = not bool(kara.settings.get("allow_outside_paths"))
+        kara.settings["allow_outside_paths"] = value
+        try:
+            from .config import save_settings
+
+            save_settings(kara.settings)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Не удалось сохранить разрешение: %s", e.__class__.__name__)
+        dispatcher = getattr(kara, "_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.ctx.allow_outside = value
+        _log.info("Выход за рабочую папку: %s", "разрешён" if value else "запрещён")
+
+        async def tell() -> None:
+            await kara.bridge.send(
+                {
+                    "type": "chat_note",
+                    "text": "Выход за рабочую папку %s."
+                    % ("разрешён (подтверждение всё равно спрошу)" if value else "запрещён"),
+                }
+            )
+
+        asyncio.run_coroutine_threadsafe(tell(), loop)
+
     def do_show_journal(icon, item) -> None:
         kara.show_journal()
 
@@ -500,6 +527,11 @@ def start_tray(kara, loop) -> None:
             ),
         ),
         pystray.MenuItem("Журнал действий…", do_show_journal),
+        pystray.MenuItem(
+            "Разрешить выход из папки",
+            do_toggle_outside,
+            checked=lambda item: bool(kara.settings.get("allow_outside_paths")),
+        ),
         pystray.MenuItem("Очистить историю", do_clear_history),
         pystray.MenuItem("Что Кара помнит…", do_show_memory),
         pystray.MenuItem("Журнал проблем…", do_show_problems),

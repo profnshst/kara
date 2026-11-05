@@ -621,6 +621,7 @@ class Kara:
             dispatcher.ctx.mode = self._access_mode()
             dispatcher.ctx.workdir = self._workdir()
             dispatcher.ctx.user_asked = True
+            dispatcher.ctx.allow_outside = bool(self.settings.get("allow_outside_paths"))
         except Exception as e:  # noqa: BLE001 — инструменты не важнее ответа
             _log.debug("Диспетчер инструментов недоступен: %s", e.__class__.__name__)
         try:
@@ -1215,6 +1216,7 @@ class Kara:
                 mode=self._access_mode(),
                 confirm=self.request_confirm,
                 user_asked=getattr(self, "_user_asked", False),
+                allow_outside=bool(self.settings.get("allow_outside_paths")),
                 cancelled=lambda: self._tools_stopped,
                 register_process=self._register_tool_process,
                 unregister_process=self._unregister_tool_process,

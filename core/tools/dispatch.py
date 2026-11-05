@@ -177,25 +177,28 @@ class Dispatcher:
             )
 
     def _check_bounds(self, spec: ToolSpec, args: dict) -> dict:
-        """Приводит аргументы к безопасному виду: пути и команды проверяет guard.
+        """Проверяет пути и команду; выход за рабочую папку — повод СПРОСИТЬ.
 
-        Отказ проверки — это ОТКАЗ (а не «инструмент сломался»): формулировка
-        важна, модель читает её и должна понять, что делать дальше.
+        Разделяем два случая:
+        * системные места (Windows, Program Files, ProgramData, устройства) —
+          отказ, который не открывается даже разрешением пользователя;
+        * просто «вне рабочей папки» — не отказ, а подтверждение с показом пути
+          (владелец: «выход из неё — только по явному разрешению»).
         """
-        guard = self.ctx.guard
-        if guard is None:
-            from . import guard as guard_module
-
-            guard = guard_module
+        guard = self._guard()
         prepared = dict(args)
+        outside: list = []
         try:
             command = prepared.get("command")
             if isinstance(command, str):
                 prepared["command"] = guard.check_command(command, workdir=self.ctx.workdir)
+                outside.extend(self._outside_paths(prepared["command"]))
             for key in ("path", "name", "file"):
                 value = prepared.get(key)
-                if isinstance(value, str) and value.strip():
-                    write = spec.category == "files" and spec.name in ("write_file", "edit_file")
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                write = spec.category == "files" and spec.name == "write_file"
+                try:
                     prepared[key] = str(
                         guard.check_path(
                             value,
@@ -205,11 +208,89 @@ class Dispatcher:
                             allow_outside=self.ctx.allow_outside,
                         )
                     )
+                except Exception as e:  # noqa: BLE001 — решаем: запрет или разрешение
+                    if self._forbidden(value):
+                        raise ToolRefused(str(e)) from e
+                    outside.append(str(value))
+        except ToolRefused:
+            raise
         except Exception as e:  # noqa: BLE001 — любая проверка = отказ с текстом
             raise ToolRefused(str(e) or "Действие не разрешено в текущем режиме.") from e
+        if outside and not self.ctx.allow_outside:
+            # Выход из рабочей папки — отдельное разрешение пользователя, а не
+            # подтверждение конкретной команды модели: иначе песочница держится
+            # только на кнопке «разрешить» (нашла qa-verify).
+            from .registry import MODE_TITLES
+
+            raise ToolRefused(
+                "Вне рабочей папки: %s. Выход из неё запрещён (режим «%s»). Если это нужно — "
+                "включите «Разрешить выход из папки» в трее (Доступ Кары), тогда спрошу "
+                "подтверждение." % (", ".join(outside[:5]), MODE_TITLES.get(self.ctx.mode, self.ctx.mode))
+            )
+        self.ctx.extra["outside_paths"] = outside
         return prepared
 
+    def _guard(self):
+        guard = self.ctx.guard
+        if guard is None:
+            from . import guard as guard_module
+
+            guard = guard_module
+        return guard
+
+    def _forbidden(self, raw: str) -> bool:
+        """Пути, которые не открывает даже разрешение пользователя."""
+        text = str(raw).lower().replace("/", "\\")
+        markers = ("\\windows", "\\program files", "\\programdata", "\\\\.\\", "\\system volume")
+        if any(marker in text for marker in markers):
+            return True
+        head = Path(text).name.split(".")[0].upper()
+        return head in {"CON", "NUL", "PRN", "AUX"} or head.startswith("COM") or head.startswith("LPT")
+
+    def _outside_paths(self, command: str) -> list:
+        """Абсолютные пути из строки команды, которые выходят за рабочую папку.
+
+        Ищем то, что реально может увести наружу: путь с диском, UNC-путь,
+        «cd /» и «cd C:\\» (корень диска); переменные окружения раскрываем.
+        Без этой проверки песочница обходилась одной командой — нашла qa-verify.
+        """
+        import os
+        import re
+
+        text = os.path.expandvars(str(command))
+        found: list = []
+        for pattern in (r"[A-Za-z]:[\\/][^\s\"';|&>]*", r"\\\\[^\s\"';|&>]+"):
+            found.extend(re.findall(pattern, text))
+        if re.search(r"\bcd\s+/\s*(?:$|[&|;])", text) or re.search(
+            r"\bcd\s+[A-Za-z]:[\\/]?\s*(?:$|[&|;])", text
+        ):
+            found.append("корень диска")
+        outside = []
+        for candidate in found:
+            if self._forbidden(candidate):
+                # Системное место — запрет, который не открывается разрешением.
+                raise ToolRefused(
+                    "Путь «%s» — системное место: с ним не работаю ни в каком режиме." % candidate
+                )
+            if candidate == "корень диска":
+                if not self.ctx.allow_outside:
+                    outside.append(candidate)
+                continue
+            try:
+                self._guard().check_path(
+                    candidate,
+                    self.ctx.mode,
+                    self.ctx.workdir,
+                    allow_outside=self.ctx.allow_outside,
+                )
+            except Exception:  # noqa: BLE001 — любая жалоба guard = путь вне папки
+                outside.append(candidate)
+        return outside
+
     def _destructive(self, spec: ToolSpec, args: dict) -> bool:
+        if self.ctx.extra.get("outside_paths"):
+            # Команда или путь выводят за рабочую папку — спрашиваем всегда.
+            return True
         if spec.destructive:
             return True
         command = args.get("command")
@@ -233,9 +314,11 @@ class Dispatcher:
         if not self._destructive(spec, args):
             return ""
         who = "пользователь"
-        text = _confirm_text(spec, args)
+        text = _confirm_text(spec, args, self.ctx.extra.get("outside_paths") or [])
         if not self.ctx.confirm(text, "destructive"):
             raise ToolRefused("Пользователь не подтвердил действие — ничего не сделала.")
+        # Кто подтвердил — в журнал: без этого записи не отличать друг от друга.
+        self.ctx.confirmed_by = who
         return who
 
     # --- исполнение ----------------------------------------------------------
@@ -319,12 +402,19 @@ class Dispatcher:
             _log.warning("Журнал не записал вызов %s: %s", name, e.__class__.__name__)
 
 
-def _confirm_text(spec: ToolSpec, args: dict) -> str:
+def _confirm_text(spec: ToolSpec, args: dict, outside: list = None) -> str:
+    outside = outside or []
+    note = ""
+    if outside:
+        note = "\n\nВнимание: действие выходит за рабочую папку — %s" % ", ".join(outside[:5])
     if spec.name == "run_command":
-        return "Выполнить команду?\n\n%s\n\nЭто может изменить данные." % str(args.get("command") or "")[:300]
+        return (
+            "Выполнить команду?\n\n%s%s\n\nЭто может изменить данные."
+            % (str(args.get("command") or "")[:300], note)
+        )
     if spec.name == "write_file":
-        return "Записать файл «%s»?" % Path(str(args.get("path") or "")).name
-    return "Разрешить действие «%s»?" % spec.name
+        return "Записать файл «%s»?%s" % (Path(str(args.get("path") or "")).name, note)
+    return "Разрешить действие «%s»?%s" % (spec.name, note)
 
 
 def _trim(text: str, limit: int) -> str:

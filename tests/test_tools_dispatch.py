@@ -141,7 +141,31 @@ class BoundsTests(ToolsCase):
         outside = Path.home() / "kara-нет-такого-файла.txt"
         d = Dispatcher(self.context())
         result = d.run("read_file", {"path": str(outside)})
-        self.assertIn("вне рабочей папки", result)
+        self.assertIn("вне рабочей папки", result.lower())
+
+    def test_outside_allowed_only_with_user_permission(self):
+        """Выход из папки открывает ТОЛЬКО пользователь (настройка/трей)."""
+        outside = self.tempdir / "снаружи.txt"
+        outside.write_text("данные", encoding="utf-8")
+        ctx = self.context()
+        ctx.allow_outside = True
+        d = Dispatcher(ctx)
+        self.assertIn("данные", d.run("read_file", {"path": str(outside)}))
+
+    def test_absolute_path_in_command_refused(self):
+        """Дыра qa-verify: `type C:\\Windows\\...` читал систему в обход песочницы."""
+        d = Dispatcher(self.context())
+        result = d.run("run_command", {"command": r"type C:\Windows\win.ini"})
+        low = result.lower()
+        self.assertTrue(
+            ("вне рабочей папки" in low) or ("системное место" in low) or ("вне разрешённой" in low) or ("не выполняю" in low),
+            result,
+        )
+
+    def test_drive_root_in_command_refused(self):
+        d = Dispatcher(self.context())
+        result = d.run("run_command", {"command": "cd / && dir"})
+        self.assertIn("вне рабочей папки", result.lower(), result)
 
     def test_refusal_is_not_a_crash(self):
         """Отказ guard — это отказ, а не «инструмент сломался»."""

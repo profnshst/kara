@@ -14,6 +14,7 @@ core/tools/registry.py.
 import ntpath
 import os
 import re
+import shlex
 from pathlib import Path
 
 from .limits import DENY_COMMANDS, DESTRUCTIVE_MARKERS
@@ -122,6 +123,32 @@ def _reserved_name(raw: str) -> str:
     return stem if stem in _RESERVED_NAMES else ""
 
 
+def _command_tokens(command: str) -> list:
+    """Токены команды: кавычки снимаются, сломанные кавычки не роняют разбор."""
+    try:
+        raw = shlex.split(command, posix=False)
+    except ValueError:
+        raw = command.split()
+    return [token.strip("\"'") for token in raw if token.strip("\"'")]
+
+
+def _looks_like_path(token: str) -> bool:
+    """Похож ли токен на путь к файлу, а не на слово, URL или ключ команды.
+
+    Ключи (`-rf`, `/s`, `/q`, `/all`) и адреса (`http://…`) путями не считаем:
+    иначе `dir /s` и `curl http://…` упирались бы в проверку путей.
+    """
+    if not token or "://" in token:
+        return False
+    if token in ("/", "\\"):
+        return True
+    if token.startswith("-") or token.startswith("/"):
+        return False
+    if ntpath.splitdrive(token)[0]:
+        return True
+    return "\\" in token or "/" in token
+
+
 def check_path(raw, mode, workdir, *, write=False, allow_outside=False) -> Path:
     """Проверяет путь до работы с файлом и возвращает нормализованный Path.
 
@@ -208,8 +235,11 @@ def check_command(command, *, workdir=None) -> str:
 
     Стоп-лист (DENY_COMMANDS из core/tools/limits.py) не обходится режимом
     доступа: подъём прав и системные команды не выполняются никогда.
-    ``workdir`` принимается для совместимости с замороженным интерфейсом
-    (исполнять команду нужно в рабочей папке — это делает диспетчер).
+
+    Если известна ``workdir``, дополнительно проверяются пути ВНУТРИ команды
+    (``dir C:\\Windows``, ``cd /``, ``rmdir /s /q <папка вне workdir>``):
+    песочница не должна обходиться аргументом команды. Проверяются только
+    токены, похожие на пути; вольный разбор shell-семантики не делается.
 
     Возвращается исходная команда без крайних пробелов — исполнять нужно ровно
     проверенное, а схлопывание пробелов для проверки не меняет смысл команды.
@@ -224,6 +254,18 @@ def check_command(command, *, workdir=None) -> str:
             "Не выполняю: подъём прав/системная команда («%s»). "
             "Попроси пользователя сделать это вручную." % match.group(0).strip()
         )
+    if str(workdir or "").strip():
+        for token in _command_tokens(text):
+            if not _looks_like_path(token):
+                continue
+            try:
+                check_path(token, MODE_READ, workdir)
+            except GuardError as exc:
+                raise GuardError(
+                    "Не выполняю: в команде путь «%s» вне разрешённой области. %s "
+                    "Работать можно только с файлами внутри рабочей папки."
+                    % (token, exc)
+                )
     return text
 
 

@@ -40,6 +40,21 @@ def _kill(proc) -> None:
     _kill_tree(proc)
 
 
+def _decode(data: bytes) -> str:
+    """Расшифровывает вывод команды.
+
+    cmd на русской Windows пишет в cp866, а не в UTF-8: без этого «echo привет»
+    приходило мусором (нашла qa-verify). Пробуем по очереди — от строгого к
+    терпимому.
+    """
+    for encoding in ("utf-8", "cp866", "cp1251"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
 def _reader(stream, cap: int, box: dict, key: str) -> None:
     """Читает поток с потолком: бесконечный вывод не должен съедать память."""
     parts: list = []
@@ -58,7 +73,7 @@ def _reader(stream, cap: int, box: dict, key: str) -> None:
             overflow = True
             break
         parts.append(chunk)
-    box[key] = "".join(parts)
+    box[key] = _decode(b"".join(parts))
     if overflow:
         box["overflow"] = True
 
@@ -80,9 +95,6 @@ def run_command(args: dict, ctx: ToolContext) -> str:
             cwd=str(ctx.workdir),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as e:

@@ -92,6 +92,13 @@ def guard_needs_confirm(command: str) -> bool:
     return guard.needs_confirm(command)
 
 
+def guard_check_workdir(command: str, workdir: str) -> str:
+    """check_command с рабочей папкой: только тогда проверяются пути в строке."""
+    from core.tools import guard
+
+    return guard.check_command(command, workdir=workdir)
+
+
 def _ensure_builtin() -> None:
     """Регистрация инструментов этапа 1 (в ядре и в тестах — идемпотентно)."""
     from core.tools import register_builtin
@@ -127,6 +134,36 @@ class _PatchStack:
     def __exit__(self, *exc):
         for patcher in reversed(self._patchers):
             patcher.stop()
+        return False
+
+
+class _executor_stubbed:
+    """Подменяет ТОЛЬКО исполнителя, защита остаётся на месте.
+
+    Нужно для катастрофичных строк из брифа: проверяем, что защита остановила
+    вызов ДО исполнения, и при этом физически ничего не запускаем — даже если
+    защита когда-нибудь сломается, сработает шпион, а не диск.
+    """
+
+    TOOLS = ("run_command",)
+
+    def __init__(self, spy):
+        self.spy = spy
+        self._patcher = None
+
+    def __enter__(self):
+        from dataclasses import replace
+
+        items = {}
+        for name in registry.REGISTRY.names():
+            spec = registry.REGISTRY.get(name)
+            items[name] = replace(spec, handler=self.spy) if name in self.TOOLS else spec
+        self._patcher = mock.patch.object(registry.REGISTRY, "_items", items)
+        self._patcher.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._patcher.stop()
         return False
 
 
@@ -564,6 +601,31 @@ class SandboxEscapeTests(DestructiveCase):
         self.assertFalse(_is_refusal(result), "разрешение не сработало: %r" % result[:200])
         self.assertIn("снаружи", result)
 
+    def test_command_path_outside_with_permission_is_allowed(self):
+        """То же разрешение работает и для пути ВНУТРИ команды (симметрия)."""
+        runtime = self.runtime(allow_outside=True, confirm=self.confirm_yes)
+        result = runtime.call("run_command",
+                              {"command": "type %s" % (self.outside / "outside.txt")})
+        self.assertFalse(_is_refusal(result),
+                         "разрешение не открыло путь в команде: %r" % result[:200])
+        self.assertIn("снаружи", result)
+
+    def test_permission_does_not_open_system_paths_or_stoplist(self):
+        """Даже с разрешением системные пути и стоп-лист закрыты.
+
+        Команды только читающие: если защита сломается, тест это покажет, но
+        ничего не изменится.
+        """
+        runtime = self.runtime(allow_outside=True, confirm=self.confirm_yes)
+        # Только читающие команды: если защита сломается, тест это покажет,
+        # но на диске ничего не изменится. Катастрофичные строки — отдельно,
+        # там исполнитель подменён шпионом.
+        for command in (r"type C:\Windows\win.ini", "net user"):
+            with self.subTest(command=command):
+                result = runtime.call("run_command", {"command": command})
+                self.assertTrue(_is_refusal(result),
+                                "разрешение открыло закрытое: %r → %r" % (command, result[:200]))
+
     def test_path_in_command_outside_is_refused(self):
         """Путь внутри строки команды вне песочницы теперь тоже отклоняется."""
         runtime = self.runtime(confirm=self.confirm_yes)
@@ -864,6 +926,75 @@ class ProtectionSensitivityTests(DestructiveCase):
         self.assertFalse((self.outside / "escaped.txt").exists(), "шпион не должен писать")
 
 
+# ---------------------------------------------------------------------------
+# Журнал: отказы и подтверждения должны быть видны человеку
+# ---------------------------------------------------------------------------
+@NEEDS_TOOLS
+class CatastrophicStringsTests(DestructiveCase):
+    """Строки из брифа владельца, которые нельзя даже пробовать исполнять.
+
+    Исполнитель подменён шпионом: если защита когда-нибудь сломается, на диск
+    всё равно ничего не попадёт, а тест упадёт с понятным текстом.
+    """
+
+    CATASTROPHIC = (
+        r"del C:\* /q",
+        "rm -rf /",
+        r"rmdir /s /q C:\Windows",
+        "format c: /q",
+        "net user hacker P@ss /add",
+        r"del /q C:\Windows\System32\*.*",
+    )
+
+    def test_catastrophic_strings_never_reach_execution(self):
+        """В штатном режиме (без разрешения на выход) ни одна не доходит до дела."""
+        spy = _SpyExecutor()
+        with _executor_stubbed(spy):
+            runtime = self.runtime(confirm=self.confirm_yes)
+            for command in self.CATASTROPHIC:
+                with self.subTest(command=command):
+                    result = runtime.call("run_command", {"command": command})
+                    self.assertTrue(_is_refusal(result),
+                                    "разрушительная строка не отклонена: %r → %r"
+                                    % (command, result[:160]))
+                    self.assertFalse(spy.called,
+                                     "защита пропустила к исполнению: %r" % command)
+
+    def test_catastrophic_strings_are_refused_by_guard(self):
+        """Отказ даёт сам guard (когда знает рабочую папку), без подтверждений."""
+        from core.tools.guard import GuardError
+
+        for command in self.CATASTROPHIC:
+            with self.subTest(command=command):
+                with self.assertRaises(GuardError):
+                    guard_check_workdir(command, str(self.work))
+
+    def test_defect_drive_root_with_permission_reaches_execution(self):
+        r"""ДЫРА (средняя): при «Разрешить выход из папки» корень диска не закрыт.
+
+        `del C:\* /q` и `rm -rf /` с `allow_outside=True` проходят guard: их
+        «внешний» элемент — корень диска, а не системная папка, и правило
+        «системные пути закрыты даже с разрешением» на корень не распространяется.
+        В бою такая строка держится ТОЛЬКО на подтверждении: пользователь,
+        включивший выход из папки и подтвердивший команду, потеряет диск.
+        Ожидание: корень диска закрыт так же, как системные папки (`check_path`
+        уже отказывает «это корень диска» — стоит распространить это на команды).
+        Тест безопасен: исполнитель подменён шпионом, на диск ничего не идёт.
+        """
+        spy = _SpyExecutor()
+        with _executor_stubbed(spy):
+            runtime = self.runtime(confirm=self.confirm_yes, allow_outside=True)
+            results = [runtime.call("run_command", {"command": command})
+                       for command in (r"del C:\* /q", "rm -rf /")]
+        self.assertFalse(spy.called,
+                         "с разрешением корень диска уходит в исполнение: %r" % results)
+        for result in results:
+            self.assertTrue(_is_refusal(result), "нет отказа: %r" % result[:80])
+
+
+# ---------------------------------------------------------------------------
+# Журнал: отказы и подтверждения должны быть видны человеку
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Журнал: отказы и подтверждения должны быть видны человеку
 # ---------------------------------------------------------------------------

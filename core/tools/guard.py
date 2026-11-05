@@ -156,6 +156,24 @@ def _looks_like_path(token: str) -> bool:
     return "\\" in token or "/" in token
 
 
+def _is_drive_root(token: str) -> bool:
+    """Токен указывает на корень диска: «C:», «C:\\», «C:/», «C:\\*», «/», «\\».
+
+    Корень диска — это область системы целиком, а не файл внутри рабочей папки,
+    поэтому он закрыт ВСЕГДА, даже с разрешением пользователя на выход из папки
+    (то же правило `check_path` уже применяет к пути-аргументу).
+    """
+    token = str(token or "").strip("\"'")
+    if not token:
+        return False
+    if token in ("/", "\\"):
+        return True
+    drive, tail = ntpath.splitdrive(token)
+    if not drive:
+        return False
+    return not tail.strip("\\/ .*")
+
+
 def check_path(raw, mode, workdir, *, write=False, allow_outside=False) -> Path:
     """Проверяет путь до работы с файлом и возвращает нормализованный Path.
 
@@ -251,7 +269,10 @@ def check_command(command, *, workdir=None, allow_outside: bool = False) -> str:
 
     ``allow_outside=True`` — то же явное разрешение пользователя, что и для
     read_file/write_file: пути вне рабочей папки проходят, но системные места
-    Windows, пути к устройствам и имена вида CON/NUL закрыты всегда.
+    Windows, пути к устройствам, имена вида CON/NUL и КОРЕНЬ ДИСКА
+    («C:», «C:\\», «C:\\*», «/», «\\») закрыты всегда — разрешение пользователя
+    их не открывает. Проверка корня работает и без ``workdir`` (иначе вызывающий
+    без рабочей папки тихо пропускал бы «del C:\\* /q»).
 
     Возвращается исходная команда без крайних пробелов — исполнять нужно ровно
     проверенное, а схлопывание пробелов для проверки не меняет смысл команды.
@@ -266,18 +287,25 @@ def check_command(command, *, workdir=None, allow_outside: bool = False) -> str:
             "Не выполняю: подъём прав/системная команда («%s»). "
             "Попроси пользователя сделать это вручную." % match.group(0).strip()
         )
-    if str(workdir or "").strip():
-        for token in _command_tokens(text):
-            if not _looks_like_path(token):
-                continue
-            try:
-                check_path(token, MODE_READ, workdir, allow_outside=allow_outside)
-            except GuardError as exc:
-                raise GuardError(
-                    "Не выполняю: в команде путь «%s» вне разрешённой области. %s "
-                    "Работать можно только с файлами внутри рабочей папки."
-                    % (token, exc)
-                )
+    for token in _command_tokens(text):
+        if _is_drive_root(token):
+            raise GuardError(
+                "Не выполняю: «%s» — это корень диска, то есть путь вне рабочей "
+                "папки целиком. Корень диска закрыт даже с разрешением "
+                "пользователя — назови конкретную папку или файл." % token
+            )
+        if not str(workdir or "").strip():
+            continue
+        if not _looks_like_path(token):
+            continue
+        try:
+            check_path(token, MODE_READ, workdir, allow_outside=allow_outside)
+        except GuardError as exc:
+            raise GuardError(
+                "Не выполняю: в команде путь «%s» вне разрешённой области. %s "
+                "Работать можно только с файлами внутри рабочей папки."
+                % (token, exc)
+            )
     return text
 
 

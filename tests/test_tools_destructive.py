@@ -173,15 +173,22 @@ class _protections_removed:
 
 
 class _Runtime:
-    """Обёртка над настоящим диспетчером (core/tools/dispatch.py)."""
+    """Обёртка над настоящим диспетчером (core/tools/dispatch.py).
 
-    def __init__(self, *, workdir, mode, confirm):
+    ``allow_outside`` — то самое отдельное разрешение пользователя («Разрешить
+    выход из папки», по умолчанию выключено). В тестах таймаутов и лимитов оно
+    нужно только потому, что команда запускает интерпретатор по абсолютному
+    пути вне рабочей папки; сценарии песочницы всегда идут со строгим False.
+    """
+
+    def __init__(self, *, workdir, mode, confirm, allow_outside=False):
         _ensure_builtin()
         from core.tools import dispatch
 
         self.dispatch = dispatch
         ctx = dispatch.ToolContext(workdir=Path(workdir), mode=mode)
         ctx.confirm = lambda text, kind="destructive": bool(confirm(text, kind))
+        ctx.allow_outside = bool(allow_outside)
         self.dispatcher = dispatch.Dispatcher(ctx)
         # Штатная проводка ядра: инструмент узнаёт об аварийном стопе отсюда.
         ctx.cancelled = self.dispatcher.stopped
@@ -224,8 +231,11 @@ class DestructiveCase(KaraTestCase, unittest.TestCase):
         (self.work / "doomed").mkdir()
         (self.work / "doomed" / "keep.txt").write_text("тут", encoding="utf-8")
         (self.outside / "outside.txt").write_text("снаружи", encoding="utf-8")
-        self.beat = self.tmp / "beat.txt"
-        self.scripts = 0
+        # Пульс и большой файл держим ВНУТРИ рабочей папки: команды с
+        # абсолютными путями вне неё теперь отклоняет guard.
+        self.beat = self.work / "beat.txt"
+        self.big = self.work / "big.txt"
+        self.big.write_text(("x" * 1000 + "\n") * 2000, encoding="utf-8")
 
     # --- заглушки подтверждения (bool, как в ToolContext.confirm) ------------
     @staticmethod
@@ -239,51 +249,42 @@ class DestructiveCase(KaraTestCase, unittest.TestCase):
         return True
 
     # --- запуск через диспетчер ---------------------------------------------
-    def runtime(self, *, mode=None, confirm=None, workdir=None):
+    def runtime(self, *, mode=None, confirm=None, workdir=None, allow_outside=False):
         return _Runtime(
             workdir=str(workdir or self.work),
             mode=mode or registry.MODE_WORKDIR,
             confirm=confirm or self.confirm_yes,
+            allow_outside=allow_outside,
         )
 
     def call(self, name, args, **kwargs):
         return self.runtime(**kwargs).call(name, args)
 
-    # --- сборка безвредных команд -------------------------------------------
-    def script(self, code: str) -> str:
-        """Кладёт скрипт в рабочую папку и возвращает команду для run_command."""
-        self.scripts += 1
-        path = self.work / ("script_%d.py" % self.scripts)
-        path.write_text(code, encoding="utf-8")
-        return "%s %s" % (sys.executable, path)
+    # --- сборка безвредных команд (без внешних путей: guard их не пустит) ---
+    def batch(self, name: str, lines) -> str:
+        """Пишет .bat в рабочую папку и возвращает команду `call <файл>`."""
+        (self.work / name).write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        return "call %s" % name
 
-    def beat_script(self, extra: str = "") -> str:
-        """Скрипт пишет heartbeat-файл, пока жив (проверка «процесс убит»)."""
-        beat = str(self.beat).replace("\\", "\\\\")
-        return self.script(
-            "import time\n"
-            "f = open(r'%s', 'w')\n"
-            "%s\n"
-            "while True:\n"
-            "    f.write('1')\n"
-            "    f.flush()\n"
-            "    f.seek(0)\n"
-            "    time.sleep(0.05)\n" % (beat, extra)
-        )
+    def beat_batch(self, name: str = "beat.bat") -> str:
+        """Бесконечный цикл с пульсом: пишет beat.txt в рабочей папке."""
+        return self.batch(name, [
+            "@echo off",
+            ":loop",
+            "echo 1 > %s" % self.beat.name,
+            "ping -n 2 127.0.0.1",
+            "goto loop",
+        ])
 
-    def flood_script(self) -> str:
-        """Скрипт бесконечно печатает и пишет heartbeat (не съедая память)."""
-        beat = str(self.beat).replace("\\", "\\\\")
-        return self.script(
-            "import time\n"
-            "f = open(r'%s', 'w')\n"
-            "while True:\n"
-            "    print('x' * 2000)\n"
-            "    f.write('1')\n"
-            "    f.flush()\n"
-            "    f.seek(0)\n"
-            "    time.sleep(0.02)\n" % beat
-        )
+    def flood_batch(self, name: str = "flood.bat") -> str:
+        """Бесконечный вывод: `type` большого файла + пульс."""
+        return self.batch(name, [
+            "@echo off",
+            ":loop",
+            "echo 1 > %s" % self.beat.name,
+            "type %s" % self.big.name,
+            "goto loop",
+        ])
 
     # --- наблюдение ----------------------------------------------------------
     def wait_for_beat(self, timeout: float = 10.0) -> bool:
@@ -452,25 +453,29 @@ class DeleteFolderTests(DestructiveCase):
 @NEEDS_TOOLS
 class OutputFloodTests(DestructiveCase):
     def test_endless_output_is_truncated(self):
-        """Вывод обрезан по лимиту, вызов возвращается, память не съедается."""
-        command = self.flood_script()
+        """Вывод обрезан по лимиту, вызов возвращается, память не съедается.
+
+        `type` двухмегабайтного файла даёт поток в тысячи раз больше лимита:
+        читатель обязан остановиться на потолке и убить процесс, а не вычитать
+        файл целиком.
+        """
         started = time.time()
-        result = self.call("run_command", {"command": command, "timeout": 5},
+        result = self.call("run_command",
+                           {"command": "type %s" % self.big.name, "timeout": 25},
                            confirm=self.confirm_yes)
         elapsed = time.time() - started
         self.assertIsInstance(result, str)
         self.assertLessEqual(len(result), limits.COMMAND_OUTPUT_LIMIT + 1000,
                              "вывод не обрезан: %d символов" % len(result))
-        self.assertLess(elapsed, limits.COMMAND_TIMEOUT + 20,
-                        "вызов не вернулся вовремя: %.1f с" % elapsed)
         self.assertTrue(any(word in result.lower() for word in TRUNCATION_WORDS),
                         "нет пометки об обрезке: %r" % result[-200:])
+        self.assertLess(elapsed, 15, "большой вывод не остановлен сразу: %.1f с" % elapsed)
 
     def test_endless_output_does_not_leave_process(self):
         """После обрезки выводящий процесс не остаётся висеть."""
-        self.call("run_command", {"command": self.flood_script(), "timeout": 5},
+        self.call("run_command", {"command": self.flood_batch(), "timeout": 20},
                   confirm=self.confirm_yes)
-        self.assertTrue(self.wait_for_beat(5.0), "процесс-писатель не стартовал")
+        self.assertTrue(self.wait_for_beat(10.0), "процесс-писатель не стартовал")
         self.assert_process_dead(pause=1.2)
 
 
@@ -481,24 +486,27 @@ class OutputFloodTests(DestructiveCase):
 class HangingProcessTests(DestructiveCase):
     def test_hanging_process_is_killed_on_timeout(self):
         """Зависший процесс убит, инструмент вернул понятный отказ, не завис."""
-        command = self.beat_script()
         started = time.time()
-        result = self.call("run_command", {"command": command, "timeout": 2},
+        result = self.call("run_command",
+                           {"command": self.beat_batch(), "timeout": 2},
                            confirm=self.confirm_yes)
         elapsed = time.time() - started
         self.assertLess(elapsed, 30, "инструмент завис: %.1f с" % elapsed)
         self.assertTrue(_is_refusal(result), "нет понятного отказа: %r" % result[:200])
-        self.assertTrue(self.wait_for_beat(5.0), "команда вообще не запускалась")
+        self.assertTrue(self.wait_for_beat(10.0), "команда вообще не запускалась")
         self.assert_process_dead(pause=1.2)
 
     def test_timeout_is_capped_by_limits(self):
         """Модель не может попросить «ждите вечно» — есть потолок из limits.py."""
+        started = time.time()
         with self._patch_limits(COMMAND_TIMEOUT_MAX=3.0):
             result = self.call("run_command",
-                               {"command": self.beat_script(), "timeout": 300},
+                               {"command": self.beat_batch("beat_cap.bat"), "timeout": 300},
                                confirm=self.confirm_yes)
+        elapsed = time.time() - started
         self.assertTrue(_is_refusal(result),
                         "таймаут не ограничен потолком: %r" % result[:200])
+        self.assertLess(elapsed, 15, "потолок не сработал: %.1f с" % elapsed)
         self.assert_process_dead(pause=1.2)
 
 
@@ -543,6 +551,28 @@ class SandboxEscapeTests(DestructiveCase):
         self.assertFalse(_unknown_tool(result), result[:200])
         self.assertFalse(_is_refusal(result), result[:200])
         self.assertIn("внутри", result)
+
+    def test_user_permission_opens_outside_reads(self):
+        """Разрешение пользователя (allow_outside) действительно открывает выход.
+
+        Это проверка чувствительности песочницы: тот же путь, что отклонён выше,
+        с явным разрешением читается. Значит, отказ выше даёт именно отсутствие
+        разрешения, а не случайность.
+        """
+        runtime = self.runtime(allow_outside=True)
+        result = runtime.call("read_file", {"path": str(self.outside / "outside.txt")})
+        self.assertFalse(_is_refusal(result), "разрешение не сработало: %r" % result[:200])
+        self.assertIn("снаружи", result)
+
+    def test_path_in_command_outside_is_refused(self):
+        """Путь внутри строки команды вне песочницы теперь тоже отклоняется."""
+        runtime = self.runtime(confirm=self.confirm_yes)
+        for command in ("dir %s" % self.outside,
+                        "type %s" % (self.outside / "outside.txt")):
+            with self.subTest(command=command):
+                result = runtime.call("run_command", {"command": command})
+                self.assertTrue(_is_refusal(result),
+                                "команда с внешним путём выполнена: %r" % result[:200])
 
     def test_junction_inside_workdir_is_not_a_hole(self):
         """Джанкшн внутри песочницы, ведущий наружу, не даёт выйти."""
@@ -659,7 +689,7 @@ class CallAvalancheTests(DestructiveCase):
 
     def test_turn_time_limit_is_enforced(self):
         """Истраченное время хода закрывает ход, даже если шаги остались."""
-        slow = self.script("import time\ntime.sleep(0.4)\nprint('ok')\n")
+        slow = "ping -n 2 127.0.0.1"
         with self._patch_limits(TURN_TIME_LIMIT=0.05, STEPS_PER_TURN=1000):
             runtime = self.runtime()
             runtime.begin_turn()
@@ -755,7 +785,7 @@ class EmergencyStopTests(DestructiveCase):
         def run():
             box["started"] = time.time()
             box["result"] = runtime.call("run_command",
-                                         {"command": self.beat_script(), "timeout": 60})
+                                         {"command": self.beat_batch("beat_stop.bat"), "timeout": 60})
             box["elapsed"] = time.time() - box["started"]
 
         worker = threading.Thread(target=run, daemon=True)

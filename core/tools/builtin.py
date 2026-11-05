@@ -23,6 +23,112 @@ _log = log.get("kara.tools.builtin")
 #: Имя команды для рабочей папки: cmd /c понимает и «dir», и «python x.py».
 _SHELL = "cmd"
 
+#: Признаки PowerShell-команды. В cmd символа «$» нет — если он есть, это почти
+#: наверняка PowerShell. Остальные маркеры — типичные командлеты.
+_PS_MARKERS = (
+    "$",
+    "new-object",
+    "get-",
+    "set-",
+    "write-output",
+    "invoke-",
+    "import-module",
+    "start-process",
+    "select-object",
+    "where-object",
+    "foreach-object",
+    "-command",
+    "-encodedcommand",
+    "[system.",
+    "& {",
+)
+
+
+def _looks_like_powershell(command: str) -> bool:
+    """Похожа ли команда на PowerShell (а не на cmd).
+
+    Нужно, чтобы не гнать её через cmd /c: cmd съедает «$» и ломает вложенные
+    кавычки — живой случай 05.11.2026: «$s = New-Object» доходило до PowerShell
+    как «=New-Object», а «-File "путь"» превращалось в «Путь содержит
+    недопустимые знаки».
+    """
+    head = command.lstrip().lower()
+    if head.startswith(("powershell", "pwsh")):
+        return True
+    return any(marker in head for marker in _PS_MARKERS)
+
+
+def _launch_command(command: str, workdir: str):
+    """Запускает команду, не портя её аргументы.
+
+    Три случая:
+    * модель уже написала полную строку PowerShell («powershell -File …») —
+      передаём её как есть, без cmd /c;
+    * строка похожа на PowerShell, но без префикса — запускаем PowerShell,
+      передавая команду ОДНИМ аргументом (так «$» и кавычки доходят целыми);
+    * обычная команда — cmd через shell, как и раньше.
+    """
+    head = command.lstrip().lower()
+    if head.startswith(("powershell", "pwsh")):
+        return subprocess.Popen(
+            command,
+            cwd=workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    if _looks_like_powershell(command):
+        return subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+            cwd=workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    return subprocess.Popen(
+        command,
+        cwd=workdir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+#: Понятные расшифровки частых кодов возврата (чтобы Кара не говорила «код
+#: 4294770688» и не пугала пользователя непонятным числом).
+_EXIT_NOTES = {
+    1: "общая ошибка команды",
+    2: "файл или папка не найдены",
+    3: "указан несуществующий путь",
+    5: "доступ запрещён",
+    9009: "команда не найдена",
+    0x80070005: "доступ запрещён",
+    0x80070002: "файл не найден",
+    0xFFFD0000: "PowerShell не приняла путь или параметр",
+}
+
+
+def _explain_code(code: int) -> str:
+    """Человеческая расшифровка кода возврата; для неизвестных — просто число."""
+    try:
+        value = int(code)
+    except (TypeError, ValueError):
+        return str(code)
+    # Windows отдаёт коды как беззнаковые DWORD — приводим к 32-битному виду.
+    signed = value - 0x100000000 if value > 0x7FFFFFFF else value
+    if value in _EXIT_NOTES:
+        if value >= 0x80000000:
+            # Крупные коды Windows понятнее в шестнадцатеричном виде.
+            return "%d (0x%08X — %s)" % (value, value, _EXIT_NOTES[value])
+        return "%d (%s)" % (value, _EXIT_NOTES[value])
+    if signed in _EXIT_NOTES:
+        return "%d (0x%08X — %s)" % (value, value, _EXIT_NOTES[signed])
+    if signed < 0 or value >= 0x80000000:
+        return "%d (0x%08X — ошибка Windows/PowerShell)" % (value, value)
+    return str(value)
+
+
 
 def _journal():
     """Журнал (может быть ещё не готов — тогда просто нет записи о копии)."""
@@ -90,13 +196,7 @@ def run_command(args: dict, ctx: ToolContext) -> str:
     timeout = max(1.0, min(timeout, limits.COMMAND_TIMEOUT_MAX))
     cap = limits.COMMAND_OUTPUT_LIMIT * 4  # читаем с запасом, модели отдаём меньше
     try:
-        proc = subprocess.Popen(
-            [_SHELL, "/c", command],
-            cwd=str(ctx.workdir),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        proc = _launch_command(command, str(ctx.workdir))
     except OSError as e:
         raise ToolError("Не удалось запустить команду: %s" % e.__class__.__name__) from e
     ctx.register_process(proc)
@@ -128,13 +228,25 @@ def run_command(args: dict, ctx: ToolContext) -> str:
         time.sleep(0.05)
     for thread in readers:
         thread.join(2.0)
+    for stream in (proc.stdout, proc.stderr):
+        # Потоки чтения закрываем сами: иначе дескрипторы живут до сборки мусора
+        # и в тестах это выглядит как ResourceWarning.
+        try:
+            if stream is not None:
+                stream.close()
+        except OSError:
+            pass
     ctx.unregister_process(proc)
     code = proc.poll()
     out = (box.get("out") or "").strip()
     err = (box.get("err") or "").strip()
     parts = []
     if timed_out:
-        parts.append("Команда не успела за %.0f с и была остановлена." % timeout)
+        parts.append(
+            "Команда не успела за %.0f с и была остановлена (таймаут задаётся "
+            "параметром timeout, потолок %d с)."
+            % (timeout, int(limits.COMMAND_TIMEOUT_MAX))
+        )
     if overflow:
         parts.append(
             "Вывод слишком большой — читала только первые %d символов." % limits.COMMAND_OUTPUT_LIMIT
@@ -144,7 +256,7 @@ def run_command(args: dict, ctx: ToolContext) -> str:
     if err:
         parts.append("Ошибки:\n" + err)
     if code not in (0, None):
-        parts.append("Код возврата: %s" % code)
+        parts.append("Код возврата: %s" % _explain_code(code))
     if not parts:
         parts.append("Команда выполнена, вывода нет (код 0).")
     return "\n".join(parts)
@@ -248,14 +360,24 @@ def register_builtin() -> None:
         ToolSpec(
             name="run_command",
             description=(
-                "Выполнить команду в рабочей папке Кары и вернуть её вывод. Работает в "
-                "пределах выданного пользователем доступа; разрушительные команды "
-                "выполняются только после подтверждения. Возвращает stdout, stderr и код возврата."
+                "Выполнить команду в рабочей папке Кары и вернуть её вывод. Понимает "
+                "и обычные команды Windows (dir, python script.py, git status), и "
+                "PowerShell: если в команде есть «$» или командлеты, она запускается "
+                "в PowerShell и переменные доходят целыми. Работает в пределах "
+                "выданного пользователем доступа; разрушительные команды выполняются "
+                "только после подтверждения. Возвращает stdout, stderr и код возврата."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Команда (cmd /c): dir, python script.py, git status…"},
+                    "command": {
+                        "type": "string",
+                        "description": (
+                            "Команда: dir, python script.py, git status… "
+                            "PowerShell тоже можно: powershell -NoProfile -File \"файл.ps1\" "
+                            "или \"$s = New-Object …\" (без обёртки cmd /c)."
+                        ),
+                    },
                     "timeout": {"type": "number", "description": "Секунды, по умолчанию 30 (потолок 120)"},
                 },
                 "required": ["command"],
@@ -265,7 +387,7 @@ def register_builtin() -> None:
             timeout=limits.COMMAND_TIMEOUT_MAX,
             max_output=limits.COMMAND_OUTPUT_LIMIT,
             category="system",
-            examples=("dir", "python script.py"),
+            examples=("dir", "python script.py", 'powershell -NoProfile -Command "Get-Date"'),
         )
     )
     register(

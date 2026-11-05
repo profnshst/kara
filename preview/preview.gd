@@ -1864,9 +1864,19 @@ func _confirm_show(msg: Dictionary) -> void:
 		return
 	confirm_id = token
 	confirm_label.text = str(msg.get("text", "Разрешить действие?"))
+	# Вопрос должен быть ВИДЕН. Если окно затухло или ушло в пропуск мыши,
+	# показываем его принудительно: иначе подтверждение никто не увидит, ядро
+	# снимет его по таймауту, и со стороны это выглядит как «окно не появилось,
+	# а файл не изменился» (живая жалоба 05.11.2026).
+	win_visible = true
+	win_alpha = 1.0
+	_apply_window_alpha()
+	_apply_passthrough(true)
 	confirm_panel.visible = true
 	# Показываем окно: вопрос, которого никто не видит, — не подтверждение.
 	_chat_open(false)
+	if DisplayServer.has_method("window_move_to_foreground"):
+		DisplayServer.window_move_to_foreground()
 	confirm_deadline = Time.get_ticks_msec() / 1000.0 + CONFIRM_UI_TIMEOUT
 
 

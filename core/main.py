@@ -276,16 +276,35 @@ def startup_maintenance() -> None:
         _log.info("Удалено старых временных файлов: %d", removed)
 
 
+#: Метки технического вывода инструментов: голосом такое звучит как мусор.
+TECH_LINE_RE = re.compile(
+    r"^\s*(код возврата|ошибки|команда выполнена, вывода нет|команда не успела|"
+    r"вывод слишком большой|stdout|stderr|traceback)\b",
+    re.IGNORECASE,
+)
+#: Блоки кода в тройных кавычках — тоже не для речи.
+CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+
+
 def speech_text(text: str) -> str:
-    """Текст для озвучки: адреса заменяются словами.
+    """Текст для озвучки: адреса и технический вывод инструментов убираются.
 
     Синтез читает «h t t p s двоеточие слэш слэш» — ссылку произносить нельзя,
-    её место в окне диалога.
+    её место в окне диалога. Так же нельзя произносить технический вывод
+    команды: коды возврата, stderr и трейсбеки остаются в журнале и в окне, но
+    не в речи (живая жалоба владельца 05.11.2026).
     """
     if not text:
         return text
-    cleaned = URL_IN_TEXT_RE.sub("ссылка в окне", text)
-    return re.sub(r"\s{2,}", " ", cleaned).strip()
+    cleaned = CODE_FENCE_RE.sub(" ", text)
+    lines = [line for line in cleaned.splitlines() if not TECH_LINE_RE.match(line)]
+    cleaned = "\n".join(lines)
+    cleaned = URL_IN_TEXT_RE.sub("ссылка в окне", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    if not cleaned and text.strip():
+        # Вслух от технического вывода остаётся только короткий итог.
+        return "Готово. Подробности в окне."
+    return cleaned
 
 
 def _clean_field(value, limit: int) -> str:
@@ -917,7 +936,9 @@ class Kara:
             from .tools import REGISTRY
 
             if REGISTRY.get(name) is not None:
-                return self._tools().run(name, args)
+                result = self._tools().run(name, args)
+                self._show_tool_output(name, result)
+                return result
             if name == "read_document":
                 return self._tool_read_document(args)
             if name == "create_document":
@@ -1138,6 +1159,26 @@ class Kara:
         if matches[0].suffix.lower() not in allowed:
             return None, "Это не тот тип файла: нужен %s." % ", ".join(sorted(allowed))
         return matches[0], ""
+
+    #: Инструменты, чей технический вывод стоит показать в окне отдельно от речи.
+    TECH_OUTPUT_TOOLS = ("run_command",)
+
+    def _show_tool_output(self, name: str, result: str) -> None:
+        """Технический вывод инструмента — в окно (и в журнал), но не в речь.
+
+        Голосом Кара говорит только итог; подробности пользователь читает в окне:
+        иначе ответ команды подставляется в реплику и произносится вслух
+        (живая жалоба владельца 05.11.2026).
+        """
+        if name not in self.TECH_OUTPUT_TOOLS:
+            return
+        text = str(result or "").strip()
+        if not text:
+            return
+        limit = 1500
+        if len(text) > limit:
+            text = text[:limit] + "\n… (обрезано)"
+        self._note_to_gui("Вывод команды:\n" + text)
 
     def _note_to_gui(self, text: str) -> None:
         """Сообщение в окно из рабочего потока инструмента."""

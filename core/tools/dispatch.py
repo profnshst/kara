@@ -311,10 +311,18 @@ class Dispatcher:
                 guard = guard_module
             return bool(guard.needs_confirm(command))
         if spec.name == "write_file":
-            # Перезапись существующего файла — разрушительное действие.
-            path = args.get("path")
+            # Перезапись существующего файла — разрушительное действие. Путь
+            # считаем от РАБОЧЕЙ ПАПКИ: относительный путь, проверенный от
+            # каталога процесса, указывал бы не туда, и перезапись прошла бы без
+            # подтверждения (нашла живая проверка 05.11.2026).
+            raw = args.get("path")
+            if not raw:
+                return False
             try:
-                return bool(path) and Path(str(path)).exists()
+                path = Path(str(raw))
+                if not path.is_absolute():
+                    path = Path(str(self.ctx.workdir)) / path
+                return path.exists()
             except OSError:
                 return True
         return bool(spec.requires_confirm)
@@ -324,7 +332,15 @@ class Dispatcher:
             return ""
         who = "пользователь"
         text = _confirm_text(spec, args, self.ctx.extra.get("outside_paths") or [])
-        if not self.ctx.confirm(text, "destructive"):
+        # Запись файла по просьбе самого пользователя подтверждения не требует
+        # (владелец: «не спрашивать, если я сам попросил») — тем же правилом
+        # живут документы и браузер. Выход за рабочую папку и разрушительные
+        # команды спрашиваем всегда.
+        if spec.name == "write_file" and not self.ctx.extra.get("outside_paths"):
+            kind = "file_write"
+        else:
+            kind = "destructive"
+        if not self.ctx.confirm(text, kind):
             raise ToolRefused("Пользователь не подтвердил действие — ничего не сделала.")
         # Кто подтвердил — в журнал: без этого записи не отличать друг от друга.
         self.ctx.confirmed_by = who

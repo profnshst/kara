@@ -493,7 +493,9 @@ class Llm:
         for turn in range(SEARCH_MAX_TURNS + 1):
             kwargs = {"model": ZVENOAI_MODEL, "messages": draft, "stream": False}
             if turn < SEARCH_MAX_TURNS:
-                kwargs["tools"] = TOOLS
+                # Схемы инструментов собираются из реестра: новый инструмент
+                # (или плагин) появляется у модели без правок этого файла.
+                kwargs["tools"] = self._tool_schemas()
             resp = self._client.chat.completions.create(**kwargs)
             msg = resp.choices[0].message
             calls = getattr(msg, "tool_calls", None) or []
@@ -561,7 +563,28 @@ class Llm:
         parts.append(
             "Текущее время: %s, %s." % (now.strftime("%d.%m.%Y %H:%M"), days[now.weekday()])
         )
+        # Инструменты из реестра: список собирается автоматически, поэтому новый
+        # инструмент (или плагин) появляется в промпте сам, без правок текста.
+        tools_text = self._tools_text()
+        if tools_text:
+            parts.append("## Инструменты, которые у тебя есть\n" + tools_text)
         return "\n\n".join(parts)
+
+    def _tools_text(self) -> str:
+        """Короткий список инструментов из реестра для промпта."""
+        try:
+            from .tools import REGISTRY
+
+            if not REGISTRY.names():
+                return ""
+            return (
+                REGISTRY.summary()
+                + "\n\nДоступ к командам и файлам ограничен режимом, который выбирает "
+                "пользователь (трей → Доступ Кары). Разрушительные действия всегда "
+                "требуют подтверждения — это не обсуждается."
+            )
+        except Exception:  # noqa: BLE001
+            return ""
 
     def _capabilities_text(self) -> str:
         try:
@@ -601,11 +624,34 @@ class Llm:
             if self.show_tool is None:
                 return "Показ сейчас недоступен."
             return self.show_tool(self._call_args(call))
-        if name in DELEGATED_TOOLS:
+        if name in DELEGATED_TOOLS or self._in_registry(name):
             if self.tool_handler is None:
                 return "Эта возможность сейчас недоступна."
             return self.tool_handler(name, self._call_args(call))
         return "Неизвестный инструмент."
+
+    def _in_registry(self, name: str) -> bool:
+        """Зарегистрирован ли инструмент в общем реестре (команды, файлы, плагины)."""
+        try:
+            from .tools import REGISTRY
+
+            return REGISTRY.get(name) is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _tool_schemas(self) -> list:
+        """Схемы для модели: встроенные плюс всё, что зарегистрировано в реестре."""
+        schemas = list(TOOLS)
+        try:
+            from .tools import REGISTRY
+
+            known = {item["function"]["name"] for item in schemas}
+            for spec in REGISTRY.schemas():
+                if spec["function"]["name"] not in known:
+                    schemas.append(spec)
+        except Exception as e:  # noqa: BLE001 — прежние инструменты работают и так
+            _log.debug("Реестр инструментов недоступен: %s", e.__class__.__name__)
+        return schemas
 
     def _call_args(self, call) -> dict:
         try:

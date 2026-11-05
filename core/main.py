@@ -325,6 +325,17 @@ class Kara:
         self._user_asked = False
         #: Предупредили ли, что говорим запасным голосом Windows.
         self._told_about_fallback = False
+        #: Аварийный стоп: True — инструменты не выполняются до снятия.
+        self._tools_stopped = False
+        #: Текущий процесс инструмента (для аварийного стопа) и диспетчер.
+        self._tool_process = None
+        self._dispatcher = None
+        try:
+            from .tools import register_builtin
+
+            register_builtin()
+        except Exception as e:  # noqa: BLE001 — без реестра Кара всё равно работает
+            _log.warning("Реестр инструментов не поднялся: %s", e.__class__.__name__)
         self.pending_shot = None
         self._serve = None
         self._loop = None
@@ -602,6 +613,16 @@ class Kara:
         """
         loop = asyncio.get_running_loop()
         self._user_asked = True
+        # Ход начался: счётчики шагов инструментов — с нуля, режим и рабочая папка
+        # берутся из настроек заново (пользователь мог переключить доступ в трее).
+        try:
+            dispatcher = self._tools()
+            dispatcher.start_turn()
+            dispatcher.ctx.mode = self._access_mode()
+            dispatcher.ctx.workdir = self._workdir()
+            dispatcher.ctx.user_asked = True
+        except Exception as e:  # noqa: BLE001 — инструменты не важнее ответа
+            _log.debug("Диспетчер инструментов недоступен: %s", e.__class__.__name__)
         try:
             future = loop.run_in_executor(None, self.llm.ask, *args)
             try:
@@ -745,6 +766,12 @@ class Kara:
             await self.bridge.send({"type": "settings", "settings": self.settings})
         elif kind == "confirm_result":
             self._resolve_confirm(payload)
+        elif kind == "emergency_stop":
+            # Двойной Esc в окне: глушим выполнение немедленно.
+            await self.do_emergency_stop()
+        elif kind == "clear_stop":
+            self.clear_emergency_stop()
+            await self._send({"type": "chat_note", "text": "Продолжаю — стоп снят."})
         elif kind == "chat_clipboard_paste":
             loop = asyncio.get_running_loop()
 
@@ -881,11 +908,15 @@ class Kara:
     def run_tool(self, name: str, args: dict) -> str:
         """Выполняет инструмент, названный моделью (вызывается из рабочего потока).
 
-        Возвращаем строку: она уходит модели как результат инструмента. Любая
-        ошибка превращается в понятную фразу, а не в исключение — иначе один
-        сбойный вызов ломает весь ход.
+        Сначала пробуем РЕЕСТР (новые инструменты: команды, файлы, фоновые задачи —
+        они проходят через диспетчер с режимами, лимитами и подтверждениями), затем
+        прежние инструменты ядра. Возвращаем строку: она уходит модели как результат.
         """
         try:
+            from .tools import REGISTRY
+
+            if REGISTRY.get(name) is not None:
+                return self._tools().run(name, args)
             if name == "read_document":
                 return self._tool_read_document(args)
             if name == "create_document":
@@ -1145,6 +1176,105 @@ class Kara:
                 fh.write(line + "\n")
         except Exception as e:  # noqa: BLE001 — журнал не важнее самого действия
             _log.debug("Журнал проблем недоступен: %s", e.__class__.__name__)
+
+    # --- инструменты: доступ, диспетчер, аварийный стоп ----------------------
+
+    def _access_mode(self) -> str:
+        """Текущий режим доступа. Меняет ТОЛЬКО пользователь (трей/настройки)."""
+        from .tools import MODE_ORDER, MODE_SANDBOX
+        from .tools.registry import MODE_TITLES
+
+        mode = str(self.settings.get("access_mode") or MODE_SANDBOX).strip().lower()
+        if mode not in MODE_ORDER:
+            _log.warning("Неизвестный режим доступа %r — беру режим песочницы", mode)
+            self.settings["access_mode"] = MODE_SANDBOX
+            return MODE_SANDBOX
+        return mode
+
+    def _workdir(self) -> Path:
+        """Рабочая папка: своя папка Кары, если пользователь не выбрал другую."""
+        raw = str(self.settings.get("workdir") or "").strip()
+        directory = Path(raw) if raw else self._save_dir()
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            _log.warning("Рабочая папка недоступна (%s) — беру папку Кары", e.__class__.__name__)
+            directory = self._save_dir()
+        return directory
+
+    def _tools(self):
+        """Диспетчер инструментов: создаётся один раз и живёт до перезапуска."""
+        dispatcher = getattr(self, "_dispatcher", None)
+        if dispatcher is not None:
+            return dispatcher
+        from .tools.dispatch import Dispatcher, ToolContext
+
+        self._dispatcher = Dispatcher(
+            ToolContext(
+                workdir=self._workdir(),
+                mode=self._access_mode(),
+                confirm=self.request_confirm,
+                user_asked=getattr(self, "_user_asked", False),
+                cancelled=lambda: self._tools_stopped,
+                register_process=self._register_tool_process,
+                unregister_process=self._unregister_tool_process,
+                extra={},
+            )
+        )
+        return self._dispatcher
+
+    def _register_tool_process(self, proc) -> None:
+        self._tool_process = proc
+
+    def _unregister_tool_process(self, proc) -> None:
+        if getattr(self, "_tool_process", None) is proc:
+            self._tool_process = None
+
+    def emergency_stop(self, reason: str = "пользователь") -> None:
+        """Аварийный стоп: немедленно прекращает выполнение инструментов."""
+        self._tools_stopped = True
+        dispatcher = getattr(self, "_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.stop(reason)
+        proc = getattr(self, "_tool_process", None)
+        if proc is not None:
+            try:
+                from .tools.dispatch import _kill_tree
+
+                _kill_tree(proc)
+            except Exception:  # noqa: BLE001
+                pass
+        _log.warning("Аварийный стоп Кары (%s)", reason)
+        self.note_problem("Аварийный стоп: выполнение инструментов прекращено")
+
+    def clear_emergency_stop(self) -> None:
+        """Снимает аварийный стоп, когда пользователь снова разрешил работу."""
+        self._tools_stopped = False
+        dispatcher = getattr(self, "_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.resume()
+
+    async def do_emergency_stop(self) -> None:
+        """Стоп по просьбе окна (двойной Esc) или трея: глушим и отвечаем."""
+        self.emergency_stop("пользователь")
+        await self._send({"type": "chat_note", "text": "Стоп! Выполнение прекращено."})
+        await self._idle()
+
+    def show_journal(self) -> None:
+        """Отдаёт в окно читаемый журнал действий (пункт трея)."""
+        try:
+            from . import tools as tools_package  # noqa: F401
+            from .tools import journal as journal_module
+
+            text = journal_module.describe(40)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Журнал недоступен: %s", e.__class__.__name__)
+            text = "Журнал пока недоступен."
+        self._note_to_gui("Журнал действий: см. окно чата")
+        asyncio.run_coroutine_threadsafe(
+            self.bridge.send({"type": "chat_show", "title": "Журнал действий Кары", "text": text, "links": []}),
+            self._loop,
+        )
 
     def _tool_read_document(self, args: dict) -> str:
         docs_mod = self._docs_module()

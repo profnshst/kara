@@ -440,10 +440,66 @@ def start_tray(kara, loop) -> None:
 
         asyncio.run_coroutine_threadsafe(show(), loop)
 
+    def do_emergency_stop(icon, item) -> None:
+        """Аварийный стоп: глушит выполнение инструментов немедленно."""
+        asyncio.run_coroutine_threadsafe(kara.do_emergency_stop(), loop)
+
+    def set_access_mode(mode: str):
+        """Переключение доступа — ТОЛЬКО отсюда (или из настроек), не моделью."""
+
+        def handler(icon, item) -> None:
+            from .tools.registry import MODE_TITLES
+
+            kara.settings["access_mode"] = mode
+            try:
+                from .config import save_settings
+
+                save_settings(kara.settings)
+            except Exception as e:  # noqa: BLE001
+                _log.warning("Не удалось сохранить режим доступа: %s", e.__class__.__name__)
+            title = MODE_TITLES.get(mode, mode)
+            _log.info("Режим доступа Кары: %s", title)
+
+            async def tell() -> None:
+                await kara.bridge.send(
+                    {"type": "chat_note", "text": "Доступ изменён: %s." % title}
+                )
+
+            asyncio.run_coroutine_threadsafe(tell(), loop)
+
+        return handler
+
+    def do_show_journal(icon, item) -> None:
+        kara.show_journal()
+
+    from .tools.registry import MODE_READ, MODE_SANDBOX, MODE_WORKDIR
+
     menu = pystray.Menu(
         pystray.MenuItem("Показать", lambda icon, item: send("show")),
         pystray.MenuItem("Скрыть", lambda icon, item: send("hide")),
         pystray.MenuItem("Диалог с Карой…", lambda icon, item: send("chat_open")),
+        pystray.MenuItem("Стоп!", do_emergency_stop),
+        pystray.MenuItem(
+            "Доступ Кары",
+            pystray.Menu(
+                pystray.MenuItem(
+                    "Только чтение",
+                    set_access_mode(MODE_READ),
+                    checked=lambda item: str(kara.settings.get("access_mode")) == MODE_READ,
+                ),
+                pystray.MenuItem(
+                    "Запись в рабочей папке",
+                    set_access_mode(MODE_SANDBOX),
+                    checked=lambda item: str(kara.settings.get("access_mode")) == MODE_SANDBOX,
+                ),
+                pystray.MenuItem(
+                    "Полный доступ в рабочей папке",
+                    set_access_mode(MODE_WORKDIR),
+                    checked=lambda item: str(kara.settings.get("access_mode")) == MODE_WORKDIR,
+                ),
+            ),
+        ),
+        pystray.MenuItem("Журнал действий…", do_show_journal),
         pystray.MenuItem("Очистить историю", do_clear_history),
         pystray.MenuItem("Что Кара помнит…", do_show_memory),
         pystray.MenuItem("Журнал проблем…", do_show_problems),

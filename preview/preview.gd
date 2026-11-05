@@ -30,6 +30,8 @@ const CONFIRM_UI_TIMEOUT := 65.0
 const BRIDGE_TIMEOUT_S := 25.0
 const SLEEP_POLL_S := 0.25
 const QUIT_CONFIRM_MS := 3000
+#: Быстрый двойной Esc — аварийный стоп (глушит выполнение инструментов, не выход).
+const STOP_CONFIRM_MS := 600
 const BACKOFF_STEPS: Array[float] = [1.0, 2.0, 4.0, 8.0, 30.0]
 #: Отступ области окна вокруг отрисованной фигуры (пиксели).
 const CONTENT_MARGIN := 12.0
@@ -339,6 +341,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				KEY_ESCAPE:
 					if chat_win != null and chat_win.visible:
 						_chat_hide()
+					elif quit_armed_ms > 0 and Time.get_ticks_msec() - quit_armed_ms <= STOP_CONFIRM_MS:
+						# Быстрый двойной Esc — АВАРИЙНЫЙ СТОП: глушим выполнение
+						# инструментов и не выходим (выход — вторым Esc помедленнее
+						# или через трей).
+						quit_armed_ms = 0
+						_request_emergency_stop()
 					elif quit_armed_ms > 0 and Time.get_ticks_msec() - quit_armed_ms <= QUIT_CONFIRM_MS:
 						get_tree().quit()
 					else:
@@ -348,7 +356,7 @@ func _unhandled_input(event: InputEvent) -> void:
 						hint_shown = true
 						passthrough_dirty = true
 						_update_hint()
-						push_warning("[ui] Esc — нажми ещё раз в течение 3 с, чтобы выйти")
+						push_warning("[ui] Esc: ещё раз быстро — стоп, ещё раз в течение 3 с — выход")
 	elif event is InputEventMouseButton and drag_mode:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_LEFT:
@@ -1720,6 +1728,14 @@ func _chat_paste_result(msg: Dictionary) -> void:
 		var t := str(msg.get("text", ""))
 		if not t.is_empty():
 			chat_input.insert_text_at_caret(t)
+
+func _request_emergency_stop() -> void:
+	# Аварийный стоп: говорим ядру прекратить выполнение немедленно.
+	if ws != null and ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		ws.send_text(JSON.stringify({"type": "emergency_stop"}))
+	_chat_open(false)
+	_chat_append("[b][color=#ff9e4a]Стоп![/color][/b] просила прекратить выполнение")
+
 
 func _chat_open(grab_focus: bool) -> void:
 	if chat_win == null:

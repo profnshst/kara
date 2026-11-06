@@ -10,6 +10,13 @@ edge-tts==7.3.1
 sounddevice==0.5.6
 soundfile==0.14.0
 
+# --- распознавание говорящего (core/voice_id.py, core/voice_engine_onnx.py) ---
+# Модель SpeechBrain ECAPA экспортируется в ONNX один раз на машине сборки
+# (scripts/export_voice_model.py), поэтому в работе нужен только onnxruntime:
+# PyTorch в поставку не тащим — он весит сотни мегабайт, а сам файл модели
+# (voice/ecapa.onnx) в репозитории не хранится, его кладёт в стенд build.ps1.
+onnxruntime==1.31.1
+
 # --- сеть и модель ---
 websockets==17.4
 openai==3.41.0

@@ -18,7 +18,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _kara_testbase  # noqa: E402
 
 ROOT = _kara_testbase.PROJECT_ROOT
-SKIP_PARTS = (".venv", ".godot", "installer\\stage", "installer/stage", "dist", "install")
+SKIP_PARTS = (
+    ".venv",
+    # Окружение экспорта голосовой модели (torch + speechbrain): инструмент
+    # сборочной машины, внутрь попадают чужие .ps1 из пакетов — проверять их BOM
+    # смысла нет (каталог в .gitignore).
+    ".build-voice",
+    ".godot",
+    "installer\\stage",
+    "installer/stage",
+    "dist",
+    "install",
+)
 
 
 def project_ps1() -> list:

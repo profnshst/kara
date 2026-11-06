@@ -91,6 +91,20 @@ class Registry:
     def get(self, name: str) -> Optional[ToolSpec]:
         return self._items.get(name)
 
+    def has(self, name: str) -> bool:
+        """Есть ли такой инструмент (проверка без исключения)."""
+        return name in self._items
+
+    def unregister(self, name: str) -> bool:
+        """Снимает инструмент с регистрации; True — если он там был.
+
+        Нужен загрузчику плагинов для отката: если плагин упал на середине,
+        его частичные регистрации не должны остаться в реестре.
+        """
+        if self._frozen:
+            raise ToolError("Реестр инструментов уже заморожен (идёт работа)")
+        return self._items.pop(name, None) is not None
+
     def names(self) -> List[str]:
         return sorted(self._items)
 

@@ -21,6 +21,19 @@ installer/stage/
 __pycache__/
 *.pyc
 *.pyo
+# Окружение экспорта голосовой модели (torch + speechbrain, сотни мегабайт):
+# нужно только машине сборки, в репозиторий не попадает.
+.build-voice/
+
+# --- распознавание говорящего ---
+# Модель ECAPA (ONNX) в git не хранится: её собирает scripts/export_voice_model.py
+# и получает scripts/fetch_voice_model.py. Манифест voice/model.json с
+# закреплённым SHA256 — наоборот, коммитится.
+voice/*.onnx
+voice/*.onnx.part
+voice/*.onnx.sha256
+# Черновые речевые образцы для замеров движка (генерируются заново).
+.voice-samples/
 
 # --- логи ---
 *.log

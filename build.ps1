@@ -14,7 +14,11 @@ param(
   [switch]$RefreshPython,
   # CUDA-библиотеки для ускорения распознавания на NVIDIA (~2 ГБ). По умолчанию
   # их нет: на машинах без NVIDIA это мёртвый груз, а ctranslate2 откатывается на CPU.
-  [switch]$WithCuda
+  [switch]$WithCuda,
+  # Требовать модель распознавания говорящего. По умолчанию её отсутствие — только
+  # предупреждение: голос это необязательная надстройка, без модели Кара тихо
+  # работает как раньше. Для релиза с голосом собирайте с -RequireVoiceModel.
+  [switch]$RequireVoiceModel
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,6 +82,30 @@ Copy-Item (Join-Path $root '.env.example') $stage -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'scripts') | Out-Null
 Copy-Item (Join-Path $root 'installer\app_scripts\*') (Join-Path $stage 'scripts') -Recurse -Force
 
+# --- модель распознавания говорящего (ONNX, без PyTorch) ---
+# Голос — необязательная надстройка: SpeechBrain-модель ECAPA лежит в поставке
+# одним ONNX-файлом (сетевых вызовов в работе нет вообще). Если файла нет, Кара
+# просто работает как раньше: core/voice_id.py сам сообщает «модуль не готов».
+# Файл тянется скриптом scripts\fetch_voice_model.py и в git не коммитится.
+Step "Модель распознавания говорящего"
+$voiceSrc = Join-Path $root 'voice'
+$voiceDst = Join-Path $stage 'voice'
+New-Item -ItemType Directory -Force -Path $voiceDst | Out-Null
+$voiceModel = Join-Path $voiceSrc 'ecapa.onnx'
+if (Test-Path -LiteralPath $voiceModel) {
+  Copy-Item -LiteralPath $voiceModel -Destination $voiceDst -Force
+  foreach ($side in 'ecapa.onnx.sha256', 'model.json') {
+    $from = Join-Path $voiceSrc $side
+    if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination $voiceDst -Force }
+  }
+  $modelMb = (Get-Item -LiteralPath $voiceModel).Length / 1MB
+  Write-Host ("Модель голоса в стенде: ecapa.onnx, {0:N1} МБ" -f $modelMb) -ForegroundColor Green
+} elseif ($RequireVoiceModel) {
+  throw "Нет модели распознавания говорящего: $voiceModel. Получите её командой: .venv\Scripts\python.exe scripts\fetch_voice_model.py --out voice\ecapa.onnx"
+} else {
+  Write-Warning "Модели распознавания говорящего нет — поставка выйдет без него (модуль тихо выключится)"
+}
+
 # --- Godot-экспорт ---
 if (-not $SkipExport) {
   Step "Экспорт Godot в стенд ($Godot)"
@@ -113,8 +141,16 @@ if ($RefreshPython) {
     if ($LASTEXITCODE -ne 0) { throw 'pip install CUDA-библиотек не удался' }
   }
 }
-& $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice, docx, openpyxl, pypdf; print('зависимости ок')"
+& $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice, docx, openpyxl, pypdf, onnxruntime, numpy, soundfile; print('зависимости ок')"
 if ($LASTEXITCODE -ne 0) { throw 'В комплектном Python не хватает зависимостей (запустите build.ps1 -RefreshPython)' }
+# Модель голоса — отдельная проверка: файл может отсутствовать (тогда модуль
+# распознавания говорящего просто выключен), но если он есть, движок обязан
+# импортироваться комплектным Python.
+$stageModel = Join-Path $stage 'voice\ecapa.onnx'
+if (Test-Path -LiteralPath $stageModel) {
+  & $py -c "import sys; sys.path.insert(0, r'$stage'); from core import voice_engine_onnx as e; ep = e.find_model(); assert ep is not None, 'модель не найдена движком'; print('движок голоса видит модель:', ep.name)"
+  if ($LASTEXITCODE -ne 0) { throw 'Комплектный Python не видит модель распознавания говорящего' }
+}
 
 # Байткод, снятый при сборке, помнит пути сборочной машины (co_filename в .pyc) —
 # в поставке ему делать нечего: получатель увидел бы в ней F:\Кара\.venv\...

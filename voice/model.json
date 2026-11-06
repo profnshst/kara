@@ -1,0 +1,10 @@
+{
+  "file": "ecapa.onnx",
+  "sha256": "8121AD10EB07EC2738AB13881026FE46DCEFFD6CA73FFCF9A7B278E3594E2A23",
+  "size": 84021570,
+  "window_seconds": 5.0,
+  "sample_rate": 16000,
+  "source": "speechbrain/spkrec-ecapa-voxceleb",
+  "url": "",
+  "note": "Модель собрана скриптом scripts/export_voice_model.py (SpeechBrain ECAPA → ONNX). Файл в git не хранится; url можно заполнить, если модель выложена наружу."
+}

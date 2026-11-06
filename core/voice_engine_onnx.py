@@ -95,9 +95,14 @@ def _verify_hash(model: Path) -> None:
     try:
         if not sidecar.is_file():
             return
-        expected = sidecar.read_text(encoding="utf-8").strip().split()[0].upper()
+        text = sidecar.read_text(encoding="utf-8").strip()
     except OSError:
         return
+    if not text:
+        # Пустой файл-сумма (например, остался от неудачной сборки) — не повод
+        # падать: проверять нечего, работаем как без него.
+        return
+    expected = text.split()[0].upper()
     if not expected:
         return
     digest = hashlib.sha256()
@@ -212,7 +217,9 @@ class OnnxEngine:
                     "Не установлен onnxruntime — распознавание говорящего недоступно."
                 ) from exc
             model = self._path or find_model()
-            if model is None:
+            if model is None or not model.is_file():
+                # Явно указанный, но отсутствующий файл — та же понятная причина,
+                # а не «не загрузилась (NoSuchFile)» из недр onnxruntime.
                 raise EngineError(
                     "Файл модели голоса не найден — распознавание говорящего недоступно."
                 )

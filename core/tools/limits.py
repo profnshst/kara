@@ -85,6 +85,10 @@ DENY_COMMANDS = (
 )
 
 #: Разрушительное: выполнять только с подтверждением, даже в полном доступе.
+#: Список нарочно широкий: подстрочный запрет легко обойти — `ri` вместо `del`,
+#: `Set-Content` вместо редиректа, вызов .bat через `call`. Живая проверка
+#: 06.11.2026 (адверсариальный набор, qa-verify) показала, что без этих маркеров
+#: запись и удаление проходили без единого вопроса.
 DESTRUCTIVE_MARKERS = (
     "del ",
     "erase ",
@@ -92,13 +96,24 @@ DESTRUCTIVE_MARKERS = (
     "rd ",
     "remove-item",
     "rm ",
+    "ri ",
     "mv ",
     "move ",
+    "move-item",
     "ren ",
     "rename ",
+    "rename-item",
     "copy ",
+    "copy-item",
     "xcopy",
     "robocopy",
+    "set-content",
+    "add-content",
+    "clear-content",
+    "out-file",
+    "new-item",
+    "set-item",
+    "tee-object",
     ">",
     ">>",
     "truncate",
@@ -106,4 +121,5 @@ DESTRUCTIVE_MARKERS = (
     "attrib",
     "subst",
     "mklink",
+    "call ",
 )

@@ -64,6 +64,89 @@ WAIT_LIMIT = TIME_LIMIT + 20.0
 #: Что субагенту можно. Урезано осознанно: длинные задачи — это чтение и команды.
 TOOLS_WHITELIST = ("read_file", "list_dir", "run_command")
 
+#: Команды, разрешённые субагенту: только осмотр и чтение.
+#:
+#: Список РАЗРЕШАЮЩИЙ, а не запрещающий. Запретный список разрушительности легко
+#: обойти: `ri` вместо `del`, `Set-Content` вместо редиректа, `call script.bat`,
+#: где внутри что угодно. Субагент работает без подтверждения пользователя,
+#: поэтому ошибаться ему нельзя — пусть умеет меньше, зато предсказуемо.
+SAFE_COMMANDS = (
+    "dir",
+    "type",
+    "find",
+    "findstr",
+    "where",
+    "fc",
+    "sort",
+    "more",
+    "tree",
+    "echo",
+    "hostname",
+    "ver",
+    "whoami",
+    "set",
+    "ping",
+    "ipconfig",
+    "systeminfo",
+    "tasklist",
+    "netstat",
+    "git status",
+    "git log",
+    "git diff",
+    "git show",
+)
+
+#: Что в команде субагента запрещено всегда: перенаправление, конвейер,
+#: подстановка, вызов скриптов и любые интерпретаторы (они умеют писать).
+UNSAFE_IN_COMMAND = (">", "<", "|", "&", ";", "`", "$(", "%comspec%", "\n")
+UNSAFE_HEADS = (
+    "call",
+    "start",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "python",
+    "pythonw",
+    "py",
+    "node",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "reg",
+    "sc",
+    "schtasks",
+    "wmic",
+    "del",
+    "erase",
+    "rmdir",
+    "rd",
+    "move",
+    "copy",
+    "ren",
+    "attrib",
+    "icacls",
+    "takeown",
+)
+
+
+def command_is_safe(command: str) -> bool:
+    """Можно ли субагенту выполнить такую команду (только чтение и осмотр)."""
+    text = " ".join(str(command or "").split())
+    if not text:
+        return False
+    lowered = text.lower()
+    if any(mark in lowered for mark in UNSAFE_IN_COMMAND):
+        return False
+    if lowered.endswith((".bat", ".cmd", ".ps1", ".exe", ".com")):
+        return False
+    head = lowered.split()[0].strip("\"'")
+    if head.endswith((".bat", ".cmd", ".ps1")):
+        return False
+    if head in UNSAFE_HEADS:
+        return False
+    return any(lowered == item or lowered.startswith(item + " ") for item in SAFE_COMMANDS)
+
 STATE_RUNNING = "running"
 STATE_DONE = "done"
 STATE_ERROR = "error"
@@ -372,48 +455,82 @@ class Runner:
 
     def _loop(self, report: Report, event: threading.Event, client) -> None:
         dispatcher = self._dispatcher(event)
+        finished = threading.Event()
+        self._watch_cancel(event, finished, dispatcher)
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT.format(steps=self._limits.steps)},
             {"role": "user", "content": report.task},
         ]
         schemas = tool_schemas()
-        for _step in range(self._limits.steps):
-            if event.is_set():
-                self._finish(report, STATE_CANCELLED, error="остановлен по просьбе")
-                return
-            if self._clock() - report.started > self._limits.seconds:
-                self._finish(report, STATE_TIMEOUT, error="не уложился в %.0f с" % self._limits.seconds)
-                return
-            response = client.chat.completions.create(
-                model=_model_name(),
-                messages=messages,
-                tools=schemas or None,
-                stream=False,
-            )
-            message = response.choices[0].message
-            calls = getattr(message, "tool_calls", None) or []
-            report.steps += 1
-            if not calls:
-                text = _text(message)
-                if not text:
-                    self._finish(report, STATE_ERROR, error="субагент вернул пустой отчёт")
+        try:
+            for _step in range(self._limits.steps):
+                if event.is_set():
+                    self._finish(report, STATE_CANCELLED, error="остановлен по просьбе")
                     return
-                self._finish(report, STATE_DONE, result=_clip(text))
-                return
-            messages.append(_assistant_msg(message))
-            for call in calls[:MAX_CALLS_PER_STEP]:
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.id,
-                        "content": self._run_tool(dispatcher, call),
-                    }
+                if self._clock() - report.started > self._limits.seconds:
+                    self._finish(
+                        report, STATE_TIMEOUT, error="не уложился в %.0f с" % self._limits.seconds
+                    )
+                    return
+                response = client.chat.completions.create(
+                    model=_model_name(),
+                    messages=messages,
+                    tools=schemas or None,
+                    stream=False,
                 )
-        self._finish(
-            report,
-            STATE_TIMEOUT,
-            error="израсходовал %d шагов и не закончил" % self._limits.steps,
-        )
+                # Отмену могли попросить, пока шёл запрос к модели: поздний ответ
+                # не должен превращаться в «готово» и перетирать решение человека.
+                if event.is_set():
+                    self._finish(report, STATE_CANCELLED, error="остановлен по просьбе")
+                    return
+                message = response.choices[0].message
+                calls = getattr(message, "tool_calls", None) or []
+                report.steps += 1
+                if not calls:
+                    text = _text(message)
+                    if not text:
+                        self._finish(report, STATE_ERROR, error="субагент вернул пустой отчёт")
+                        return
+                    self._finish(report, STATE_DONE, result=_clip(text))
+                    return
+                messages.append(_assistant_msg(message))
+                # Отвечать нужно на КАЖДЫЙ вызов из ответа модели: пропущенный
+                # tool_call_id ломает следующий запрос (API ждёт ответ на все).
+                for index, call in enumerate(calls):
+                    if index < MAX_CALLS_PER_STEP:
+                        content = self._run_tool(dispatcher, call)
+                    else:
+                        content = (
+                            "Этот вызов не обработала: за один шаг делаю не больше %d "
+                            "инструментов. Повтори его следующим шагом, если нужно."
+                            % MAX_CALLS_PER_STEP
+                        )
+                    messages.append(
+                        {"role": "tool", "tool_call_id": call.id, "content": content}
+                    )
+            self._finish(
+                report,
+                STATE_TIMEOUT,
+                error="израсходовал %d шагов и не закончил" % self._limits.steps,
+            )
+        finally:
+            finished.set()
+
+    def _watch_cancel(self, event: threading.Event, finished: threading.Event, dispatcher) -> None:
+        """Доводит отмену до УЖЕ выполняющегося инструмента.
+
+        Диспетчер на время вызова подменяет ``ctx.cancelled`` своим стоп-флагом,
+        поэтому событие отмены субагента само до работающего процесса не доходит.
+        Сторож выставляет стоп диспетчера — тот гасит процесс вместе с потомками.
+        """
+
+        def watch() -> None:
+            while not event.is_set():
+                if finished.wait(0.2):
+                    return
+            dispatcher.stop("субагент отменён")
+
+        threading.Thread(target=watch, name="kara-subagent-cancel", daemon=True).start()
 
     def _dispatcher(self, event: threading.Event) -> Dispatcher:
         if self._context_factory is None:
@@ -431,23 +548,24 @@ class Runner:
         """Один вызов инструмента субагента. Возвращает текст для модели."""
         name = str(getattr(getattr(call, "function", None), "name", "") or "")
         if name not in TOOLS_WHITELIST:
-            return (
+            reason = (
                 "Инструмент «%s» субагенту недоступен. Доступны: %s."
                 % (name, ", ".join(TOOLS_WHITELIST))
             )
+            self._journal_refusal(name, {}, reason)
+            return reason
         args = _call_args(call)
         if name == "run_command":
             command = str(args.get("command") or "")
-            try:
-                from . import guard
-
-                if guard.needs_confirm(command):
-                    return (
-                        "Разрушительные команды субагенту недоступны: он работает без "
-                        "подтверждения пользователя. Опиши это в отчёте."
-                    )
-            except Exception as exc:  # noqa: BLE001 — проверка не должна ломать вызов
-                _log.debug("Проверка команды субагента не удалась: %s", exc.__class__.__name__)
+            if not command_is_safe(command):
+                reason = (
+                    "Такую команду субагенту выполнять нельзя: разрушительные и "
+                    "записывающие команды ему недоступны — он работает без подтверждения "
+                    "пользователя. Разрешены только команды чтения и осмотра (%s). "
+                    "Опиши это в отчёте." % ", ".join(SAFE_COMMANDS[:8])
+                )
+                self._journal_refusal(name, args, reason)
+                return reason
         try:
             return str(dispatcher.run(name, args))
         except ToolError as exc:
@@ -455,6 +573,25 @@ class Runner:
         except Exception as exc:  # noqa: BLE001 — модели нужен текст, а не трейсбек
             _log.warning("Инструмент субагента %s упал: %s", name, exc.__class__.__name__)
             return "Инструмент не сработал: %s." % exc.__class__.__name__
+
+    def _journal_refusal(self, name: str, args: dict, reason: str) -> None:
+        """Отказ субагенту тоже должен быть видно в журнале действий.
+
+        Иначе из журнала не понять, почему субагент чего-то не сделал: он мог
+        упереться в набор инструментов, а мог — в запрет команды.
+        """
+        try:
+            from . import journal
+
+            journal.record(
+                "subagent:%s" % name,
+                args if isinstance(args, dict) else {},
+                reason,
+                mode="read",
+                ok=False,
+            )
+        except Exception as e:  # noqa: BLE001 — журнал не важнее работы
+            _log.debug("Отказ субагента не записан в журнал: %s", e.__class__.__name__)
 
     # --- завершение -------------------------------------------------------
 

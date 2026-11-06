@@ -248,7 +248,22 @@ class Dispatcher:
         return guard
 
     def _forbidden(self, raw: str) -> bool:
-        """Пути, которые не открывает даже разрешение пользователя."""
+        """Пути, которые не открывает даже разрешение пользователя.
+
+        Кроме системных мест и служебных имён устройств здесь каталог профилей
+        голоса: биометрия закрыта так же жёстко, и подтверждение её не открывает.
+        Без этой проверки guard отказывал, а диспетчер считал отказ «просто
+        выходом из папки» — и после «разрешить» отдавал профиль модели (нашла
+        qa-verify, 06.11.2026).
+        """
+        guard = self._guard()
+        checker = getattr(guard, "is_forbidden_path", None)
+        if callable(checker):
+            try:
+                if checker(raw):
+                    return True
+            except Exception as e:  # noqa: BLE001 — отказ важнее диагностики
+                _log.debug("Проверка запрещённого пути не удалась: %s", e.__class__.__name__)
         text = str(raw).lower().replace("/", "\\")
         markers = ("\\windows", "\\program files", "\\programdata", "\\\\.\\", "\\system volume")
         if any(marker in text for marker in markers):

@@ -262,12 +262,30 @@ def run_command(args: dict, ctx: ToolContext) -> str:
     return "\n".join(parts)
 
 
+def resolve_in_workdir(raw, ctx) -> Path:
+    """Путь считается от рабочей папки Кары, а не от каталога запуска программы.
+
+    Диспетчер и так переводит переданные пути в абсолютные (через guard), но когда
+    аргумент не указан вовсе — а для ``list_dir`` это частый случай, — обработчик
+    раньше брал «.», то есть КАТАЛОГ ЗАПУСКА. У установленной Кары это папка
+    программы (core, preview, python, unins000.exe), поэтому «покажи список файлов
+    в рабочей папке» показывал файлы программы. Живая проверка 06.11.2026: субагент
+    заметил расхождение между list_dir и dir и не поверил инструменту.
+    """
+    base = Path(str(ctx.workdir))
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return base
+    candidate = Path(text)
+    return candidate if candidate.is_absolute() else base / candidate
+
+
 def read_file(args: dict, ctx: ToolContext) -> str:
     """Читает текстовый файл (частично, если большой)."""
     raw = str(args.get("path") or "").strip()
     if not raw:
         raise ToolError("Не указан путь к файлу.")
-    path = Path(raw)
+    path = resolve_in_workdir(raw, ctx)
     if path.is_dir():
         return list_dir({"path": raw}, ctx)
     try:
@@ -300,7 +318,7 @@ def write_file(args: dict, ctx: ToolContext) -> str:
         raise ToolError(
             "Текст больше %d КБ — столько за раз не пишу." % (limits.WRITE_MAX_BYTES // 1024)
         )
-    path = Path(raw)
+    path = resolve_in_workdir(raw, ctx)
     backup = None
     journal = _journal()
     if journal is not None and path.exists():
@@ -325,9 +343,13 @@ def write_file(args: dict, ctx: ToolContext) -> str:
 
 
 def list_dir(args: dict, ctx: ToolContext) -> str:
-    """Показывает содержимое папки — чтобы Кара понимала, что рядом."""
-    raw = str(args.get("path") or ".").strip() or "."
-    path = Path(raw)
+    """Показывает содержимое папки — чтобы Кара понимала, что рядом.
+
+    Без аргумента показывает РАБОЧУЮ папку Кары (см. ``resolve_in_workdir``): для
+    пользователя «покажи файлы» означает его рабочую папку, а не каталог, из
+    которого запущена программа.
+    """
+    path = resolve_in_workdir(args.get("path"), ctx)
     if not path.is_dir():
         raise ToolError("Это не папка: %s" % path)
     try:

@@ -140,6 +140,27 @@ def _is_biometry_path(path: Path) -> bool:
     return _is_inside(path, root)
 
 
+def is_forbidden_path(raw) -> bool:
+    """Путь, который не открывает даже разрешение пользователя.
+
+    Системные места Windows и каталог профилей голоса (биометрия). Нужен тем, кто
+    разбирает отказ guard сам: диспетчер иначе считал любую жалобу guard просто
+    выходом из рабочей папки — и после подтверждения открывал то, что закрыто
+    навсегда. Именно так утекал профиль голоса (нашла qa-verify, 06.11.2026).
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    try:
+        candidate = Path(os.path.expandvars(text))
+        if not candidate.is_absolute():
+            return False
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return _is_system_path(resolved) or _is_biometry_path(resolved)
+
+
 def _reserved_name(raw: str) -> str:
     """Возвращает служебное имя (CON, NUL, COM1…) или пустую строку."""
     name = ntpath.basename(raw.rstrip("\\/")) if raw.strip("\\/") else raw

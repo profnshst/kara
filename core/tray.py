@@ -152,6 +152,34 @@ def _settings_unavailable(error) -> None:
     )
 
 
+def _ask_yes_no(title: str, text: str) -> bool:
+    """Подтверждение пользователя перед необратимым действием.
+
+    Без tkinter идём в Win32; если и это не вышло — отвечаем «нет»: удалять
+    профиль голоса молча, «раз не спросили», нельзя.
+    """
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        try:
+            return bool(messagebox.askyesno(title, text, parent=root))
+        finally:
+            root.destroy()
+    except Exception as e:  # noqa: BLE001 — tkinter может отсутствовать в сборке
+        _log.warning("Диалог подтверждения недоступен: %s", e.__class__.__name__)
+    try:
+        import ctypes
+
+        flags = 0x00000004 | 0x00000020 | 0x00040000  # YESNO | ICONQUESTION | TOPMOST
+        return ctypes.windll.user32.MessageBoxW(0, text, title, flags) == 6  # IDYES
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _run_guarded(name: str, func, *args) -> None:
     """Выполняет обработчик меню в потоке, но не глотает ошибки молча.
 
@@ -499,6 +527,156 @@ def start_tray(kara, loop) -> None:
     def do_show_journal(icon, item) -> None:
         kara.show_journal()
 
+    # --- голос: кто обращается -------------------------------------------
+
+    def note(text: str) -> None:
+        """Короткая заметка в окно диалога (как у остальных пунктов трея)."""
+
+        async def sender() -> None:
+            await kara.bridge.send({"type": "chat_note", "text": text})
+
+        asyncio.run_coroutine_threadsafe(sender(), loop)
+
+    def voice_module():
+        """Модуль распознавания голоса или None: без него пункты не падают."""
+        try:
+            from . import voice_id
+
+            return voice_id
+        except Exception as e:  # noqa: BLE001 — голос необязателен для трея
+            _log.warning("Модуль голоса недоступен: %s", e.__class__.__name__)
+            return None
+
+    def voice_instance():
+        """Тот же объект VoiceId, что у ядра: движок не должен грузиться дважды."""
+        getter = getattr(kara, "voice_id_instance", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception as e:  # noqa: BLE001
+                _log.warning("Объект голоса недоступен: %s", e.__class__.__name__)
+                return None
+        module = voice_module()
+        try:
+            return module.VoiceId() if module is not None else None
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Объект голоса не создался: %s", e.__class__.__name__)
+            return None
+
+    def save_voice_setting(field: str, value) -> None:
+        kara.settings[field] = value
+        try:
+            from .config import save_settings
+
+            save_settings(kara.settings)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Настройка голоса не сохранилась: %s", e.__class__.__name__)
+        apply = getattr(kara, "apply_voice_settings", None)
+        if callable(apply):
+            apply()
+
+    def do_toggle_voice(icon, item) -> None:
+        """Узнавать хозяина по голосу (галочка)."""
+        value = not bool(kara.settings.get("voice_id_enabled", True))
+        save_voice_setting("voice_id_enabled", value)
+        _log.info("Узнавать хозяина по голосу: %s", "включено" if value else "выключено")
+        note("Узнавать хозяина по голосу: %s." % ("включено" if value else "выключено"))
+
+    def do_toggle_ignore(icon, item) -> None:
+        """Реагировать только на хозяина (галочка)."""
+        value = not bool(kara.settings.get("ignore_other_voices", False))
+        save_voice_setting("ignore_other_voices", value)
+        _log.info("Реагировать только на хозяина: %s", value)
+        note(
+            "Реагировать только на хозяина: %s."
+            % ("включено" if value else "выключено")
+        )
+
+    def do_show_voices(icon, item) -> None:
+        """Кто записан и где лежат файлы профилей."""
+        from . import paths
+
+        lines = []
+        module = voice_module()
+        instance = voice_instance() if module is not None else None
+        if module is None or instance is None:
+            lines.append("Распознавание голоса недоступно.")
+        else:
+            try:
+                items = instance.profiles()
+            except Exception as e:  # noqa: BLE001
+                _log.warning("Профили голоса не читаются: %s", e.__class__.__name__)
+                items = []
+            if items:
+                for record in items:
+                    lines.append(
+                        "- %s: %d записей, создан %s"
+                        % (record["name"], record["samples"], record["created"][:16])
+                    )
+            else:
+                lines.append("Голоса ещё не записаны.")
+            try:
+                low, high = instance.thresholds()
+                lines.append("")
+                lines.append("Пороги: свой от %.2f, чужой ниже %.2f." % (high, low))
+            except Exception:  # noqa: BLE001 — без порогов список всё равно полезен
+                pass
+        lines.append(
+            "Узнавать хозяина: %s, реагировать только на хозяина: %s."
+            % (
+                "включено" if bool(kara.settings.get("voice_id_enabled", True)) else "выключено",
+                "включено" if bool(kara.settings.get("ignore_other_voices", False)) else "выключено",
+            )
+        )
+        lines.append("")
+        lines.append("Файлы профилей: %s" % (paths.DATA_DIR / "voice"))
+        text = "\n".join(lines)
+
+        async def show() -> None:
+            await kara.bridge.send(
+                {
+                    "type": "chat_show",
+                    "title": "Голосовые профили",
+                    "text": text,
+                    "links": [],
+                }
+            )
+
+        asyncio.run_coroutine_threadsafe(show(), loop)
+
+    def do_forget_voices(icon, item) -> None:
+        """Забыть профили — только после подтверждения пользователя."""
+
+        def worker() -> None:
+            instance = voice_instance()
+            if instance is None:
+                _message_box("Кара — голос", "Распознавание голоса недоступно.")
+                return
+            try:
+                names = [record["name"] for record in instance.profiles()]
+            except Exception as e:  # noqa: BLE001
+                _log.warning("Профили голоса не читаются: %s", e.__class__.__name__)
+                names = []
+            if not names:
+                note("Записанных голосов нет — забывать нечего.")
+                return
+            if not _ask_yes_no(
+                "Кара — голос",
+                "Забыть голосовые профили: %s?\n\nФайлы профилей будут удалены, "
+                "записать голос заново можно в любой момент." % ", ".join(names),
+            ):
+                return
+            results = []
+            for name in names:
+                try:
+                    results.append(str(instance.forget(name)))
+                except Exception as e:  # noqa: BLE001
+                    _log.warning("Профиль не удалился: %s", e.__class__.__name__)
+            _log.info("Голосовые профили удалены: %d", len(results))
+            note(" ".join(results) or "Профили голоса удалены.")
+
+        threading.Thread(target=worker, daemon=True).start()
+
     from .tools.registry import MODE_READ, MODE_SANDBOX, MODE_WORKDIR
 
     menu = pystray.Menu(
@@ -532,6 +710,18 @@ def start_tray(kara, loop) -> None:
             do_toggle_outside,
             checked=lambda item: bool(kara.settings.get("allow_outside_paths")),
         ),
+        pystray.MenuItem(
+            "Голос: узнавать хозяина",
+            do_toggle_voice,
+            checked=lambda item: bool(kara.settings.get("voice_id_enabled", True)),
+        ),
+        pystray.MenuItem(
+            "Голос: реагировать только на хозяина",
+            do_toggle_ignore,
+            checked=lambda item: bool(kara.settings.get("ignore_other_voices", False)),
+        ),
+        pystray.MenuItem("Голос: кто записан…", do_show_voices),
+        pystray.MenuItem("Голос: забыть профиль…", do_forget_voices),
         pystray.MenuItem("Очистить историю", do_clear_history),
         pystray.MenuItem("Что Кара помнит…", do_show_memory),
         pystray.MenuItem("Журнал проблем…", do_show_problems),

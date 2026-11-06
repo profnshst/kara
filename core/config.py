@@ -124,7 +124,49 @@ FIELD_NAMES = {
     "chat_key": "Диалог",
     "tts_volume": "Громкость",
     "ptt_mouse": "Микрофон мышью",
+    "voice_id_enabled": "Узнавать хозяина по голосу",
+    "ignore_other_voices": "Реагировать только на хозяина",
+    "voice_threshold_low": "Порог «чужой»",
+    "voice_threshold_high": "Порог «свой»",
 }
+
+
+def _voice_threshold_defaults() -> tuple:
+    """Пороги по умолчанию — те же, что у модуля распознавания голоса.
+
+    Дублировать числа нельзя: движок подбирает их по замерам (своя речь даёт
+    0.86–0.88, чужая 0.22–0.31), и настройки обязаны стартовать с теми же
+    значениями, что и сам модуль. Без модуля (нет numpy/onnxruntime) остаются
+    прежние 0.60/0.75 — Кара просто работает без проверки голоса.
+    """
+    try:
+        from . import voice_id
+
+        return float(voice_id.DEFAULT_LOW), float(voice_id.DEFAULT_HIGH)
+    except Exception:  # noqa: BLE001 — голос необязателен для остального ядра
+        return 0.60, 0.75
+
+
+VOICE_THRESHOLD_LOW, VOICE_THRESHOLD_HIGH = _voice_threshold_defaults()
+
+
+def _as_flag(value):
+    """Галочка приходит и bool из трея, и строкой из окна настроек.
+
+    None — значение непонятное, вызывающий покажет ошибку.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "да", "yes", "on", "вкл", "включено"):
+        return True
+    if text in ("0", "false", "нет", "no", "off", "выкл", "выключено", ""):
+        return False
+    return None
+
+
 DEFAULTS = {
     "ptt_key": PTT_KEY,
     "see_hotkey": SEE_HOTKEY,
@@ -132,6 +174,15 @@ DEFAULTS = {
     "chat_key": "c",
     "tts_volume": 0.8,
     "ptt_mouse": MOUSE_PTT_OFF,
+    # Распознавание говорящего: Кара понимает, хозяин обращается или чужой голос
+    # (телевизор, коллега). Выключено — ведёт себя как раньше, без пометок.
+    "voice_id_enabled": True,
+    # «Реагировать только на хозяина»: речь не от хозяина не уходит в модель.
+    # Включает ТОЛЬКО пользователь (трей/настройки), модель — нет.
+    "ignore_other_voices": False,
+    # Границы косинусной близости: ниже нижней — чужой, выше верхней — свой.
+    "voice_threshold_low": VOICE_THRESHOLD_LOW,
+    "voice_threshold_high": VOICE_THRESHOLD_HIGH,
     # Доступ инструментов (команды и файлы). Режим переключает ТОЛЬКО пользователь
     # — в трее или настройках; у модели такого инструмента нет.
     # read → sandbox (рабочая папка) → workdir (полный доступ в рабочей папке).
@@ -189,6 +240,32 @@ def apply_settings(patch, base=None):
                     s[field] = v
                 else:
                     errors[field] = "%s: только кнопка 4 или 5" % FIELD_NAMES[field]
+        elif field in ("voice_id_enabled", "ignore_other_voices"):
+            v = _as_flag(raw)
+            if v is None:
+                errors[field] = "%s: да или нет" % FIELD_NAMES[field]
+            else:
+                s[field] = v
+        elif field in ("voice_threshold_low", "voice_threshold_high"):
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                errors[field] = "%s: число от -1 до 1" % FIELD_NAMES[field]
+            else:
+                if -1.0 <= v <= 1.0:
+                    s[field] = round(v, 2)
+                else:
+                    errors[field] = "%s: число от -1 до 1" % FIELD_NAMES[field]
+    source = base if base is not None else DEFAULTS
+    # Пороги проверяем вместе: по отдельности каждый может быть верным,
+    # а вместе они бессмысленны (нижний обязан быть меньше верхнего).
+    if float(s.get("voice_threshold_low", DEFAULTS["voice_threshold_low"])) >= float(
+        s.get("voice_threshold_high", DEFAULTS["voice_threshold_high"])
+    ):
+        errors["voice_threshold_low"] = "Пороги: нижний должен быть меньше верхнего"
+        errors["voice_threshold_high"] = "Пороги: верхний должен быть больше нижнего"
+        s["voice_threshold_low"] = source.get("voice_threshold_low", DEFAULTS["voice_threshold_low"])
+        s["voice_threshold_high"] = source.get("voice_threshold_high", DEFAULTS["voice_threshold_high"])
     seen = {}
     for field in ("ptt_key", "see_hotkey", "clip_hotkey"):
         # s.get(...) вместо s[...]: apply_settings вызывается и с неполным base

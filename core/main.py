@@ -31,6 +31,7 @@ from .chatcontent import build_attachments
 from .config import (
     BRIDGE_HOST,
     BRIDGE_PORT,
+    DEFAULTS,
     HIDE_HOTKEY,
     TTS_VOICE,
     VISION_JPEG_QUALITY,
@@ -70,6 +71,22 @@ SHOW_MAX_TITLE = 120
 # Владелец выбрал вариант «спрашивать перед записью и отправкой»: без ответа
 # считаем отказом, а не действуем наугад.
 CONFIRM_TIMEOUT = 60.0
+
+# --- проверка говорящего (core/voice_id.py) --------------------------------
+#: Сколько записей нужно, чтобы запомнить голос, и сколько ждём все три.
+VOICE_ENROLL_SAMPLES = 3
+VOICE_ENROLL_TIMEOUT = 90.0
+#: Проверка голоса идёт ДО распознавания речи, в горячем пути диалога. Движок
+#: держит модель загруженной (~0.14 с на отпечаток), но ответ ждать дольше
+#: секунды нельзя: лучше «не знаю», чем молчание.
+VOICE_ID_TIMEOUT = 0.9
+#: Подсказки при записи голоса: между подходами говорим и пишем в окно.
+VOICE_ENROLL_PHRASES = (
+    "Записываю голос: скажи первую фразу, три-пять секунд, и отпусти %s.",
+    "Хорошо. Теперь вторая фраза — три-пять секунд, и отпусти %s.",
+    "И последняя, третья фраза — три-пять секунд, и отпусти %s.",
+)
+VOICE_REFUSAL = "Это не голос хозяина — не выполняю."
 
 #: Папка по умолчанию для созданных Карой документов (выбор владельца).
 SAVE_DIR_NAME = "Кара"
@@ -331,6 +348,16 @@ class Kara:
         self.llm.tool_handler = self.run_tool
         # Долгосрочная память подмешивается в системный промпт при каждом запросе.
         self.llm.memory_provider = self._memory_text
+        # Кто обращается (проверка голоса) — тоже строка в промпт, но на один ход.
+        self.llm.speaker_provider = self._speaker_text
+        #: Кто говорил в текущем ходе: Match от voice_id или None (не проверяли).
+        self._speaker = None
+        #: Общий объект распознавания голоса (движок грузится лениво и один раз).
+        self._voice_instance = None
+        #: Сбор записей голоса: {"name", "samples", "deadline"} или None.
+        self._enroll = None
+        #: Сторож таймаута сбора: три записи должны уложиться в VOICE_ENROLL_TIMEOUT.
+        self._enroll_task = None
         self.stt = None
         self.mic = Mic()
         self.mouse_ptt = None
@@ -353,6 +380,11 @@ class Kara:
             from .tools import register_builtin
 
             register_builtin()
+            # Голосовые профили: инструмент просит ядро собрать записи PTT.
+            from .tools import voice as voice_tools
+
+            voice_tools.set_core(self)
+            voice_tools.register_voice()
         except Exception as e:  # noqa: BLE001 — без реестра Кара всё равно работает
             _log.warning("Реестр инструментов не поднялся: %s", e.__class__.__name__)
         self.pending_shot = None
@@ -371,6 +403,9 @@ class Kara:
         # Инструменты модели работают в рабочем потоке и ждут ответа кнопок в окне.
         self._confirm_waiters: dict = {}
         self.settings = load_settings()
+        # Настройки голоса применяем сразу: выключенный модуль не должен даже
+        # поднимать движок, а пороги — расходиться с тем, что видит владелец.
+        self.apply_voice_settings()
 
     def note_known_urls(self, *texts) -> None:
         """Запоминает адреса из сообщения пользователя и скачанных страниц."""
@@ -746,8 +781,21 @@ class Kara:
             await self._idle()
 
     async def voice_turn(self, path: str) -> None:
-        """Голосовой ход целиком: распознавание wav → ответ → озвучка."""
+        """Голосовой ход целиком: проверка голоса → распознавание → ответ → озвучка."""
         try:
+            if self._enroll_active():
+                # Идёт запись профиля: это образец голоса, а не команда.
+                await self._enroll_take(path)
+                return
+            # Проверка говорящего — сразу после отсечения тишины и ДО распознавания
+            # речи: чужую речь нельзя даже превращать в текст, если владелец
+            # запретил реагировать на чужие голоса.
+            self._speaker = await self.identify_speaker(path)
+            if self._ignore_other_voices() and self._speaker_is_other(self._speaker):
+                remove_wav(path)
+                self._note_other_speaker(self._speaker)
+                await self.notify_user(VOICE_REFUSAL)
+                return
             try:
                 text = await self.transcribe(path)
             except Exception as e:
@@ -831,6 +879,8 @@ class Kara:
             if self.mouse_ptt is not None:
                 # Новый номер кнопки мыши применяется сразу, без перезапуска.
                 self.mouse_ptt.set_button(int(self.settings.get("ptt_mouse", 0) or 0))
+            # Голос: включение и пороги применяются на ходу, без перезапуска.
+            self.apply_voice_settings()
             await self.bridge.send(
                 {"type": "settings", "settings": self.settings, "errors": errors}
             )
@@ -975,6 +1025,259 @@ class Kara:
             return self._memory_module().load()
         except Exception:  # noqa: BLE001 — без памяти Кара работает как раньше
             return ""
+
+    # --- голос: кто обращается -------------------------------------------
+
+    def _voice_module(self):
+        """Модуль распознавания говорящего: одна точка загрузки (её подменяют тесты)."""
+        from importlib import import_module
+
+        return import_module(".voice_id", __package__)
+
+    def _ensure_voice_instance(self):
+        """Общий объект VoiceId: движок всё равно кэшируется в самом модуле."""
+        instance = getattr(self, "_voice_instance", None)
+        if instance is None:
+            module = self._voice_module()
+            instance = module.VoiceId(
+                enabled=bool(self.settings.get("voice_id_enabled", True))
+            )
+            self._voice_instance = instance
+        return instance
+
+    def voice_id_instance(self):
+        """Общий объект распознавания голоса (его же берёт инструмент voice_profile)."""
+        return self._ensure_voice_instance()
+
+    def _voice_thresholds(self, values) -> tuple:
+        """Пороги голоса: из настроек, иначе — умолчания самого модуля голоса.
+
+        Литеральные числа здесь были ловушкой: частичный словарь настроек
+        (например, только voice_id_enabled) поднимал пороги до 0.75, а это край
+        окна — на живом голосе свои фразы узнаются хуже. Поэтому берём
+        DEFAULT_LOW/DEFAULT_HIGH у voice_id, а без модуля — из config.DEFAULTS.
+        """
+        fallback_low = float(DEFAULTS.get("voice_threshold_low", 0.60))
+        fallback_high = float(DEFAULTS.get("voice_threshold_high", 0.75))
+        try:
+            module = self._voice_module()
+            fallback_low = float(getattr(module, "DEFAULT_LOW", fallback_low))
+            fallback_high = float(getattr(module, "DEFAULT_HIGH", fallback_high))
+        except Exception:  # noqa: BLE001 — без модуля живут умолчания настроек
+            pass
+        try:
+            low = float(values.get("voice_threshold_low", fallback_low))
+            high = float(values.get("voice_threshold_high", fallback_high))
+        except (TypeError, ValueError):
+            return fallback_low, fallback_high
+        return low, high
+
+    def apply_voice_settings(self, settings=None) -> None:
+        """Переносит настройки голоса в модуль. Ошибки не важнее работы Кары."""
+        values = settings if isinstance(settings, dict) else self.settings
+        try:
+            instance = self.voice_id_instance()
+        except Exception as e:  # noqa: BLE001 — без голоса Кара работает как раньше
+            _log.warning("Распознавание голоса недоступно: %s", e.__class__.__name__)
+            return
+        try:
+            instance.set_enabled(bool(values.get("voice_id_enabled", True)))
+            low, high = self._voice_thresholds(values)
+            if low < high:
+                instance.set_thresholds(low, high)
+        except Exception as e:  # noqa: BLE001 — настройки не должны ломать старт
+            _log.warning("Настройки голоса не применились: %s", e.__class__.__name__)
+
+    @staticmethod
+    def _speaker_is_other(match) -> bool:
+        return str(getattr(match, "verdict", "") or "") == "other"
+
+    def _speaker_text(self) -> str:
+        """Строка «кто обращается» для промпта. Пусто — блока нет (как раньше)."""
+        match = getattr(self, "_speaker", None)
+        if match is None:
+            return ""
+        verdict = str(getattr(match, "verdict", "") or "")
+        name = str(getattr(match, "name", "") or "").strip()
+        with_name = (", профиль: " + name) if name else ""
+        if verdict == "owner":
+            return "Обращается хозяин (уверенно)" + with_name
+        if verdict == "other":
+            return "Голос не хозяина" + with_name
+        if verdict == "unsure":
+            try:
+                score = float(getattr(match, "score", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                score = 0.0
+            return "Голос неуверенно опознан (сходство %.2f)" % score
+        return ""
+
+    async def identify_speaker(self, path: str):
+        """Кто говорил в записи. None — проверять нечем (поведение как раньше).
+
+        Вызывается в начале голосового хода, ДО распознавания речи: движок держит
+        модель загруженной, отпечаток трёх секунд — около 0.14 с. Ожидание всё
+        равно ограничено секундой: молчание пользователя хуже, чем «не знаю».
+
+        Проверяем через СВОЙ объект VoiceId, а не через модульный identify_wav:
+        у того внутренний экземпляр со своими порогами, и настройки владельца
+        («реагировать только на хозяина», пороги) на него бы не влияли.
+        """
+        if not bool(self.settings.get("voice_id_enabled", True)):
+            return None
+        try:
+            module = self._voice_module()
+            instance = self.voice_id_instance()
+            from .tools.voice import read_wav_pair
+        except Exception as e:  # noqa: BLE001 — без модуля ход идёт как прежде
+            _log.warning("Распознавание голоса недоступно: %s", e.__class__.__name__)
+            return None
+        loop = asyncio.get_running_loop()
+        started = time.monotonic()
+        try:
+            pair = await loop.run_in_executor(None, read_wav_pair, path)
+            if pair is None:
+                return None
+            match = await asyncio.wait_for(
+                loop.run_in_executor(None, instance.identify, pair[0], pair[1]),
+                VOICE_ID_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            _log.warning("Проверка голоса не уложилась в %.1f с", VOICE_ID_TIMEOUT)
+            return None
+        except Exception as e:  # noqa: BLE001 — identify не бросает, но бережёмся
+            _log.warning("Проверка голоса не удалась: %s", e.__class__.__name__)
+            return None
+        _log.info(
+            "Голос: %s (%.2f с)",
+            getattr(match, "verdict", "") or "?",
+            time.monotonic() - started,
+        )
+        return match
+
+    def _ignore_other_voices(self) -> bool:
+        """Настройка «реагировать только на хозяина» (переключает владелец)."""
+        return bool(self.settings.get("ignore_other_voices", False))
+
+    def _note_other_speaker(self, match) -> None:
+        """Журнал об отказе чужому голосу. Расшифровки чужой речи в записи НЕТ.
+
+        Чужую речь мы вообще не распознаём: в журнал уходит только факт отказа,
+        иначе в файле оседало бы то, что человек говорить не собирался.
+        """
+        try:
+            from .tools import journal
+
+            score = float(getattr(match, "score", 0.0) or 0.0)
+            journal.record(
+                "voice_id",
+                {"verdict": "other", "score": round(score, 3)},
+                "Запись не от хозяина: текст не расшифровывался и в модель не ушёл",
+                mode="read",
+            )
+        except Exception as e:  # noqa: BLE001 — журнал не важнее ответа
+            _log.warning("Журнал: отказ по голосу не записан (%s)", e.__class__.__name__)
+
+    # --- голос: запись профиля -------------------------------------------
+
+    def _enroll_active(self) -> bool:
+        return getattr(self, "_enroll", None) is not None
+
+    def start_voice_enrollment(self, name: str = "") -> str:
+        """Просит собрать три записи (зовётся из инструмента, в рабочем потоке).
+
+        Ждать три нажатия внутри вызова инструмента нельзя, поэтому запуск
+        переносим в цикл событий и сразу отвечаем модели.
+        """
+        key = str(self.settings.get("ptt_key", "f9")).upper()
+        if self._loop is None:
+            return "Запись голоса сейчас недоступна — попробуй после перезапуска Кары."
+        if self._enroll_active():
+            return "Уже записываю голос: скажи фразу и отпусти %s." % key
+        clean = " ".join(str(name or "").split()) or "Хозяин"
+        try:
+            self._loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(self._enroll_begin(clean))
+            )
+        except RuntimeError as e:  # цикл уже закрывается
+            return "Запись голоса сейчас недоступна (%s)." % e.__class__.__name__
+        return (
+            "Начала запись голоса «%s»: скажи три фразы по 3–5 секунд, каждая — "
+            "обычное нажатие %s. Жду первую." % (clean, key)
+        )
+
+    async def _enroll_begin(self, name: str) -> None:
+        self._enroll = {
+            "name": name,
+            "samples": [],
+            "deadline": time.monotonic() + VOICE_ENROLL_TIMEOUT,
+        }
+        self._enroll_task = asyncio.ensure_future(self._enroll_watch())
+        _log.info("Запись голоса: начали сбор %d записей", VOICE_ENROLL_SAMPLES)
+        await self._enroll_prompt(1)
+
+    async def _enroll_prompt(self, number: int) -> None:
+        """Голосом и в окне: какую по счёту фразу ждём."""
+        index = min(max(int(number), 1), len(VOICE_ENROLL_PHRASES)) - 1
+        phrase = VOICE_ENROLL_PHRASES[index] % str(
+            self.settings.get("ptt_key", "f9")
+        ).upper()
+        await self._send({"type": "chat_note", "text": phrase})
+        try:
+            await self.speak(phrase)
+        except Exception as e:  # noqa: BLE001 — озвучка подсказки не критична
+            _log.warning("Не удалось озвучить подсказку записи: %s", e.__class__.__name__)
+
+    async def _enroll_watch(self) -> None:
+        """Таймаут сбора: не собрали три записи — профиль не сохраняем."""
+        try:
+            await asyncio.sleep(VOICE_ENROLL_TIMEOUT)
+        except asyncio.CancelledError:
+            return
+        if not self._enroll_active():
+            return
+        self._enroll = None
+        self._enroll_task = None
+        _log.info("Запись голоса: таймаут %.0f с, профиль не сохранён", VOICE_ENROLL_TIMEOUT)
+        await self.notify_user(
+            "Три записи собрать не удалось — голос не сохранён. Попробуй ещё раз.",
+            voice=True,
+        )
+
+    async def _enroll_take(self, path: str) -> None:
+        """Очередная запись для профиля: считаем её и просим следующую."""
+        state = self._enroll
+        if state is None:
+            remove_wav(path)
+            return
+        from .tools.voice import read_wav_pair
+
+        try:
+            pair = await asyncio.to_thread(read_wav_pair, path)
+        finally:
+            remove_wav(path)
+        if pair is None:
+            await self.notify_user("Запись не читается — попробуй ещё раз.", voice=False)
+            return
+        state["samples"].append(pair)
+        count = len(state["samples"])
+        if count < VOICE_ENROLL_SAMPLES:
+            await self._enroll_prompt(count + 1)
+            return
+        name = state["name"]
+        samples = list(state["samples"])
+        self._enroll = None
+        if self._enroll_task is not None:
+            self._enroll_task.cancel()
+            self._enroll_task = None
+        try:
+            result = await asyncio.to_thread(self.voice_id_instance().enroll, name, samples)
+        except Exception as e:  # noqa: BLE001 — VoiceIdError уже говорит по-русски
+            _log.warning("Профиль голоса не сохранён: %s", e.__class__.__name__)
+            await self.notify_user("Голос не сохранён: %s" % (str(e) or e.__class__.__name__))
+            return
+        _log.info("Профиль голоса сохранён: %d записей", len(samples))
+        await self.notify_user(result)
 
     def _tool_remember(self, args: dict) -> str:
         memory_mod = self._memory_module()
@@ -1611,6 +1914,9 @@ class Kara:
 
     async def do_chat(self, payload: dict) -> None:
         loop = asyncio.get_running_loop()
+        # Текст из окна — не голос: проверять говорящего нечего, блок в промпте
+        # «Кто обращается» не должен тянуться с прошлого голосового хода.
+        self._speaker = None
         text = str(payload.get("text") or "").strip()
         files = [p for p in (payload.get("files") or []) if isinstance(p, str)]
         voice = bool(payload.get("voice", True))
@@ -1721,6 +2027,8 @@ class Kara:
 
     async def explain_clipboard(self) -> None:
         loop = asyncio.get_running_loop()
+        # Буфер — не голос: блок «Кто обращается» сюда не относится.
+        self._speaker = None
 
         def grab():
             img = grab_clipboard(VISION_MAX_WIDTH, VISION_JPEG_QUALITY)
@@ -2171,6 +2479,8 @@ async def console_mode() -> None:
     loop = asyncio.get_running_loop()
     kara._loop = loop
     kara.bridge.on_message = kara.handle_gui
+    # Консольный режим — текст, а не голос: проверять говорящего нечего.
+    kara._speaker = None
     try:
         while True:
             try:

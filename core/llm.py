@@ -360,6 +360,9 @@ class Llm:
         self.tool_handler = None
         #: Поставщик текста долгосрочной памяти: ядро отдаёт содержимое файла.
         self.memory_provider = None
+        #: Кто обращается (проверка голоса): ядро отдаёт строку для этого хода.
+        #: Пустая строка — блок «Кто обращается» в промпт не добавляется.
+        self.speaker_provider = None
         #: Картинки, которые инструмент просит показать модели (скриншот страницы).
         #: Забираются после обработки вызовов и уходят отдельным сообщением.
         self.tool_images: list = []
@@ -572,6 +575,14 @@ class Llm:
                 + "\n\nЭто твои заметки из прошлых разговоров. Опирайся на них, когда они уместны, "
                 "но не пересказывай список без надобности и не спрашивай заново то, что уже знаешь."
             )
+        speaker = self._speaker_text()
+        if speaker:
+            parts.append(
+                "## Кто обращается\n"
+                + speaker
+                + "\n\nЭто результат проверки голоса для текущей реплики. Учитывай его "
+                "в ответе, но не пересказывай вслух и не спрашивай, откуда ты это знаешь."
+            )
         parts.append(
             "Текущее время: %s, %s." % (now.strftime("%d.%m.%Y %H:%M"), days[now.weekday()])
         )
@@ -615,6 +626,20 @@ class Llm:
         try:
             return str(provider() or "").strip()
         except Exception:  # noqa: BLE001 — память не важнее ответа
+            return ""
+
+    def _speaker_text(self) -> str:
+        """Строка «кто обращается» от ядра. Пусто — блока в промпте нет.
+
+        Такой же шов, как memory_provider: llm.py остаётся транспортом и не
+        знает ни про микрофон, ни про профили голоса.
+        """
+        provider = getattr(self, "speaker_provider", None)
+        if provider is None:
+            return ""
+        try:
+            return str(provider() or "").strip()
+        except Exception:  # noqa: BLE001 — голос не важнее ответа
             return ""
 
     def _exec_tool(self, call) -> str:

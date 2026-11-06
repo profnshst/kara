@@ -123,6 +123,23 @@ def _is_inside(path: Path, root) -> bool:
     return child == base or child.startswith(base + os.sep)
 
 
+def _is_biometry_path(path: Path) -> bool:
+    """Профили голоса: биометрия, её не открывает даже разрешение пользователя.
+
+    Владелец просил не отправлять отпечатки голоса никуда. Файл профиля,
+    прочитанный инструментом, уехал бы модели — то есть на сервер. Поэтому
+    каталог профилей закрыт так же, как системные папки (нашла core-security:
+    профиль утекал через вложение в чате; здесь второй рубеж).
+    """
+    try:
+        from .. import paths
+
+        root = Path(paths.DATA_DIR) / "voice"
+    except Exception:  # noqa: BLE001 — без ядра проверка просто не сработает
+        return False
+    return _is_inside(path, root)
+
+
 def _reserved_name(raw: str) -> str:
     """Возвращает служебное имя (CON, NUL, COM1…) или пустую строку."""
     name = ntpath.basename(raw.rstrip("\\/")) if raw.strip("\\/") else raw
@@ -184,8 +201,9 @@ def check_path(raw, mode, workdir, *, write=False, allow_outside=False) -> Path:
     * ``allow_outside=True`` — пользователь явно разрешил выйти за рабочую
       папку (ставит только диспетчер после подтверждения).
 
-    Системные каталоги Windows, пути к устройствам и имена вида CON/NUL
-    запрещены всегда — разрешение пользователя их не открывает.
+    Системные каталоги Windows, пути к устройствам, имена вида CON/NUL и каталог
+    профилей голоса (биометрия) запрещены всегда — разрешение пользователя их не
+    открывает.
     """
     if mode not in MODE_ORDER:
         raise GuardError(
@@ -241,6 +259,11 @@ def check_path(raw, mode, workdir, *, write=False, allow_outside=False) -> Path:
         raise GuardError(
             "«%s» — системная папка Windows, она закрыта даже с разрешением. "
             "Работай внутри рабочей папки." % resolved
+        )
+    if _is_biometry_path(resolved):
+        raise GuardError(
+            "«%s» — профиль голоса (биометрия): его не открываю ни в каком режиме. "
+            "Отпечатки голоса хранятся только на этом компьютере." % resolved
         )
     if not _is_inside(resolved, root) and not allow_outside:
         raise GuardError(

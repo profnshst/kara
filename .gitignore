@@ -32,6 +32,8 @@ __pycache__/
 voice/*.onnx
 voice/*.onnx.part
 voice/*.onnx.sha256
+# Внешние данные ONNX: сейчас модель однофайловая, правило на будущее.
+voice/*.onnx.data
 # Черновые речевые образцы для замеров движка (генерируются заново).
 .voice-samples/
 

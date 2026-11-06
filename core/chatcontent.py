@@ -1,6 +1,7 @@
 import base64
 import fnmatch
 import io
+import json
 import re
 from pathlib import Path
 
@@ -36,6 +37,53 @@ def looks_secret(path: Path) -> bool:
     """Имя файла похоже на секрет — такой файл в чат не уходит."""
     name = path.name.lower()
     return any(fnmatch.fnmatch(name, pattern) for pattern in SECRET_PATTERNS)
+
+
+#: Каталог профилей голоса в каталоге данных. Профиль — биометрия: его место
+#: только на диске пользователя, в модель (а значит и на сервер) он не уходит.
+VOICE_DIR_NAME = "voice"
+
+
+def voice_dir() -> Path | None:
+    """Каталог профилей голоса (или None, если ядро недоступно)."""
+    try:
+        from . import paths
+
+        return Path(paths.DATA_DIR) / VOICE_DIR_NAME
+    except Exception:  # noqa: BLE001 — без ядра проверка просто не сработает
+        return None
+
+
+def in_voice_dir(path: Path) -> bool:
+    """Лежит ли файл в каталоге профилей голоса."""
+    root = voice_dir()
+    if root is None:
+        return False
+    try:
+        resolved = Path(path).resolve()
+        root = root.resolve()
+    except OSError:
+        return False
+    return resolved == root or root in resolved.parents
+
+
+def looks_like_voice_profile(content: str) -> bool:
+    """Похож ли текст на профиль голоса (копию могли унести из каталога данных).
+
+    Профиль — это JSON с непустым вектором и размерностью; по имени такой файл
+    не отличить (у владельца он может называться как угодно).
+    """
+    text = str(content or "").strip()
+    if not text.startswith("{"):
+        return False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or "dim" not in data:
+        return False
+    vector = data.get("vector")
+    return isinstance(vector, (list, tuple)) and len(vector) > 8
 
 
 def _load_docs():
@@ -116,6 +164,11 @@ def build_attachments(paths) -> tuple:
         if looks_secret(p):
             notes.append("Файл похож на секрет, не отправляю: %s" % p.name)
             continue
+        if in_voice_dir(p):
+            # Профиль голоса — биометрия. Владелец просил не отправлять отпечатки
+            # никуда; вложение уходит модели, то есть на сервер (нашла core-security).
+            notes.append("Это файл голосового профиля — не отправляю: %s" % p.name)
+            continue
         ext = p.suffix.lower()
         if ext in IMAGE_EXTS:
             if len(images) >= MAX_IMAGES:
@@ -139,6 +192,11 @@ def build_attachments(paths) -> tuple:
             content = decode_text(data)
             if KEY_PATTERN.search(content):
                 notes.append("В файле %s найден ключ API — не отправляю" % p.name)
+                continue
+            if looks_like_voice_profile(content):
+                # Копию профиля могли унести из каталога данных (например, бэкап):
+                # узнаём биометрию по содержимому, а не по месту.
+                notes.append("Это профиль голоса (биометрия) — не отправляю: %s" % p.name)
                 continue
             texts.append("Файл %s:\n%s" % (p.name, content))
             continue

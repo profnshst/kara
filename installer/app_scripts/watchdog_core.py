@@ -32,6 +32,12 @@ INTERVAL = 5.0
 WARMUP = 10.0
 #: Сколько перезапусков допускаем за сеанс.
 MAX_RESTARTS = 5
+#: Первые полминуты не верим, что окна нет: лаунчер поднимает окно после ядра, и
+#: на медленном старте сторож успевал решить «окно закрыто» и выйти (проверено
+#: живьём 06.11.2026: запись «окно закрыто» через 5 с после запуска).
+GRACE = 30.0
+#: Столько проверок подряд без окна считаем реальным выходом пользователя.
+MISSES_TO_EXIT = 3
 #: Сколько ждём ответа порта.
 PORT_TIMEOUT = 0.3
 
@@ -121,11 +127,20 @@ def main(argv=None) -> int:
     root = Path(args.root)
     write_log("сторож запущен (root=%s, токен есть: %s)" % (root, bool(args.token)))
     restarts = 0
+    missing = 0
+    started = time.monotonic()
     while True:
         time.sleep(args.interval)
         if not window_alive():
+            # Окно могло ещё не появиться (лаунчер поднимает его после ядра):
+            # в первые секунды и до нескольких промахов подряд не выходим.
+            missing += 1
+            if time.monotonic() - started < GRACE or missing < MISSES_TO_EXIT:
+                write_log("окна пока нет (проверка %d) — жду" % missing)
+                continue
             write_log("окно закрыто — сторож завершает работу")
             return 0
+        missing = 0
         if port_alive(args.host, args.port):
             if args.once:
                 return 0

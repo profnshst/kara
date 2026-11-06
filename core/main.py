@@ -376,6 +376,8 @@ class Kara:
         #: Текущий процесс инструмента (для аварийного стопа) и диспетчер.
         self._tool_process = None
         self._dispatcher = None
+        #: Движок фоновых задач (этап 2) — None, если не поднялся.
+        self._background = None
         try:
             from .tools import register_builtin
 
@@ -387,6 +389,7 @@ class Kara:
             voice_tools.register_voice()
         except Exception as e:  # noqa: BLE001 — без реестра Кара всё равно работает
             _log.warning("Реестр инструментов не поднялся: %s", e.__class__.__name__)
+        self._setup_background()
         self.pending_shot = None
         self._serve = None
         self._loop = None
@@ -587,6 +590,12 @@ class Kara:
             self.llm.save_history()
         except Exception as e:
             _log.warning("Не удалось сохранить историю: %s", e)
+        engine = getattr(self, "_background", None)
+        if engine is not None:
+            try:
+                engine.cancel_all()
+            except Exception as e:  # noqa: BLE001 — выход важнее уборки задач
+                _log.warning("Фоновые задачи не отменены: %s", e.__class__.__name__)
         if notify_gui:
             await self._send({"type": "command", "command": "quit"})
         await self.stop()
@@ -641,6 +650,12 @@ class Kara:
             self.llm.save_history()
         except Exception as e:
             _log.warning("Не удалось сохранить историю: %s", e)
+        engine = getattr(self, "_background", None)
+        if engine is not None:
+            try:
+                engine.cancel_all()
+            except Exception:  # noqa: BLE001 — аварийная уборка не важнее выхода
+                pass
 
     def ensure_stt(self) -> Stt:
         if self.stt is None:
@@ -1025,6 +1040,112 @@ class Kara:
             return self._memory_module().load()
         except Exception:  # noqa: BLE001 — без памяти Кара работает как раньше
             return ""
+
+    # --- фоновые задачи и плагины (этап 2) --------------------------------
+
+    def _setup_background(self) -> None:
+        """Поднимает фоновые задачи и плагины. Любая беда — тихий откат.
+
+        Порядок важен: сначала регистрируются встроенные инструменты, затем
+        подключаются плагины (имя плагина не должно перекрывать встроенное), и
+        только после этого реестр замораживается: иначе плагин мог бы подменить
+        описание уже работающего инструмента на ходу.
+        """
+        try:
+            from .tools import REGISTRY, background, plugins
+            from .tools import tasks as tasks_module
+
+            # Каталог плагинов создаём сами: иначе владельцу некуда положить файл,
+            # а пункт трея «Папка плагинов» открывал бы несуществующий путь.
+            plugins.plugin_dir().mkdir(parents=True, exist_ok=True)
+            loaded = plugins.load_plugins()
+            if loaded:
+                _log.info("Плагины подключены: %s", ", ".join(loaded))
+                # Реестр замораживаем только когда подключались внешние файлы:
+                # смысл запрета — чтобы плагин не подменил описание уже
+                # работающего инструмента. Без плагинов запрет ничего не защищает,
+                # зато ломал бы повторную инициализацию ядра в одном процессе.
+                try:
+                    REGISTRY.freeze()
+                except Exception as e:  # noqa: BLE001 — уже заморожен: это не беда
+                    _log.debug("Реестр уже заморожен: %s", e.__class__.__name__)
+            self._background = background.Runner(notify=self._background_notify)
+            tasks_module.set_runner(self._background)
+            tasks_module.set_context_factory(self._background_context)
+            tasks_module.register_task_tool()
+            _log.info("Фоновые задачи готовы; плагинов: %d", len(loaded))
+        except Exception as e:  # noqa: BLE001 — без фона Кара работает как раньше
+            _log.warning("Фоновые задачи/плагины не поднялись: %s", e.__class__.__name__)
+
+    def _background_context(self, cancel_event=None):
+        """Свой контекст для фоновой задачи.
+
+        Диспетчер на время вызова подменяет у контекста поля процесса и отмены,
+        поэтому общий контекст с текущим ходом диалога нельзя: фоновая задача и
+        разговор затёрли бы друг другу аварийный стоп.
+        """
+        from .tools.dispatch import ToolContext
+
+        def cancelled() -> bool:
+            stopped = bool(self._tools_stopped)
+            pending = cancel_event is not None and cancel_event.is_set()
+            return bool(stopped or pending)
+
+        return ToolContext(
+            workdir=self._workdir(),
+            mode=self._access_mode(),
+            confirm=self.request_confirm,
+            # Просьба пользователя к фоновой задаче не относится: подтверждения
+            # спрашиваем как обычно.
+            user_asked=False,
+            allow_outside=bool(self.settings.get("allow_outside_paths")),
+            cancelled=cancelled,
+            extra={},
+        )
+
+    def _background_notify(self, text: str, state: str) -> None:
+        """Отчёт фоновой задачи: в окно всегда, голосом — по завершении.
+
+        Вызывается из рабочего потока задачи и из сторожа, поэтому здесь только
+        планируем работу в цикле событий.
+        """
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        finished = state in ("done", "error", "timeout", "cancelled")
+        try:
+            if finished:
+                asyncio.run_coroutine_threadsafe(self.notify_user(text), loop)
+            else:
+                asyncio.run_coroutine_threadsafe(
+                    self.bridge.send({"type": "chat_note", "text": text}), loop
+                )
+        except Exception as e:  # noqa: BLE001 — отчёт не важнее самой работы
+            _log.debug("Отчёт фоновой задачи не доставлен: %s", e.__class__.__name__)
+
+    def background_stats_text(self) -> str:
+        """Текст о фоновых задачах для трея (без ссылок на объекты движка)."""
+        engine = getattr(self, "_background", None)
+        if engine is None:
+            return "Фоновые задачи недоступны."
+        try:
+            from .tools.background import STATE_TITLES
+
+            items = engine.list()
+            stats = engine.stats()
+        except Exception as e:  # noqa: BLE001 — трей не важнее работы
+            return "Не смогла прочитать состояние задач (%s)." % e.__class__.__name__
+        lines = [
+            "Фоновые задачи: всего %s, идут %s, готово %s."
+            % (stats.get("tasks", 0), stats.get("running", 0), stats.get("done", 0))
+        ]
+        if not items:
+            lines.append("Пока ничего не запускала в фоне.")
+            return "\n".join(lines)
+        for task in items[:10]:
+            state = STATE_TITLES.get(task.state, task.state)
+            lines.append("- %s — %s" % (task.title, state))
+        return "\n".join(lines)
 
     # --- голос: кто обращается -------------------------------------------
 

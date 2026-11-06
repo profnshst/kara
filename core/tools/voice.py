@@ -125,8 +125,18 @@ def read_wav_pair(path):
 
 
 def _clean_name(raw, module) -> str:
-    """Имя профиля: обрезаем, схлопываем пробелы, пустое заменяем умолчанием."""
-    text = " ".join(str(raw or "").split())
+    """Имя профиля: короткое человеческое, а не путь.
+
+    Модель иногда кладёт в name путь к файлу («C:\\…\\Проверка.wav»): живая проверка
+    дала профиль с именем «C:\\Users\\user\\Documents\\Кара\\Проверка-Т» — обрезанный
+    путь вместо имени. Поэтому если в имени есть признаки пути (слэш, обратный слэш
+    или двоеточие — в именах файлов Windows их быть не может), берём последний
+    компонент без расширения. Пустое имя заменяем умолчанием.
+    """
+    text = " ".join(str(raw or "").split()).strip("\"'")
+    if any(mark in text for mark in ("\\", "/", ":")):
+        text = Path(text.strip().rstrip("\\/")).stem or Path(text).name
+        text = text.strip()
     limit = int(getattr(module, "MAX_STEM", 40) or 40)
     return text[:limit] or DEFAULT_NAME
 
@@ -292,7 +302,10 @@ def register_voice() -> None:
                     },
                     "name": {
                         "type": "string",
-                        "description": "Имя профиля, по умолчанию «%s»" % DEFAULT_NAME,
+                        "description": (
+                            "Короткое имя человека, чей это голос, например «Хозяин». "
+                            "НЕ путь к файлу. По умолчанию «%s»" % DEFAULT_NAME
+                        ),
                     },
                     "paths": {
                         "type": "array",

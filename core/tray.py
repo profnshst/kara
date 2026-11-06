@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import os
 import subprocess
 import threading
 import winreg
@@ -677,6 +678,44 @@ def start_tray(kara, loop) -> None:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # --- фоновые задачи и плагины (этап 2) --------------------------------
+
+    def do_show_tasks(icon, item) -> None:
+        """Что Кара делает в фоне: список задач и счётчики."""
+        text = ""
+        getter = getattr(kara, "background_stats_text", None)
+        if callable(getter):
+            try:
+                text = str(getter() or "")
+            except Exception as e:  # noqa: BLE001 — пункт трея не должен падать
+                _log.warning("Состояние задач не собралось: %s", e.__class__.__name__)
+        if not text:
+            text = "Фоновых задач нет."
+
+        async def show() -> None:
+            await kara.bridge.send(
+                {"type": "chat_show", "title": "Фоновые задачи", "text": text, "links": []}
+            )
+
+        asyncio.run_coroutine_threadsafe(show(), loop)
+
+    def do_open_plugins(icon, item) -> None:
+        """Открывает папку плагинов: туда владелец кладёт свои инструменты.
+
+        Плагины — это код с правами Кары, поэтому папку показываем явно, а не
+        ищем её в недрах каталога данных: владелец должен видеть, что подключает.
+        """
+        try:
+            from .tools import plugins
+
+            path = plugins.plugin_dir()
+            path.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(path))  # noqa: S606 — открываем только свой каталог
+            _log.info("Открыта папка плагинов")
+        except Exception as e:  # noqa: BLE001 — пункт не должен падать
+            _log.warning("Папка плагинов не открылась: %s", e.__class__.__name__)
+            note("Папка плагинов не открылась (%s)." % e.__class__.__name__)
+
     from .tools.registry import MODE_READ, MODE_SANDBOX, MODE_WORKDIR
 
     menu = pystray.Menu(
@@ -722,6 +761,8 @@ def start_tray(kara, loop) -> None:
         ),
         pystray.MenuItem("Голос: кто записан…", do_show_voices),
         pystray.MenuItem("Голос: забыть профиль…", do_forget_voices),
+        pystray.MenuItem("Фоновые задачи…", do_show_tasks),
+        pystray.MenuItem("Папка плагинов…", do_open_plugins),
         pystray.MenuItem("Очистить историю", do_clear_history),
         pystray.MenuItem("Что Кара помнит…", do_show_memory),
         pystray.MenuItem("Журнал проблем…", do_show_problems),

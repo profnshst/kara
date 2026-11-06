@@ -395,6 +395,8 @@ class Kara:
         except Exception as e:  # noqa: BLE001 — без реестра Кара всё равно работает
             _log.warning("Реестр инструментов не поднялся: %s", e.__class__.__name__)
         self._setup_background()
+        self._subagents = None
+        self._setup_subagents()
         self.pending_shot = None
         self._serve = None
         self._loop = None
@@ -601,6 +603,12 @@ class Kara:
                 engine.cancel_all()
             except Exception as e:  # noqa: BLE001 — выход важнее уборки задач
                 _log.warning("Фоновые задачи не отменены: %s", e.__class__.__name__)
+        subagents = getattr(self, "_subagents", None)
+        if subagents is not None:
+            try:
+                subagents.cancel_all()
+            except Exception as e:  # noqa: BLE001
+                _log.warning("Субагенты не остановлены: %s", e.__class__.__name__)
         if notify_gui:
             await self._send({"type": "command", "command": "quit"})
         await self.stop()
@@ -660,6 +668,12 @@ class Kara:
             try:
                 engine.cancel_all()
             except Exception:  # noqa: BLE001 — аварийная уборка не важнее выхода
+                pass
+        subagents = getattr(self, "_subagents", None)
+        if subagents is not None:
+            try:
+                subagents.cancel_all()
+            except Exception:  # noqa: BLE001
                 pass
 
     def ensure_stt(self) -> Stt:
@@ -1150,6 +1164,55 @@ class Kara:
         for task in items[:10]:
             state = STATE_TITLES.get(task.state, task.state)
             lines.append("- %s — %s" % (task.title, state))
+        return "\n".join(lines)
+
+    # --- субагенты (этап 3) ----------------------------------------------
+
+    def _setup_subagents(self) -> None:
+        """Поднимает движок субагентов: короткие агенты для длинных задач.
+
+        Субагент работает в своём потоке со своим диспетчером и своей историей,
+        но контекст берёт у ядра — значит, песочница, рабочая папка и журнал у
+        него те же, что у Кары. Подтверждения ему запрещены: ``confirm`` внутри
+        движка всегда отвечает отказом (разрушительную команду он просто не
+        получит), иначе посреди работы всплывал бы диалог, о котором субагент не
+        знает.
+        """
+        try:
+            from .tools import subagents
+
+            self._subagents = subagents.Runner(
+                context_factory=self._background_context,
+                notify=self._background_notify,
+            )
+            subagents.set_runner(self._subagents)
+            subagents.register_tool()
+            _log.info("Субагенты готовы (до %d шагов, %d одновременно)", subagents.MAX_STEPS, subagents.MAX_RUNNING)
+        except Exception as e:  # noqa: BLE001 — без субагентов Кара работает как раньше
+            _log.warning("Субагенты не поднялись: %s", e.__class__.__name__)
+
+    def subagent_stats_text(self) -> str:
+        """Текст о субагентах для трея (без ссылок на объекты движка)."""
+        engine = getattr(self, "_subagents", None)
+        if engine is None:
+            return "Субагенты недоступны."
+        try:
+            from .tools.subagents import STATE_TITLES
+
+            items = engine.list()
+            stats = engine.stats()
+        except Exception as e:  # noqa: BLE001 — трей не важнее работы
+            return "Не смогла прочитать состояние субагентов (%s)." % e.__class__.__name__
+        lines = [
+            "Субагенты: всего %s, работают %s, готово %s."
+            % (stats.get("total", 0), stats.get("running", 0), stats.get("done", 0))
+        ]
+        if not items:
+            lines.append("Пока никого не запускала.")
+            return "\n".join(lines)
+        for report in items[:10]:
+            state = STATE_TITLES.get(report.state, report.state)
+            lines.append("- %s — %s, шагов %d" % (report.title, state, report.steps))
         return "\n".join(lines)
 
     # --- голос: кто обращается -------------------------------------------
@@ -1718,6 +1781,16 @@ class Kara:
         dispatcher = getattr(self, "_dispatcher", None)
         if dispatcher is not None:
             dispatcher.stop(reason)
+        # Субагенты работают в своих потоках со своими диспетчерами: общий стоп у
+        # них не сработает, поэтому просим движок остановить всех.
+        subagents = getattr(self, "_subagents", None)
+        if subagents is not None:
+            try:
+                stopped = subagents.cancel_all()
+                if stopped:
+                    _log.info("Аварийный стоп: остановлено субагентов — %d", stopped)
+            except Exception as e:  # noqa: BLE001 — стоп важнее уборки
+                _log.warning("Субагенты не остановлены: %s", e.__class__.__name__)
         proc = getattr(self, "_tool_process", None)
         if proc is not None:
             try:

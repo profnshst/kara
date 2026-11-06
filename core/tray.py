@@ -699,6 +699,25 @@ def start_tray(kara, loop) -> None:
 
         asyncio.run_coroutine_threadsafe(show(), loop)
 
+    def do_show_subagents(icon, item) -> None:
+        """Короткие агенты для длинных задач: кто работал и чем закончил."""
+        text = ""
+        getter = getattr(kara, "subagent_stats_text", None)
+        if callable(getter):
+            try:
+                text = str(getter() or "")
+            except Exception as e:  # noqa: BLE001 — пункт трея не должен падать
+                _log.warning("Состояние субагентов не собралось: %s", e.__class__.__name__)
+        if not text:
+            text = "Субагентов не запускала."
+
+        async def show() -> None:
+            await kara.bridge.send(
+                {"type": "chat_show", "title": "Субагенты", "text": text, "links": []}
+            )
+
+        asyncio.run_coroutine_threadsafe(show(), loop)
+
     def do_open_plugins(icon, item) -> None:
         """Открывает папку плагинов: туда владелец кладёт свои инструменты.
 
@@ -762,6 +781,7 @@ def start_tray(kara, loop) -> None:
         pystray.MenuItem("Голос: кто записан…", do_show_voices),
         pystray.MenuItem("Голос: забыть профиль…", do_forget_voices),
         pystray.MenuItem("Фоновые задачи…", do_show_tasks),
+        pystray.MenuItem("Субагенты…", do_show_subagents),
         pystray.MenuItem("Папка плагинов…", do_open_plugins),
         pystray.MenuItem("Очистить историю", do_clear_history),
         pystray.MenuItem("Что Кара помнит…", do_show_memory),

@@ -131,25 +131,28 @@ def main(argv=None) -> int:
     started = time.monotonic()
     while True:
         time.sleep(args.interval)
-        if not window_alive():
-            # Окно могло ещё не появиться (лаунчер поднимает его после ядра):
-            # в первые секунды и до нескольких промахов подряд не выходим.
-            missing += 1
-            if time.monotonic() - started < GRACE or missing < MISSES_TO_EXIT:
-                write_log("окна пока нет (проверка %d) — жду" % missing)
-                continue
-            write_log("окно закрыто — сторож завершает работу")
-            return 0
-        missing = 0
+        # Признак жизни ядра — отвечающий порт моста. Окно проверяем вторым
+        # признаком: в одном из живых запусков проверка окна через tasklist
+        # ошибочно сказала «окна нет», и сторож уходил, оставив ядро без присмотра.
         if port_alive(args.host, args.port):
+            missing = 0
             if args.once:
                 return 0
             continue
+        if not window_alive():
+            missing += 1
+            if time.monotonic() - started < GRACE or missing < MISSES_TO_EXIT:
+                write_log("ни окна, ни ядра (проверка %d) — жду" % missing)
+                continue
+            write_log("окно закрыто и ядро не отвечает — сторож завершает работу")
+            return 0
+        # Окно живо, а ядро не отвечает — значит ядро упало: поднимаем заново.
+        missing = 0
         if restarts >= args.max_restarts:
             write_log("ядро не поднимается после %d попыток — сторож останавливается" % restarts)
             return 1
         restarts += 1
-        write_log("ядро не найдено — перезапускаю (попытка %d из %d)" % (restarts, args.max_restarts))
+        write_log("ядро не отвечает — перезапускаю (попытка %d из %d)" % (restarts, args.max_restarts))
         start_core(root, args.token, args.port)
         time.sleep(WARMUP)
         if args.once:

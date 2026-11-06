@@ -79,13 +79,25 @@ class TrimSilenceTests(unittest.TestCase):
 class WindowTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     """Окна фиксированной длины: модель экспортирована под 5 секунд."""
 
-    def test_short_audio_is_padded_to_window(self):
+    def test_short_audio_is_padded_by_repeat(self):
+        # Добиваем ПОВТОРОМ сигнала, а не тишиной: тишина сдвигала статистику
+        # нормализации ECAPA и «размывала» отпечаток короткой фразы.
         data = numpy.ones(16000, dtype="float32")
         windows = list(eng.OnnxEngine._windows(data, 80000))
         self.assertEqual(len(windows), 1)
         self.assertEqual(windows[0].size, 80000)
         self.assertAlmostEqual(float(windows[0][0]), 1.0)
-        self.assertAlmostEqual(float(windows[0][-1]), 0.0)
+        self.assertAlmostEqual(float(windows[0][-1]), 1.0, msg="хвост должен продолжать сигнал")
+
+    def test_pad_repeat_basics(self):
+        short = numpy.arange(1000, dtype="float32")
+        out = eng.pad_repeat(short, 2500)
+        self.assertEqual(out.size, 2500)
+        self.assertTrue(numpy.array_equal(out[:1000], short), "начало сигнала испорчено")
+        self.assertAlmostEqual(float(out[1500]), 500.0, msg="сигнал должен повторяться")
+        self.assertEqual(eng.pad_repeat(numpy.arange(3000, dtype="float32"), 2500).size, 2500)
+        self.assertEqual(eng.pad_repeat(numpy.array([], dtype="float32"), 10).size, 10)
+        self.assertTrue(numpy.allclose(eng.pad_repeat(numpy.array([], dtype="float32"), 10), 0.0))
 
     def test_long_audio_is_split_with_hop(self):
         data = numpy.arange(80000 * 2, dtype="float32")

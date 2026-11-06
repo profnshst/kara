@@ -172,8 +172,13 @@ class ImmediateThread:
             self._target()
 
 
-def write_wav(path: Path, seconds=1.5, rate=16000, freq=440.0) -> Path:
-    """Настоящий wav на диске: инструмент должен читать файлы, а не заглушки."""
+def write_wav(path: Path, seconds=3.0, rate=16000, freq=440.0) -> Path:
+    """Настоящий wav на диске: инструмент должен читать файлы, а не заглушки.
+
+    Длина по умолчанию — 3 секунды: ядро принимает в профиль только записи от
+    VOICE_ENROLL_MIN_SECONDS (2 с), потому что из короткой фразы отпечаток голоса
+    выходит шумным. Это требование владельца — фразы по 3–5 секунд.
+    """
     import numpy
 
     frames = int(seconds * rate)

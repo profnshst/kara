@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 from pathlib import Path
 
 from openai import OpenAI
@@ -134,31 +135,135 @@ async def validate_key(loop, key: str) -> tuple[bool, str]:
     return await loop.run_in_executor(None, _validate_sync, key)
 
 
+#: Начало ключа ZvenoAI: по нему вытаскиваем ключ из «грязного» буфера.
+KEY_PREFIX = "sk-"
+
+#: Ключ внутри произвольного текста: из буфера приходит и «ZVENOAI_API_KEY=sk-…»,
+#: и «ключ: sk-…». Ищем шаблон, а не первое слово: иначе в поле уезжает обёртка.
+KEY_IN_TEXT = re.compile(r"sk-[A-Za-z0-9_\-]{8,}", re.IGNORECASE)
+
+#: Подсказка про вставку. Без неё владелец пробует привычное «правая кнопка →
+#: Вставить», а у поля ввода tkinter своего меню нет вовсе — выглядит как
+#: «ключ не вставляется».
+PASTE_HINT = (
+    "Вставь ключ: Ctrl+V, правая кнопка мыши → «Вставить» "
+    "или кнопка «Вставить из буфера»."
+)
+
+
+def clean_key(text) -> str:
+    """Приводит вставленный текст к ключу.
+
+    Из буфера часто приходит лишнее: перевод строки, кавычки, слова вокруг
+    («ключ: sk-…», «ZVENOAI_API_KEY="sk-…"»). Поэтому сначала ищем по шаблону сам
+    ключ, и только если его нет — берём первое слово как есть.
+    """
+    if text is None:
+        return ""
+    cleaned = str(text).replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
+    cleaned = cleaned.strip("\"'«» ")
+    if not cleaned:
+        return ""
+    found = KEY_IN_TEXT.search(cleaned)
+    if found:
+        return found.group(0)
+    return cleaned.split()[0].strip("\"'«»,;:")
+
+
+def insert_from_clipboard(entry, widget=None) -> str:
+    """Вставляет ключ из буфера в поле и возвращает подсказку для человека.
+
+    Отдельная функция, потому что к ней привязаны и кнопка, и правая кнопка
+    мыши, и Ctrl+V: так вставка работает даже если окно не получило фокус
+    (клик мышью доходит всегда), и это можно проверить тестом без живой GUI.
+    """
+    source = widget if widget is not None else entry
+    try:
+        raw = source.clipboard_get()
+    except Exception:  # noqa: BLE001 — пустой буфер или чужой формат
+        return "Буфер обмена пуст или недоступен — скопируй ключ и нажми ещё раз."
+    key = clean_key(raw)
+    if not key:
+        return "В буфере нет текста с ключом."
+    try:
+        entry.delete(0, "end")
+        entry.insert(0, key)
+    except Exception:  # noqa: BLE001 — поле может быть уже уничтожено
+        return "Не удалось вставить ключ в поле."
+    return "Вставила ключ (%d символов)." % len(key)
+
+
 def _dialog() -> str:
     try:
         import tkinter as tk
 
         result = {"key": ""}
 
-        def confirm() -> None:
-            result["key"] = entry.get().strip()
+        def confirm(event=None) -> str:
+            result["key"] = clean_key(entry.get())
             root.destroy()
+            return "break"
 
         root = tk.Tk()
         root.title("Кара — API-ключ ZvenoAI")
-        root.geometry("560x150")
+        root.geometry("620x230")
         root.attributes("-topmost", True)
         tk.Label(root, text="Вставь свой ключ с zveno.ai (начинается с sk-):", anchor="w").pack(
             fill="x", padx=14, pady=(14, 6)
         )
         entry = tk.Entry(root)
         entry.pack(fill="x", padx=14)
-        entry.focus_set()
+        status = tk.Label(root, text=PASTE_HINT, anchor="w", justify="left", wraplength=580)
+        status.pack(fill="x", padx=14, pady=(6, 0))
+
+        def paste(event=None) -> str:
+            status.config(text=insert_from_clipboard(entry, root))
+            try:
+                entry.focus_set()
+            except Exception:  # noqa: BLE001 — фокус не критичен: текст уже вставлен
+                pass
+            return "break"
+
+        # Правая кнопка мыши: у Entry в tkinter своего меню нет, а на Windows
+        # «правая кнопка → Вставить» — привычный способ.
+        menu = tk.Menu(root, tearoff=0)
+        menu.add_command(label="Вставить", command=paste)
+        menu.add_command(label="Выделить всё", command=lambda: entry.select_range(0, "end"))
+        menu.add_command(label="Очистить", command=lambda: entry.delete(0, "end"))
+
+        def popup(event) -> None:
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
+        entry.bind("<Button-3>", popup)
+        entry.bind("<Control-v>", paste)
+        entry.bind("<Control-V>", paste)
+        entry.bind("<Shift-Insert>", paste)
+        entry.bind("<Return>", confirm)
+        entry.bind("<Control-a>", lambda event: (entry.select_range(0, "end"), "break")[1])
+
         row = tk.Frame(root)
         row.pack(fill="x", padx=14, pady=12)
-        tk.Button(row, text="Сохранить и проверить", command=confirm).pack(side="left")
+        tk.Button(row, text="Вставить из буфера", command=paste).pack(side="left")
+        tk.Button(row, text="Сохранить и проверить", command=confirm).pack(side="left", padx=(8, 0))
         tk.Button(row, text="Отмена", command=root.destroy).pack(side="left", padx=(8, 0))
         root.protocol("WM_DELETE_WINDOW", root.destroy)
+
+        # Фоновая программа в Windows не всегда получает фокус: система отдаёт
+        # его только активному приложению, и тогда Ctrl+V уходит «в пустоту».
+        # Просим фокус явно, повторяем чуть позже — а вставка мышью работает
+        # в любом случае.
+        def grab_focus() -> None:
+            for action in (root.lift, root.focus_force, entry.focus_force):
+                try:
+                    action()
+                except Exception:  # noqa: BLE001 — фокус не важнее диалога
+                    pass
+
+        grab_focus()
+        root.after(150, grab_focus)
         root.mainloop()
         return result["key"]
     except Exception:
@@ -211,10 +316,19 @@ def _dialog_win32() -> str:
                     n = user32.GetWindowTextLengthW(state["edit"])
                     buf = ctypes.create_unicode_buffer(n + 1)
                     user32.GetWindowTextW(state["edit"], buf, n + 1)
-                    state["key"] = buf.value.strip()
+                    state["key"] = clean_key(buf.value)
                     user32.DestroyWindow(hwnd)
                 elif cid == 2:
                     user32.DestroyWindow(hwnd)
+                elif cid == 3 and state["edit"]:
+                    # Кнопка «Вставить»: WM_PASTE прямо в поле. Нужна потому, что
+                    # окно могло не получить фокус — тогда Ctrl+V не доходит.
+                    user32.SendMessageW(state["edit"], 0x0302, 0, 0)
+                return 0
+            if msg == 0x007B and state["edit"]:
+                # Правая кнопка мыши по полю: у EDIT в Win32 своего меню нет,
+                # поэтому привычное «правая кнопка → Вставить» просто вставляет.
+                user32.SendMessageW(state["edit"], 0x0302, 0, 0)
                 return 0
             if msg == 0x0010:
                 user32.DestroyWindow(hwnd)
@@ -294,14 +408,26 @@ def _dialog_win32() -> str:
         user32.SendMessageW(hc, 0x0030, hfont, 1)
         return hc
 
-    make_ctrl("STATIC", "Вставь свой ключ с zveno.ai (начинается с sk-):", 0, 0, 16, 18, client_w - 32, 20, 0)
+    make_ctrl(
+        "STATIC",
+        "Вставь ключ с zveno.ai (начинается с sk-): Ctrl+V или кнопка «Вставить»",
+        0, 0, 16, 18, client_w - 32, 20, 0,
+    )
     edit_h = make_ctrl("EDIT", "", 0x00800000 | 0x00010000 | 0x0080, 0x200, 16, 46, client_w - 32, 24, 200)
+    make_ctrl("BUTTON", "Вставить", 0x00010000, 0, 16, 104, 128, 30, 3)
     make_ctrl("BUTTON", "Сохранить", 0x00000001 | 0x00010000 | 0x00020000, 0, client_w - 144, 104, 128, 30, 1)
     make_ctrl("BUTTON", "Отмена", 0x00010000, 0, client_w - 280, 104, 128, 30, 2)
     state["edit"] = edit_h
 
     user32.ShowWindow(hwnd, 5)
+    # ASFW_ANY: без этого Windows не отдаёт фокус фоновой программе и Ctrl+V не
+    # доходит до поля — тогда спасает кнопка «Вставить».
+    try:
+        user32.AllowSetForegroundWindow(-1)
+    except Exception:  # noqa: BLE001 — на старых системах функции может не быть
+        pass
     user32.SetForegroundWindow(hwnd)
+    user32.BringWindowToTop(hwnd)
     user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0043)
     user32.SetFocus(edit_h)
 

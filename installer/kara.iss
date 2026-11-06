@@ -1,4 +1,4 @@
-#define MyAppName "Kara"
+﻿#define MyAppName "Kara"
 #ifndef MyAppVersion
   #define MyAppVersion "1.1.0"
 #endif
@@ -37,14 +37,14 @@ Name: "autostart"; Description: "Запускать Кара при входе �
 Source: "stage\Kara\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\scripts\start_kara.ps1"""; IconFilename: "{app}\assets\icon\kara.ico"; Comment: "Кара — голосовой ассистент"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\scripts\start_kara.ps1"""; IconFilename: "{app}\assets\icon\kara.ico"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; IconFilename: "{app}\assets\icon\kara.ico"; Comment: "Кара — голосовой ассистент"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; IconFilename: "{app}\assets\icon\kara.ico"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\scripts\start_kara.ps1"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: "wscript.exe //B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\scripts\start_kara.ps1"""; Description: "Запустить Кара"; Flags: postinstall skipifsilent runasoriginaluser nowait
+Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; Description: "Запустить Кара"; Flags: postinstall skipifsilent runasoriginaluser nowait
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"

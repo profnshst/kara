@@ -1,4 +1,4 @@
-﻿# Запуск Kara из установленной копии.
+# Запуск Kara из установленной копии.
 # Все пути считаются от расположения скрипта: {app}\scripts\start_kara.ps1
 # Без переносов строк через обратный апостроф: скрипт запускает powershell.exe 5.1.
 $ErrorActionPreference = 'SilentlyContinue'
@@ -68,13 +68,15 @@ if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirector
 # Сторож: если ядро упадёт (нативный крах в C-библиотеке), оно поднимется само,
 # а не оставит окно без ответов. Завершается вместе с окном.
 #
-# Запускаем через WMI, а не Start-Process: при запуске того же powershell.exe с
-# перенаправлением вывода Start-Process не возвращает управление — лаунчер
-# зависал на этом шаге минутами (проверено), а процесс, созданный через WMI, не
-# наследует наши дескрипторы, поэтому лаунчер завершается сразу.
-$watchdog = Join-Path $PSScriptRoot 'watchdog_core.ps1'
-$watchdogCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $watchdog + '" -Root "' + $root + '" -Token ' + $env:KARA_BRIDGE_TOKEN
-$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $watchdogCmd }
-if ($created.ReturnValue -ne 0) {
-  "сторож не запустился (код $($created.ReturnValue))" | Add-Content -LiteralPath (Join-Path $logDir 'watchdog.err.log') -Encoding UTF8
+# Сторож — это pythonw.exe: у него НЕТ консоли, поэтому окно командной строки
+# появиться не может. Раньше здесь запускался powershell.exe через WMI, и в
+# Windows 11 его консоль отдавалась Windows Terminal — «-WindowStyle Hidden»
+# такое окно не скрывает, поэтому рядом с Карой висело окно «powershell.exe»
+# (жалоба владельца 06.11.2026). Заодно ушёл и WMI: Start-Process с pythonw
+# возвращает управление сразу.
+$watchdog = Join-Path $PSScriptRoot 'watchdog_core.py'
+if (Test-Path -LiteralPath $watchdog) {
+  Start-Process -FilePath $pyw -ArgumentList '-u', $watchdog, '--root', $root, '--port', $bridgePort, '--token', $env:KARA_BRIDGE_TOKEN -WorkingDirectory $root -WindowStyle Hidden
+} else {
+  "сторож не найден: $watchdog" | Add-Content -LiteralPath (Join-Path $logDir 'watchdog.err.log') -Encoding UTF8
 }

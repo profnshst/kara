@@ -1,0 +1,145 @@
+"""Сторож ядра Кары: поднимает его заново, если ядро упало, а окно живо.
+
+Зачем нужен: крах в C-библиотеке (например, в звуковом стеке PortAudio) убивает
+процесс целиком — окно остаётся на экране, но Кара не отвечает.
+
+Почему на pythonw, а не на PowerShell: powershell.exe — консольная программа, и
+любой её запуск создаёт окно консоли. В Windows 11 консоль отдаётся Windows
+Terminal, а `-WindowStyle Hidden` её НЕ скрывает — рядом с Карой висело окно
+«powershell.exe» (жалоба владельца 06.11.2026). У pythonw консоли нет вообще,
+поэтому окно появиться не может.
+
+Логика (та же, что была у скрипта):
+* каждые ``--interval`` секунд проверяем, живо ли окно Кары: если закрылось —
+  сторож завершается;
+* если порт моста не отвечает (ядро ушло) — запускаем его заново;
+* не больше ``--max-restarts`` перезапусков, иначе останавливаемся.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+#: Как часто проверяем состояние.
+INTERVAL = 5.0
+#: Сколько ждём после перезапуска, прежде чем проверять снова.
+WARMUP = 10.0
+#: Сколько перезапусков допускаем за сеанс.
+MAX_RESTARTS = 5
+#: Сколько ждём ответа порта.
+PORT_TIMEOUT = 0.3
+
+
+def logs_dir() -> Path:
+    folder = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Kara" / "logs"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def write_log(text: str) -> None:
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(logs_dir() / "watchdog.log", "a", encoding="utf-8") as handle:
+            handle.write("%s %s\n" % (stamp, text))
+    except OSError:
+        pass
+
+
+def port_alive(host: str, port: int) -> bool:
+    """Отвечает ли мост ядра: это и есть признак живого ядра."""
+    try:
+        with socket.socket() as sock:
+            sock.settimeout(PORT_TIMEOUT)
+            return sock.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+
+
+def window_alive() -> bool:
+    """Запущено ли окно Кары (Kara.exe)."""
+    try:
+        result = subprocess.run(
+            ["tasklist", "/fi", "imagename eq Kara.exe", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:  # noqa: BLE001 — сбой проверки не повод выходить
+        return True
+    return "kara.exe" in (result.stdout or "").lower()
+
+
+def start_core(root: Path, token: str, port: int) -> bool:
+    """Поднимает ядро заново: pythonw, без окна, с логами в файлы."""
+    pythonw = root / "python" / "pythonw.exe"
+    if not pythonw.is_file():
+        pythonw = root / "python" / "python.exe"
+    if not pythonw.is_file():
+        write_log("нет pythonw.exe — ядро поднять нечем")
+        return False
+    env = dict(os.environ)
+    if token:
+        env["KARA_BRIDGE_TOKEN"] = token
+    env["KARA_BRIDGE_PORT"] = str(port)
+    logs = logs_dir()
+    try:
+        with open(logs / "stdout.log", "a", encoding="utf-8") as out, open(
+            logs / "stderr.log", "a", encoding="utf-8"
+        ) as err:
+            subprocess.Popen(
+                [str(pythonw), "-u", "-m", "core.main"],
+                cwd=str(root),
+                env=env,
+                stdout=out,
+                stderr=err,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+    except OSError as exc:
+        write_log("ядро не запустилось: %s" % exc.__class__.__name__)
+        return False
+    return True
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Сторож ядра Кары")
+    parser.add_argument("--root", required=True, help="папка установки Кары")
+    parser.add_argument("--port", type=int, default=9876)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--token", default="")
+    parser.add_argument("--interval", type=float, default=INTERVAL)
+    parser.add_argument("--max-restarts", type=int, default=MAX_RESTARTS)
+    parser.add_argument("--once", action="store_true", help="одна проверка (для тестов)")
+    args = parser.parse_args(argv)
+
+    root = Path(args.root)
+    write_log("сторож запущен (root=%s, токен есть: %s)" % (root, bool(args.token)))
+    restarts = 0
+    while True:
+        time.sleep(args.interval)
+        if not window_alive():
+            write_log("окно закрыто — сторож завершает работу")
+            return 0
+        if port_alive(args.host, args.port):
+            if args.once:
+                return 0
+            continue
+        if restarts >= args.max_restarts:
+            write_log("ядро не поднимается после %d попыток — сторож останавливается" % restarts)
+            return 1
+        restarts += 1
+        write_log("ядро не найдено — перезапускаю (попытка %d из %d)" % (restarts, args.max_restarts))
+        start_core(root, args.token, args.port)
+        time.sleep(WARMUP)
+        if args.once:
+            return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

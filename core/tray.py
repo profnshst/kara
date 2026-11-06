@@ -26,12 +26,20 @@ def contact_line() -> str:
 
 
 def autostart_command() -> str:
-    """Команда автозапуска считается от текущего расположения проекта.
+    """Команда автозапуска — через скрытый стартер, а не powershell.exe напрямую.
 
-    Путь не зашит в реестр: при переносе папки пункт «Автозапуск» надо
-    переключить заново, но в реестр попадёт актуальный путь.
+    powershell.exe — консольная программа, и её консоль в Windows 11 отдаётся
+    Windows Terminal: ключ «-WindowStyle Hidden» такое окно НЕ скрывает, поэтому
+    при автозапуске рядом с Карой появлялось окно командной строки (жалоба
+    владельца 06.11.2026). Стартер kara_launch.vbs запускает скрипт со скрытым
+    окном. Путь не зашит: при переносе папки пункт «Автозапуск» надо переключить
+    заново, но в реестр попадёт актуальный путь.
     """
-    script = paths.PROJECT_ROOT / "scripts" / "start_kara.ps1"
+    root = paths.PROJECT_ROOT
+    script = root / "scripts" / "start_kara.ps1"
+    starter = root / "scripts" / "kara_launch.vbs"
+    if starter.is_file():
+        return 'wscript.exe //B //Nologo "%s" "%s"' % (starter, script)
     return (
         "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
         '-File "' + str(script) + '"'

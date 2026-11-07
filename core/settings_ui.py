@@ -179,12 +179,31 @@ def do_show_memory(kara, loop) -> None:
 
 
 def do_clear_memory(kara, loop) -> None:
-    """Чистит долгосрочную память (файл memory.md)."""
+    """Чистит долгосрочную память (файл memory.md).
+
+    Подтверждение спрашиваем ЗДЕСЬ, а не в кнопке окна: иначе любой новый
+    вызывающий (пункт меню, плагин, будущая правка) обошёл бы вопрос и стёр
+    память молча. Пустая память вопроса не требует — сразу говорим об этом.
+    """
+    try:
+        from . import memory as memory_mod
+
+        facts = memory_mod.facts()
+    except Exception as e:  # noqa: BLE001 — память не должна ронять окно
+        _log.warning("Память недоступна: %s", e.__class__.__name__)
+        facts = []
+    if not facts:
+        note(kara, loop, "Память и так пуста — чистить нечего.")
+        return
+    if not ask_yes_no(
+        WINDOW_TITLE,
+        "Очистить долгосрочную память Кары?\n\nЗаписей: %d. Отменить это будет нельзя."
+        % len(facts),
+    ):
+        return
 
     async def clear() -> None:
         try:
-            from . import memory as memory_mod
-
             await asyncio.to_thread(memory_mod.clear)
         except Exception as e:  # noqa: BLE001
             _log.warning("Не удалось очистить память: %s", e.__class__.__name__)
@@ -796,13 +815,11 @@ def _build_memory_tab(frame, kara, loop) -> None:
     """Вкладка «Память и журналы»."""
     from tkinter import ttk
 
-    def _clear_memory() -> None:
-        if ask_yes_no(WINDOW_TITLE, "Очистить долгосрочную память Кары?"):
-            do_clear_memory(kara, loop)
-
+    # Подтверждение живёт внутри do_clear_memory: кнопка только зовёт обработчик,
+    # чтобы вопрос нельзя было обойти другим вызывающим.
     rows = (
         ("Что Кара помнит…", lambda: do_show_memory(kara, loop)),
-        ("Очистить память", _clear_memory),
+        ("Очистить память", lambda: do_clear_memory(kara, loop)),
         ("Очистить историю", lambda: do_clear_history(kara, loop)),
         ("Журнал действий…", lambda: do_show_journal(kara, loop)),
         ("Журнал проблем…", lambda: do_show_problems(kara, loop)),

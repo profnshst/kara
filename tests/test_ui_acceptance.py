@@ -429,17 +429,21 @@ class SettingsWindowTests(UiCase, unittest.TestCase):
                 command()
 
     def test_clear_memory_asks_confirmation(self):
-        """«Очистить память» без подтверждения ничего не чистит."""
+        """«Очистить память» без подтверждения ничего не чистит.
+
+        Вопрос теперь задаёт сам обработчик (task-32), а кнопка только зовёт его:
+        так подтверждение нельзя обойти другим вызывающим. Проверяем через кнопку
+        по-настоящему — с настоящим обработчиком и ответом «нет».
+        """
+        from core import memory, paths
+
+        memory.add("Пользователя зовут Дмитрий")
+        target = paths.resolve("memory.md")
+        before = target.read_bytes()
         self.open_window()
-        called = []
-        with mock.patch.object(settings_ui, "do_clear_memory",
-                               side_effect=lambda *a: called.append(True)):
-            for answer in (False, True):
-                called.clear()
-                with mock.patch.object(settings_ui, "ask_yes_no", return_value=answer):
-                    self.buttons("Очистить память")[0].kwargs["command"]()
-                self.assertEqual(bool(called), answer,
-                                 "подтверждение %s не учтено" % answer)
+        with mock.patch.object(settings_ui, "ask_yes_no", return_value=False):
+            self.buttons("Очистить память")[0].kwargs["command"]()
+        self.assertEqual(target.read_bytes(), before, "память стёрта без подтверждения")
 
     def test_forget_voices_asks_confirmation_and_keeps_files(self):
         """«Забыть профиль…» без подтверждения файлы не удаляет."""

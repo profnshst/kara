@@ -1724,15 +1724,20 @@ class Kara:
     # --- инструменты: доступ, диспетчер, аварийный стоп ----------------------
 
     def _access_mode(self) -> str:
-        """Текущий режим доступа. Меняет ТОЛЬКО пользователь (трей/настройки)."""
-        from .tools import MODE_ORDER, MODE_SANDBOX
-        from .tools.registry import MODE_TITLES
+        """Текущий режим доступа. Меняет ТОЛЬКО пользователь (трей/настройки).
 
-        mode = str(self.settings.get("access_mode") or MODE_SANDBOX).strip().lower()
+        Неизвестное значение откатываем в САМУЮ ОГРАНИЧЕННУЮ ступень — «только
+        чтение», а не в песочницу: если человек выбрал read, откат в sandbox был
+        бы расширением прав (запись разрешена). Ограничение терять нельзя, даже
+        когда настройки поправили в обход валидации.
+        """
+        from .tools import MODE_ORDER, MODE_READ
+
+        mode = str(self.settings.get("access_mode") or "").strip().lower()
         if mode not in MODE_ORDER:
-            _log.warning("Неизвестный режим доступа %r — беру режим песочницы", mode)
-            self.settings["access_mode"] = MODE_SANDBOX
-            return MODE_SANDBOX
+            _log.warning("Неизвестный режим доступа %r — беру «только чтение»", mode)
+            self.settings["access_mode"] = MODE_READ
+            return MODE_READ
         return mode
 
     def _workdir(self) -> Path:

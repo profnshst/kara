@@ -393,12 +393,57 @@ class HandlerTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Пока ничего важного", kara.bridge.blocks()[-1]["text"])
 
     async def test_clear_memory_calls_module(self):
+        from core import memory
+
         kara = self.make_kara()
+        memory.add("Пользователя зовут Дмитрий")
         called = []
-        with mock.patch("core.memory.clear", lambda: called.append(True)):
+        with mock.patch.object(settings_ui, "ask_yes_no", lambda *a: True), mock.patch(
+            "core.memory.clear", lambda: called.append(True)
+        ):
             settings_ui.do_clear_memory(kara, asyncio.get_running_loop())
             await asyncio.sleep(0.2)
         self.assertEqual(called, [True])
+
+    async def test_clear_memory_declined_keeps_file(self):
+        """Прямой вызов обработчика (без кнопки): «нет» — память не тронута."""
+        from core import memory, paths
+
+        kara = self.make_kara()
+        memory.add("Пользователя зовут Дмитрий")
+        target = paths.resolve("memory.md")
+        before = target.read_bytes()
+        asked = []
+        with mock.patch.object(
+            settings_ui, "ask_yes_no", lambda *a: asked.append(a) or False
+        ):
+            settings_ui.do_clear_memory(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.2)
+        self.assertEqual(len(asked), 1, "обработчик не спросил подтверждения")
+        self.assertEqual(target.read_bytes(), before, "память стёрта без согласия")
+        self.assertEqual(memory.facts(), ["Пользователя зовут Дмитрий"])
+
+    async def test_clear_memory_confirmed_clears(self):
+        from core import memory
+
+        kara = self.make_kara()
+        memory.add("Пользователя зовут Дмитрий")
+        with mock.patch.object(settings_ui, "ask_yes_no", lambda *a: True):
+            settings_ui.do_clear_memory(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.3)
+        self.assertEqual(memory.facts(), [])
+        self.assertTrue(any("очищена" in note for note in kara.bridge.notes()))
+
+    async def test_clear_memory_empty_does_not_ask(self):
+        asked = []
+        kara = self.make_kara()
+        with mock.patch.object(
+            settings_ui, "ask_yes_no", lambda *a: asked.append(a) or True
+        ):
+            settings_ui.do_clear_memory(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.1)
+        self.assertEqual(asked, [], "на пустой памяти спрашивать нечего")
+        self.assertTrue(any("пуста" in note for note in kara.bridge.notes()))
 
     async def test_show_problems_reads_file(self):
         kara = self.make_kara()
@@ -547,6 +592,46 @@ class ThresholdTests(SettingsUiTestCase, unittest.TestCase):
         self.assertIs(kara.settings["ignore_other_voices"], True)
         self.assertIs(config.load_settings()["ignore_other_voices"], True)
         self.assertGreaterEqual(kara.applied, 1)
+
+
+class AccessFallbackTests(SettingsUiTestCase, unittest.TestCase):
+    """Откат режима доступа обязан идти в сторону ограничения (task-32).
+
+    Если в `kara.settings` попал мусор (правка в обход валидации, старый файл,
+    чужой код), ядро не должно «поднимать» права до песочницы: человек мог
+    выбрать «только чтение», и откат в sandbox — это расширение прав.
+    """
+
+    def make_kara_with_mode(self, value):
+        from core import main as main_mod
+
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.settings = dict(config.DEFAULTS)
+        kara.settings["access_mode"] = value
+        return kara
+
+    def test_garbage_mode_falls_back_to_read(self):
+        for junk in ("полный доступ", 42, None, [], "", "sandbox2"):
+            with self.subTest(junk=junk):
+                kara = self.make_kara_with_mode(junk)
+                self.assertEqual(kara._access_mode(), "read", "откат не в сторону ограничения")
+                self.assertEqual(kara.settings["access_mode"], "read")
+
+    def test_fallback_is_not_sandbox(self):
+        kara = self.make_kara_with_mode("полный доступ")
+        self.assertNotEqual(kara._access_mode(), "sandbox", "откат расширил права")
+
+    def test_known_modes_pass_through(self):
+        for mode in ("read", "sandbox", "workdir"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.make_kara_with_mode(mode)._access_mode(), mode)
+
+    def test_missing_key_falls_back_to_read(self):
+        from core import main as main_mod
+
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.settings = {}
+        self.assertEqual(kara._access_mode(), "read")
 
 
 class HelperTests(SettingsUiTestCase, unittest.TestCase):

@@ -96,6 +96,19 @@ class StopScriptSourceTests(unittest.TestCase):
                     self.assertFalse(line.strip().startswith("exit"),
                                      "exit в скрипте завершит и вызывающий start_kara.ps1")
 
+    def test_scripts_protect_caller_and_ancestors(self):
+        """Себя, предков и вызывающего скрипт не гасит (иначе убивает сборку)."""
+        for label, path in STOP_SCRIPTS:
+            with self.subTest(script=label):
+                source = path.read_text(encoding="utf-8-sig")
+                self.assertIn("param(", source, "нет параметра -CallerPid")
+                self.assertIn("$CallerPid", source)
+                self.assertIn("Get-ProtectedPids", source)
+                self.assertIn("[int]$PID", source, "свой PID не защищён")
+                self.assertIn("ParentProcessId", source, "предки не защищены")
+                self.assertIn("$cmd.Contains('stop_kara.ps1')", source,
+                              "процесс, запускающий этот скрипт, не защищён")
+
 
 @unittest.skipUnless(WINDOWS and POWERSHELL, "нужен Windows и PowerShell")
 class StopScriptBehaviourTests(KaraTestCase, unittest.TestCase):
@@ -209,6 +222,44 @@ class StopScriptBehaviourTests(KaraTestCase, unittest.TestCase):
                 self.assertIn("PID", content)
                 self.assertNotIn("--token", content, "в лог попала командная строка с токеном")
 
+    def _wrapper(self, label):
+        """Обёртка-вызывающий: её командная строка содержит корень и core.main."""
+        stand = self.stands[label]
+        wrapper = stand["root"] / "scripts" / "wrapper.ps1"
+        wrapper.write_text(
+            "$ErrorActionPreference = 'SilentlyContinue'\r\n"
+            "Write-Output 'before-stop'\r\n"
+            "& (Join-Path $PSScriptRoot 'stop_kara.ps1')\r\n"
+            "Write-Output 'after-stop'\r\n",
+            encoding="utf-8-sig")
+        return wrapper
+
+    def test_caller_survives_while_watchdog_and_core_die(self):
+        """Скрипт не должен гасить своего вызывающего (иначе сборка падала с -1).
+
+        Обёртку запускаем с лишним аргументом «core.main»: так её командная
+        строка похожа на командную строку сборки, из-за которой дефект и
+        проявлялся.
+        """
+        for label, stand in self.stands.items():
+            with self.subTest(script=label):
+                wrapper = self._wrapper(label)
+                watchdog = self.spawn(["-u", str(stand["watchdog"]),
+                                       "--root", str(stand["root"])])
+                core = self.spawn(["-c", "import time; time.sleep(120)",
+                                   str(stand["root"]), "-m", "core.main"])
+                time.sleep(0.8)
+                result = subprocess.run(
+                    [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                     "-File", str(wrapper), "core.main"],
+                    capture_output=True, text=True, timeout=60, env=stand["env"])
+                self.assertEqual(result.returncode, 0,
+                                 "вызывающий погиб (%s): %r" % (label, result.stdout + result.stderr))
+                self.assertIn("after-stop", result.stdout,
+                              "вызывающий не дожил до конца (%s): %r" % (label, result.stdout))
+                self.assertTrue(self.wait_dead(watchdog), "сторож выжил (%s)" % label)
+                self.assertTrue(self.wait_dead(core), "ядро выжило (%s)" % label)
+
 
 class PackagingTests(unittest.TestCase):
     """Питон-кэш не должен уезжать в поставку, а .ps1 — терять BOM."""
@@ -240,6 +291,15 @@ class PackagingTests(unittest.TestCase):
         source = BUILD_PS1.read_text(encoding="utf-8-sig")
         self.assertIn("installedStop", source)
         self.assertIn("Programs\\Kara\\scripts\\stop_kara.ps1", source)
+
+    def test_build_passes_caller_pid_and_reports_stop_step(self):
+        # Шаг остановки не должен убивать саму сборку: передаём свой PID, ловим
+        # ошибку шага и отмечаем в логе, что мы живы и продолжаем.
+        source = BUILD_PS1.read_text(encoding="utf-8-sig")
+        self.assertIn("-CallerPid $PID", source)
+        self.assertIn("$stopProblems", source)
+        self.assertIn("Шаг остановки завершился с ошибкой", source)
+        self.assertIn("продолжаю сборку", source)
 
     @unittest.skipUnless(STAGE_SCRIPTS.is_dir(), "стенда нет")
     def test_stage_scripts_have_no_python_cache(self):

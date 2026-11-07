@@ -56,18 +56,31 @@ if (-not $Iscc -and -not $SkipInstaller) {
 }
 
 Step "Kara ${version}: подготовка"
-# Сначала дерево разработки — своим скриптом (он гасит dev-ядро, окно и Godot).
-& (Join-Path $root 'scripts\stop_kara.ps1') | Out-Null
-# И установленную копию, если она есть: её сторож живёт в своём корне, поэтому
-# скрипт дерева его не видит и не гасит. А он поднимал ядро прямо во время
-# сборки — из-за этого установленную Кару приходилось останавливать руками
-# (найдено на репетиции «новой машины», task-39/40). Останавливаем её скриптом
-# из самой установки: он отбирает процессы по своему корню.
+# Остановку делают наши же скрипты. Они не гасят себя и вызывающего — иначе
+# сборка обрывалась прямо на этом шаге с кодом -1 (нашлась беда на репетиции
+# «новой машины», task-39/40). Свой PID передаём явно, а ошибку шага показываем
+# строкой, а не молчаливым падением.
+# Дерево разработки — своим скриптом (dev-ядро, окно, Godot); установленную
+# копию — её же скриптом: её сторож живёт в другом корне, скрипт дерева его не
+# видит, а он поднимал ядро прямо во время сборки.
+$stopProblems = @()
+$stopScripts = @(Join-Path $root 'scripts\stop_kara.ps1')
 $installedStop = Join-Path $env:LOCALAPPDATA 'Programs\Kara\scripts\stop_kara.ps1'
-if (Test-Path -LiteralPath $installedStop) {
-  & $installedStop | Out-Null
+if (Test-Path -LiteralPath $installedStop) { $stopScripts += $installedStop }
+foreach ($stopScript in $stopScripts) {
+  try {
+    & $stopScript -CallerPid $PID | Out-Null
+  } catch {
+    $stopProblems += "$([IO.Path]::GetFileName($stopScript)): $($_.Exception.Message)"
+  }
 }
 Start-Sleep -Milliseconds 500
+if ($stopProblems.Count -gt 0) {
+  Write-Warning ("Шаг остановки завершился с ошибкой: " + ($stopProblems -join '; '))
+} else {
+  # Будь мы погашены скриптом остановки, этой строки в build.log не было бы.
+  Write-Host "Остановка выполнена, продолжаю сборку (PID $PID)" -ForegroundColor DarkGray
+}
 
 # --- стенд: чистим всё, кроме комплектного Python (это окружение, не исходники) ---
 Step "Очистка стенда (python/ сохраняется)"

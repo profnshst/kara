@@ -385,13 +385,20 @@ class Llm:
             return
         if not isinstance(data, list):
             return
-        msgs = [
-            m
-            for m in data
-            if isinstance(m, dict)
-            and m.get("role") in ("user", "assistant")
-            and isinstance(m.get("content"), str)
-        ]
+        msgs = []
+        for item in data:
+            if not isinstance(item, dict) or item.get("role") not in ("user", "assistant"):
+                continue
+            content = item.get("content")
+            if not isinstance(content, str):
+                continue
+            entry = {"role": item["role"], "content": content}
+            # Метка времени реплики (task-47). У старой истории её нет — это
+            # нормально: сообщение читается как раньше, без скобок и заглушек.
+            ts = item.get("ts")
+            if isinstance(ts, str) and ts.strip():
+                entry["ts"] = ts.strip()
+            msgs.append(entry)
         self._history = [self._history[0]] + msgs[-MAX_HISTORY:]
 
     def _save_history(self) -> None:
@@ -480,12 +487,42 @@ class Llm:
         )
         return re.sub(r"\s{2,}", " ", cleaned).strip()
 
-    def ask(self, text: str, image_b64=None, images=None, extra_text=None) -> str:
+    def _request_message(self, item: dict) -> dict:
+        """Сообщение для запроса: метка времени у реплик пользователя.
+
+        Метка строится ЗДЕСЬ, при сборке запроса, из сохранённого `ts` (момент
+        приёма реплики). Поэтому в истории, в окне и в озвучке текст остаётся
+        чистым, а метка живёт только во внутреннем контексте модели. У старой
+        истории `ts` нет — реплика уходит как раньше, без пустых скобок.
+        Лишние служебные поля (тот же `ts`) в запрос не попадают.
+        """
+        if not isinstance(item, dict) or item.get("role") != "user":
+            return item
+        content = item.get("content")
+        ts = item.get("ts")
+        if isinstance(content, str):
+            return {"role": "user", "content": clock.mark(content, ts) if ts else content}
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and ts:
+                    parts.append(
+                        {"type": "text", "text": clock.mark(str(part.get("text") or ""), ts)}
+                    )
+                else:
+                    parts.append(part)
+            return {"role": "user", "content": parts}
+        return {"role": "user", "content": content}
+
+    def ask(self, text: str, image_b64=None, images=None, extra_text=None, ts=None) -> str:
         if self._client is None:
             raise RuntimeError("API-ключ не настроен")
         full_text = text if not extra_text else text + "\n\n" + extra_text
         stored = full_text if len(full_text) <= 2000 else full_text[:2000] + " …"
-        self._history.append({"role": "user", "content": stored})
+        # Метка — момент ПРИЁМА реплики (её передаёт ядро): пока инструменты
+        # работают, часы идут, и «время отправки» было бы уже другим.
+        received = ts or clock.now_iso()
+        self._history.append({"role": "user", "content": stored, "ts": received})
         collected: list = []
         if image_b64:
             collected.append(image_b64)
@@ -498,11 +535,14 @@ class Llm:
                 content.append(
                     {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b}}
                 )
-            message = {"role": "user", "content": content}
+            message = {"role": "user", "content": content, "ts": received}
         else:
-            message = {"role": "user", "content": full_text}
+            message = {"role": "user", "content": full_text, "ts": received}
         self._history[0] = {"role": "system", "content": self._system_prompt()}
-        draft = self._history[:-1] + [message]
+        # В запрос реплики пользователя уходят с меткой времени (только там).
+        draft = [self._request_message(item) for item in self._history[:-1]] + [
+            self._request_message(message)
+        ]
         answer = ""
         asked_again = False
         for turn in range(SEARCH_MAX_TURNS + 1):

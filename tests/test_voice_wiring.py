@@ -226,7 +226,8 @@ class VoiceTestCase(_kara_testbase.KaraTestCase):
         kara.said = []
         kara.answered = []
 
-        async def fake_converse(text):
+        async def fake_converse(text, ts=None):
+            # ts — метка момента приёма реплики (task-47), для проверок не нужна.
             kara.answered.append(text)
 
         kara.converse = fake_converse

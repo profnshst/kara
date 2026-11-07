@@ -106,3 +106,36 @@ def stamp(fmt: str, moment: datetime.datetime = None) -> str:
 def moment_after(minutes: float) -> datetime.datetime:
     """Момент «сейчас плюс N минут»: напоминания считают время тем же «сейчас»."""
     return now() + datetime.timedelta(minutes=float(minutes))
+
+
+def now_iso() -> str:
+    """Метка момента приёма реплики: ISO с поясом (хранится вместе с сообщением).
+
+    Именно ISO, а не готовая строка: формат показа модели — дело отдельное, и
+    его можно менять, не переписывая историю диалога.
+    """
+    return now().replace(microsecond=0).isoformat()
+
+
+def mark_label(ts) -> str:
+    """«07.11.2026 22:41» из ISO-метки; пустая строка, если метки нет или она битая."""
+    if not ts:
+        return ""
+    try:
+        moment = datetime.datetime.fromisoformat(str(ts))
+    except (TypeError, ValueError):
+        return ""
+    return moment.strftime("%d.%m.%Y %H:%M")
+
+
+def mark(text: str, ts) -> str:
+    """«(07.11.2026 22:41) текст» — только для контекста модели, не для окна.
+
+    Без метки (старая история) возвращает текст как есть: ни пустых скобок, ни
+    заглушек.
+    """
+    label = mark_label(ts)
+    if not label:
+        return text
+    return "(%s) %s" % (label, text)
+

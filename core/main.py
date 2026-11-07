@@ -12,6 +12,7 @@ import asyncio
 import atexit
 import base64
 import faulthandler
+import functools
 import html
 import shutil
 import threading
@@ -775,7 +776,7 @@ class Kara:
 
         return await loop.run_in_executor(None, work)
 
-    async def ask_llm(self, *args) -> str:
+    async def ask_llm(self, *args, **kwargs) -> str:
         """Запрос к модели с таймаутом; у клиента свой лимит REQUEST_TIMEOUT.
 
         Пока идёт такой ход, включён признак «пользователь сам попросил»: он
@@ -783,6 +784,9 @@ class Kara:
         согласие — инструменты внутри хода не переспрашивают кнопками. Вне хода
         (кара что-то делает по своей инициативе) признак снят, и подтверждение
         спрашивается как раньше.
+
+        kwargs доходят до модели как есть: ядро передаёт сюда `ts` — момент
+        ПРИЁМА реплики (см. core/clock.py), а не момент отправки запроса.
         """
         loop = asyncio.get_running_loop()
         self._user_asked = True
@@ -798,7 +802,9 @@ class Kara:
         except Exception as e:  # noqa: BLE001 — инструменты не важнее ответа
             _log.debug("Диспетчер инструментов недоступен: %s", e.__class__.__name__)
         try:
-            future = loop.run_in_executor(None, self.llm.ask, *args)
+            future = loop.run_in_executor(
+                None, functools.partial(self.llm.ask, *args, **kwargs)
+            )
             try:
                 return await asyncio.wait_for(future, LLM_TIMEOUT)
             except asyncio.TimeoutError:
@@ -836,8 +842,12 @@ class Kara:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-    async def converse(self, text: str) -> None:
-        """Голосовой ход: вопрос → ответ → озвучка. Всегда возвращает покой."""
+    async def converse(self, text: str, ts: str = None) -> None:
+        """Голосовой ход: вопрос → ответ → озвучка. Всегда возвращает покой.
+
+        `ts` — момент приёма реплики (ядро берёт его у core/clock.py); если не
+        передан, метка поставится по времени вызова.
+        """
         # Новый ход: подробности в окно показываем заново, но один раз.
         self._details_shown = False
         shot = self.pending_shot
@@ -851,7 +861,9 @@ class Kara:
             if shot is not None:
                 _log.info("Прикладываю скриншот: %s", shot.title or "экран")
             await self.bridge.send({"type": "state", "state": "thinking"})
-            answer = await self.ask_llm(text, shot.b64 if shot is not None else None)
+            answer = await self.ask_llm(
+                text, shot.b64 if shot is not None else None, ts=ts or clock.now_iso()
+            )
             answer = self._clean_answer(answer)
             _log.info("Ответ получен: %s", log.content(answer))
             self._auto_show_answer_links(answer)
@@ -925,6 +937,10 @@ class Kara:
 
     async def voice_turn(self, path: str) -> None:
         """Голосовой ход целиком: проверка голоса → распознавание → ответ → озвучка."""
+        # Момент приёма реплики: запись уже у нас, значит человек закончил
+        # говорить. Распознавание и проверка голоса занимают время, и метка
+        # должна быть от приёма, а не от отправки запроса (task-47).
+        received = clock.now_iso()
         try:
             if self._enroll_active():
                 # Идёт запись профиля: это образец голоса, а не команда.
@@ -965,7 +981,7 @@ class Kara:
                     )
                 except Exception as e:
                     _log.warning("Ошибка скриншота: %s", e)
-            await self.converse(text)
+            await self.converse(text, ts=received)
         finally:
             await self._idle()
 
@@ -2275,6 +2291,9 @@ class Kara:
         # «Кто обращается» не должен тянуться с прошлого голосового хода.
         self._speaker = None
         text = str(payload.get("text") or "").strip()
+        # Момент приёма реплики: текст пришёл из окна именно сейчас. Вложения,
+        # ссылки и инструменты могут занять время — метка не должна «плыть».
+        received = clock.now_iso()
         files = [p for p in (payload.get("files") or []) if isinstance(p, str)]
         voice = bool(payload.get("voice", True))
         # Кто написал: окно пользователя (source нет) или другой клиент моста —
@@ -2348,7 +2367,7 @@ class Kara:
             if shot is not None:
                 images = images + [shot.b64]
             answer = await self.ask_llm(
-                text, None, images, "\n\n".join(texts + pages) or None
+                text, None, images, "\n\n".join(texts + pages) or None, ts=received
             )
             answer = self._clean_answer(answer)
             _log.info("Ответ получен: %s", log.content(answer))
@@ -2386,6 +2405,8 @@ class Kara:
         loop = asyncio.get_running_loop()
         # Буфер — не голос: блок «Кто обращается» сюда не относится.
         self._speaker = None
+        # Момент приёма: человек нажал клавишу объяснения буфера именно сейчас.
+        received = clock.now_iso()
 
         def grab():
             img = grab_clipboard(VISION_MAX_WIDTH, VISION_JPEG_QUALITY)
@@ -2429,7 +2450,8 @@ class Kara:
                 )
                 await self.converse(
                     "Пользователь скопировал в буфер обмена картинку — она приложена к сообщению. "
-                    "Скажи коротко, что на ней изображено и что там примечательного."
+                    "Скажи коротко, что на ней изображено и что там примечательного.",
+                    ts=received,
                 )
             else:
                 content = grabbed[1]
@@ -2440,7 +2462,8 @@ class Kara:
                 await self.converse(
                     "Пользователь скопировал в буфер обмена текст:\n\n«%s»\n\n"
                     "Коротко объясни, что это такое. Если это ссылка, термин или код — "
-                    "поясни в двух словах, зачем это может понадобиться." % content
+                    "поясни в двух словах, зачем это может понадобиться." % content,
+                    ts=received,
                 )
         except asyncio.CancelledError:
             raise
@@ -2865,7 +2888,9 @@ async def console_mode() -> None:
                     await kara._idle()
                     continue
                 text = heard
-            await kara.converse(text)
+            # Момент приёма: строка введена именно сейчас (в консоли — тот же
+            # путь истории, что у голоса и чата).
+            await kara.converse(text, ts=clock.now_iso())
     finally:
         # В консольном режиме окно аватара не закрываем: это отладочный запуск.
         await kara.shutdown(notify_gui=False)

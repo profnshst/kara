@@ -439,7 +439,8 @@ class SpeakTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         kara.llm = mock.Mock()
         kara.llm.ask = mock.Mock(return_value="ок")
         kara.note_known_urls = lambda text: None
-        kara._clean_answer = lambda text: text
+        # question — реплика пользователя: нужна чистке служебной метки (task-49).
+        kara._clean_answer = lambda text, question="": text
         kara._auto_show_answer_links = lambda text: None
 
         async def fake_ask(*args, **kwargs):
@@ -493,7 +494,7 @@ class SpeakTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         kara.pending_shot = None
         kara.llm = mock.Mock()
         kara.note_known_urls = lambda text: None
-        kara._clean_answer = lambda text: text
+        kara._clean_answer = lambda text, question="": text
         kara._auto_show_answer_links = lambda text: None
 
         async def fake_ask(*args, **kwargs):

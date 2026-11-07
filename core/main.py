@@ -864,7 +864,7 @@ class Kara:
             answer = await self.ask_llm(
                 text, shot.b64 if shot is not None else None, ts=ts or clock.now_iso()
             )
-            answer = self._clean_answer(answer)
+            answer = self._clean_answer(answer, question=text)
             _log.info("Ответ получен: %s", log.content(answer))
             self._auto_show_answer_links(answer)
             try:
@@ -2254,8 +2254,8 @@ class Kara:
         except Exception as e:  # noqa: BLE001
             _log.warning("Скриншот страницы не удалось приложить: %s", e.__class__.__name__)
 
-    def _clean_answer(self, answer: str) -> str:
-        """Последний рубеж: разметка вызова инструмента не уходит пользователю.
+    def _clean_answer(self, answer: str, question: str = "") -> str:
+        """Последний рубеж: служебное не уходит пользователю.
 
         Модель иногда присылает вызов инструмента ПРЯМО В ТЕКСТ ответа: и в форме
         «<|DSML|invoke name=…>», и тегами вида «<tool_calls>», «<invoke_name=
@@ -2263,6 +2263,12 @@ class Kara:
         07.11.2026: Кара прочитала такую разметку вслух и показала её в окне).
         Прежнее правило требовало границы слова после «invoke», поэтому форма с
         «_name» и теги «<tool_calls>» не ловились вовсе.
+
+        Здесь же вырезается рассказ о служебной метке реплики: правило в промпте
+        снизило частоту, но не гарантирует (живая проверка 1.7.15: «Вижу:
+        двадцать три десять, ровно минута после предыдущей. Метка работает как
+        надо.»). Одна точка на оба пути — и речь, и окно получают уже чистый
+        текст, поэтому «слышно одно, видно другое» не бывает.
 
         Разметку вырезаем из того, что увидит пользователь. Исполнять её НЕЛЬЗЯ:
         модель могла выдумать вызов, а это опасное поведение — в журнал уходит
@@ -2280,8 +2286,13 @@ class Kara:
                 cleaned = strip(text)
             _log.warning("В ответе была разметка вызова инструмента — убираю")
             self.note_problem("Ответ модели содержал разметку вызова инструмента")
-            return cleaned or "Готово."
-        return text
+            text = cleaned or "Готово."
+        # Метка реплики — служебная. Прямой вопрос «когда я это сказал?» —
+        # исключение: там время уместно (см. speech.asks_when).
+        cleaned = speech.strip_label_remarks(text, asked_when=speech.asks_when(question))
+        if cleaned != text:
+            _log.info("В ответе был пересказ служебной метки — вырезаю")
+        return cleaned
 
     async def do_chat(self, payload: dict) -> None:
         loop = asyncio.get_running_loop()
@@ -2369,7 +2380,7 @@ class Kara:
             answer = await self.ask_llm(
                 text, None, images, "\n\n".join(texts + pages) or None, ts=received
             )
-            answer = self._clean_answer(answer)
+            answer = self._clean_answer(answer, question=text)
             _log.info("Ответ получен: %s", log.content(answer))
             self._auto_show_answer_links(answer)
             await self.bridge.send({"type": "chat_assistant", "text": answer})

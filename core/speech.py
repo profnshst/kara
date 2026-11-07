@@ -1,0 +1,253 @@
+"""Что из ответа произносить вслух, а что показывать в окне.
+
+Зачем
+-----
+Инструменты возвращают технический вывод: JSON, листинги, таблицы, трейсбеки,
+длинные пути. Синтез речи читает это как мусор («h t t p s двоеточие слэш слэш»),
+поэтому вслух идёт короткая человеческая фраза, а подробности — в окно диалога
+(живая жалоба владельца 05.11.2026).
+
+Правила
+-------
+* **Один источник правды.** И ``main.speak()``, и ``llm._fallback_answer()`` зовут
+  :func:`speech_ready`; своих копий проверок больше нет.
+* **Молчания не бывает.** Если после чистки не осталось ни одной человеческой
+  строки, отдаём шаблон: пользователь всегда что-то услышит.
+* **Важное не теряем.** Строки, начинающиеся с «Внимание», «Осторожно»,
+  «Не смогла», «Нужно», проходят всегда — даже если внутри есть техническое.
+* Модуль не зависит от ``main``/``llm`` (иначе цикл импортов): только stdlib.
+
+Что возвращает
+--------------
+:func:`speech_ready` отдаёт пару ``(что произносить, что показать)``. Второй
+элемент — ПОЛНЫЙ исходный текст, если из речи что-то вырезано, и пустая строка,
+если резать было нечего. Пустая строка означает «в окно добавлять нечего»:
+именно так вызывающий код понимает, что подробности нужны.
+"""
+
+import json
+import re
+
+#: Готовые короткие фразы вместо технического вывода.
+TEMPLATE_GENERIC = "Готово. Подробности в окне."
+TEMPLATE_ERROR = "Не получилось — подробности в окне"
+TEMPLATE_DONE = "Готово, подробности в окне"
+TEMPLATE_FOUND = "Нашла %d записей, показываю в окне"
+
+#: С этих слов начинается важное: такие строки не вырезаем никогда.
+HUMAN_PREFIXES = ("внимание", "осторожно", "не смогла", "нужно")
+
+#: Адрес в речь не годится: синтез читает его по буквам.
+URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+URL_WORDS = "ссылка в окне"
+
+#: Блок кода: закрытый или оборванный (модель часто не дописывает закрытие).
+_FENCE_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
+
+#: Технические метки в НАЧАЛЕ строки — прежний набор main.py, оставлен для
+#: совместимости: «Ошибки:» само по себе ещё не технический вывод, но следом
+#: за ним всегда идёт он.
+_LABEL_RE = re.compile(
+    r"^\s*(?:код возврата|ошибки|команда выполнена|команда не успела|"
+    r"вывод слишком большой|stdout|stderr|traceback)\b",
+    re.IGNORECASE,
+)
+#: Технические подстроки в ЛЮБОМ месте строки: разведка показала, что привязка
+#: к началу строки пропускала «Ошибка: Traceback…» и «Команда упала: stderr: …».
+_ANYWHERE_RE = re.compile(
+    r"traceback|stderr|stdout|код возврата|\bfile\s+\"",
+    re.IGNORECASE,
+)
+#: Приглашение и вывод оболочки.
+_SHELL_RE = re.compile(r"^\s*(?:\$|>|PS\s+[A-Za-z]:|[A-Za-z]:\\[^>]{0,80}>)")
+#: Строка листинга: «файл.txt 1234», «отчёт.pdf — 10 байт».
+_LISTING_RE = re.compile(
+    r"^\s*\S+\s*(?:[—–-]\s*)?\d[\d\s.,]*\s*"
+    r"(?:[КкМмГгТт]?[Бб]|bytes?|байт\w*)?\s*$"
+)
+#: Путь с расширением (не меньше двух разделителей).
+_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|\.{0,2}[\\/])[^\s\"'|<>]*")
+#: Длинный токен без пробелов — это хеш, base64 или кусок JSON.
+_LONG_TOKEN_RE = re.compile(r"\S{32,}")
+#: Пары «ключ: значение» / «ключ = значение» — JSON и файлы настроек. Значение
+#: должно выглядеть как данные (число, строка в кавычках, скобка, true/false),
+#: иначе под правило попадёт обычная фраза «Итог: всё хорошо».
+_PAIR_RE = re.compile(
+    r"^\s*(?:\"[^\"]{1,60}\"|[\w\-.()]{1,40})\s*[:=]\s*"
+    r"(?:[\"\[\{\d]|true\b|false\b|null\b)"
+)
+#: Секция INI.
+_SECTION_RE = re.compile(r"^\s*\[[^\]\n]{1,60}\]\s*$")
+#: Строка кода: ключевое слово в начале строки (латиница в русской речи не
+#: встречается, поэтому ложных срабатываний не бывает).
+_CODE_RE = re.compile(
+    r"^\s*(?:import|from|def|class|return|async|await|const|let|var|function|"
+    r"#include|using|package|public|private|static)\b"
+)
+
+#: Признаки настоящего сбоя. Одиночное русское «ошибка» сюда НЕ входит: оно
+#: встречается и в нейтральном тексте сообщения («общая ошибка команды»), а
+#: живой ответ «Код возврата: 1 (общая ошибка команды)» должен остаться
+#: нейтральным «Готово. Подробности в окне.», как и было.
+_ERROR_RE = re.compile(
+    r"traceback|stderr|exception|\berror\b|\berrors\b|\bfailed\b|\bfailure\b|"
+    r"\bfatal\b|не удалось|не получилось|сбой|провал|аварийн",
+    re.IGNORECASE,
+)
+_FOUND_RE = re.compile(r"(?:нашл\w*|найден\w*|найдено|found)\D{0,12}(\d+)", re.IGNORECASE)
+_DONE_RE = re.compile(
+    r"готово|успешно|выполнен\w*|сохранен\w*|обновлен\w*|\bdone\b|\bok\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_json(line: str) -> bool:
+    """Строка целиком — объект или массив JSON."""
+    if len(line) < 2 or line[0] not in "{[":
+        return False
+    try:
+        json.loads(line)
+    except ValueError:
+        return False
+    return True
+
+
+def _has_path(line: str) -> bool:
+    """Есть ли в строке путь к файлу (не меньше двух разделителей + расширение)."""
+    for match in _PATH_RE.finditer(line):
+        token = match.group(0)
+        if token.count("\\") + token.count("/") < 2:
+            continue
+        tail = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if "." in tail[1:]:
+            return True
+    return False
+
+
+def _is_human_line(line: str) -> bool:
+    """Важное предупреждение: такие строки не режем ни при каких условиях."""
+    return line.strip().lower().startswith(HUMAN_PREFIXES)
+
+
+def _line_is_technical(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if len(line) - len(line.lstrip()) >= 4:
+        return True  # отступ — это вывод программы, а не фраза
+    if "|" in stripped:
+        return True  # таблица
+    if _LABEL_RE.match(stripped) or _ANYWHERE_RE.search(stripped):
+        return True
+    if _SHELL_RE.match(stripped):
+        return True
+    if _SECTION_RE.match(stripped):
+        return True
+    if _CODE_RE.match(stripped):
+        return True
+    if _looks_like_json(stripped):
+        return True
+    if _has_path(stripped):
+        return True
+    if _LONG_TOKEN_RE.search(stripped):
+        return True
+    return False
+
+
+def _listing_indexes(lines) -> set:
+    """Номера строк листинга — их техническими делает не строка, а их количество."""
+    hits = [index for index, line in enumerate(lines) if _LISTING_RE.match(line.strip())]
+    return set(hits) if len(hits) >= 3 else set()
+
+
+def _classify(lines) -> list:
+    """Флаги «строка техническая» для каждой строки."""
+    listing = _listing_indexes(lines)
+    flags = []
+    for index, line in enumerate(lines):
+        if not line.strip() or _is_human_line(line):
+            flags.append(False)
+        else:
+            flags.append(index in listing or _line_is_technical(line))
+    return flags
+
+
+def _whole_text_is_structured(text: str) -> bool:
+    """Весь текст — JSON, файл настроек или INI: значит это дамп, а не ответ."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped[0] in "{[":
+        try:
+            json.loads(stripped)
+            return True
+        except ValueError:
+            pass
+    lines = [line for line in stripped.splitlines() if line.strip()]
+    pairs = sum(1 for line in lines if _PAIR_RE.match(line.strip()))
+    sections = sum(1 for line in lines if _SECTION_RE.match(line.strip()))
+    return pairs >= 2 or (sections >= 1 and pairs >= 1)
+
+
+def _template(text: str) -> str:
+    """Короткая фраза вместо вырезанного технического вывода."""
+    if _ERROR_RE.search(text):
+        return TEMPLATE_ERROR
+    found = _FOUND_RE.search(text)
+    if found:
+        return TEMPLATE_FOUND % int(found.group(1))
+    if _DONE_RE.search(text):
+        return TEMPLATE_DONE
+    return TEMPLATE_GENERIC
+
+
+def looks_like_template(text: str) -> bool:
+    """Готовая короткая фраза: пересказывать её («Готово: …») не нужно."""
+    if text in (TEMPLATE_ERROR, TEMPLATE_DONE, TEMPLATE_GENERIC):
+        return True
+    return bool(re.match(r"^Нашла \d+ записей, показываю в окне$", text or ""))
+
+
+def speech_ready(text) -> tuple:
+    """(что произносить, что показать в окне).
+
+    Речь всегда непустая, если на входе был непустой текст: технический вывод
+    заменяется шаблоном, а не тишиной. Второй элемент непустой ровно тогда,
+    когда из речи что-то вырезано, — это и есть подробности для окна.
+    """
+    if text is None:
+        return "", ""
+    original = str(text)
+    if not original.strip():
+        return "", ""
+
+    body = URL_RE.sub(URL_WORDS, original)
+    # Блок кода вырезаем целиком — и закрытый, и оборванный (модель часто не
+    # дописывает закрывающие кавычки). Оборванный иначе утёк бы в речь.
+    without_fences, fences = _FENCE_RE.subn(" ", body)
+    lines = without_fences.splitlines()
+    flags = _classify(lines)
+    # Дампом считаем только текст, который ЦЕЛИКОМ является данными (JSON, INI,
+    # файл настроек). Просто «много технических строк» — не повод выбросить
+    # человеческую фразу рядом с ними: её пользователь как раз и должен услышать.
+    dump = _whole_text_is_structured(body)
+
+    kept = []
+    cut = fences > 0
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        if _is_human_line(line):
+            kept.append(line.strip())  # предупреждение не теряем никогда
+            continue
+        if dump or flags[index]:
+            cut = True
+            continue
+        kept.append(line.strip())
+
+    if not kept:
+        # Ни одной человеческой строки не осталось — молчания быть не должно.
+        return _template(body), original
+
+    spoken = " ".join(" ".join(kept).split())
+    return spoken, (original if cut else "")

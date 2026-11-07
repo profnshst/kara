@@ -24,7 +24,7 @@ import time
 
 import keyboard
 
-from . import audio, log, paths
+from . import audio, log, paths, speech
 from .apikey import prompt_and_apply, read_key
 from .bridge import Bridge
 from .chatcontent import build_attachments
@@ -298,35 +298,25 @@ def startup_maintenance() -> None:
         _log.info("Удалено старых временных файлов: %d", removed)
 
 
-#: Метки технического вывода инструментов: голосом такое звучит как мусор.
-TECH_LINE_RE = re.compile(
-    r"^\s*(код возврата|ошибки|команда выполнена, вывода нет|команда не успела|"
-    r"вывод слишком большой|stdout|stderr|traceback)\b",
-    re.IGNORECASE,
-)
-#: Блоки кода в тройных кавычках — тоже не для речи.
-CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+#: Тот же шаблон адреса, что использует фильтр речи: ссылку нельзя произносить,
+#: её место в окне диалога. Имя оставлено здесь, потому что на него смотрят
+#: прежние проверки; сама логика речи живёт в core/speech.py — единственный
+#: источник правды о том, что читать вслух, а что показывать в окне.
+URL_IN_TEXT_RE = speech.URL_RE
 
 
 def speech_text(text: str) -> str:
     """Текст для озвучки: адреса и технический вывод инструментов убираются.
 
-    Синтез читает «h t t p s двоеточие слэш слэш» — ссылку произносить нельзя,
-    её место в окне диалога. Так же нельзя произносить технический вывод
-    команды: коды возврата, stderr и трейсбеки остаются в журнале и в окне, но
-    не в речи (живая жалоба владельца 05.11.2026).
+    Тонкая обёртка над core/speech.py. Синтез читает «h t t p s двоеточие слэш
+    слэш» — ссылку произносить нельзя, её место в окне диалога. Так же нельзя
+    произносить технический вывод команды: коды возврата, stderr и трейсбеки
+    остаются в журнале и в окне, но не в речи (живая жалоба владельца
+    05.11.2026). Обёртка сохранена ради прежних вызовов и проверок.
     """
-    if not text:
-        return text
-    cleaned = CODE_FENCE_RE.sub(" ", text)
-    lines = [line for line in cleaned.splitlines() if not TECH_LINE_RE.match(line)]
-    cleaned = "\n".join(lines)
-    cleaned = URL_IN_TEXT_RE.sub("ссылка в окне", cleaned)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
-    if not cleaned and text.strip():
-        # Вслух от технического вывода остаётся только короткий итог.
-        return "Готово. Подробности в окне."
-    return cleaned
+    if text is None:
+        return None
+    return speech.speech_ready(text)[0]
 
 
 def _clean_field(value, limit: int) -> str:
@@ -376,6 +366,8 @@ class Kara:
         self._user_asked = False
         #: Предупредили ли, что говорим запасным голосом Windows.
         self._told_about_fallback = False
+        #: Отправлены ли уже подробности в окно в этом ходе (один раз за ход).
+        self._details_shown = False
         #: Аварийный стоп: True — инструменты не выполняются до снятия.
         self._tools_stopped = False
         #: Текущий процесс инструмента (для аварийного стопа) и диспетчер.
@@ -724,6 +716,11 @@ class Kara:
 
     async def notify_user(self, text: str, voice: bool = True) -> None:
         """Короткое сообщение пользователю: в окно чата и, если нужно, голосом."""
+        # Полный текст уже уходит заметкой ниже, поэтому подробности считаем
+        # показанными: иначе speak() отправит тот же текст вторым сообщением
+        # (chat_show). Дубля в окне не будет, а вслух всё равно пойдёт короткая
+        # фраза из фильтра речи.
+        self._details_shown = True
         await self._send({"type": "chat_note", "text": text})
         if voice:
             try:
@@ -745,6 +742,8 @@ class Kara:
 
     async def converse(self, text: str) -> None:
         """Голосовой ход: вопрос → ответ → озвучка. Всегда возвращает покой."""
+        # Новый ход: подробности в окно показываем заново, но один раз.
+        self._details_shown = False
         shot = self.pending_shot
         self.pending_shot = None
         self.note_known_urls(text)
@@ -782,10 +781,24 @@ class Kara:
     async def speak(self, text: str) -> None:
         """Озвучивает текст; всегда глушит звук, чистит mp3 и гасит состояние."""
         loop = asyncio.get_running_loop()
-        # Адреса в голос не читаем: они должны попасть в окно (см. show_in_chat).
-        spoken = speech_text(text)
+        # Технический вывод инструментов вслух не читаем: синтез произносит
+        # «h t t p s двоеточие слэш», а нужен короткий итог простыми словами.
+        # Подробности при этом не теряются — уходят в окно (один раз за ход).
+        spoken, details = speech.speech_ready(text)
+        if details and not self._details_shown:
+            self._details_shown = True
+            await self._send(
+                {
+                    "type": "chat_show",
+                    "title": "Подробности",
+                    "text": details[:SHOW_MAX_TEXT],
+                    "links": [],
+                }
+            )
         if not spoken:
-            spoken = text
+            # Озвучивать нечего (пустой текст) — молча возвращаем покой.
+            await self._idle()
+            return
         mp3 = None
         try:
             # Метки вокруг озвучки: если процесс убьёт нативный крах, по логу будет
@@ -2128,6 +2141,8 @@ class Kara:
 
     async def do_chat(self, payload: dict) -> None:
         loop = asyncio.get_running_loop()
+        # Новый ход: подробности в окно показываем заново, но один раз.
+        self._details_shown = False
         # Текст из окна — не голос: проверять говорящего нечего, блок в промпте
         # «Кто обращается» не должен тянуться с прошлого голосового хода.
         self._speaker = None
@@ -2338,6 +2353,8 @@ class Kara:
     async def _fire_reminder(self, delay: float, text: str) -> None:
         await asyncio.sleep(delay)
         _log.info("Напоминание сработало: %s", log.content(text))
+        # Напоминание — отдельный повод: подробности показываем заново.
+        self._details_shown = False
         await self.bridge.send({"type": "reminder", "text": text})
         try:
             await self.speak("Напоминание: " + text)

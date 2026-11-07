@@ -5,7 +5,7 @@ from datetime import datetime
 
 from openai import OpenAI
 
-from . import log, paths
+from . import log, paths, speech
 from .config import (
     SEARCH_MAX_TURNS,
     SEARCH_MODEL,
@@ -429,20 +429,15 @@ class Llm:
         self._api_key = key
         self._client = self._make_client()
 
-    #: Технический вывод инструмента: вслух такое читать нельзя.
-    TECH_RESULT_RE = re.compile(
-        r"(код возврата|команда выполнена|команда не успела|вывод слишком большой|"
-        r"traceback|ошибки:)",
-        re.IGNORECASE,
-    )
-
     def _fallback_answer(self, draft: list) -> str:
         """Короткий ответ, если модель вернула пустоту после инструментов.
 
         Пустой ответ выглядит как «Кара онемела»: в окне ничего, вслух ничего.
         Лучше отдать последний результат инструмента своими словами — но только
-        если это осмысленный текст: технический вывод (коды возврата, stderr,
-        трейсбеки) вслух не произносится (жалоба владельца 05.11.2026).
+        если это осмысленный текст. Технический вывод (JSON, листинги, коды
+        возврата, трейсбеки) вслух не произносится: кандидата прогоняет тот же
+        фильтр, что стоит перед озвучкой, — core.speech.speech_ready
+        (жалоба владельца 05.11.2026). Своей копии проверок здесь больше нет.
         """
         for item in reversed(draft):
             if not isinstance(item, dict) or item.get("role") != "tool":
@@ -450,11 +445,15 @@ class Llm:
             text = " ".join(str(item.get("content") or "").split())
             if not text:
                 continue
-            if self.TECH_RESULT_RE.search(text):
-                return "Готово. Подробности в окне."
-            if len(text) > 280:
-                text = text[:279] + "…"
-            return "Готово: %s" % text
+            spoken, _details = speech.speech_ready(text)
+            if not spoken:
+                continue
+            if speech.looks_like_template(spoken):
+                # Технический вывод: короткая фраза вместо цитаты.
+                return spoken
+            if len(spoken) > 280:
+                spoken = spoken[:279] + "…"
+            return "Готово: %s" % spoken
         return "Готово."
 
     #: Модель иногда присылает разметку вызова инструмента ПРЯМО В ТЕКСТ ответа

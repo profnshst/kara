@@ -1,0 +1,455 @@
+"""Тесты фильтра речи: технический вывод не читается вслух, подробности — в окно.
+
+Проверяется одна точка правды — core/speech.py — и её подключение к озвучке
+(core/main.py) и к запасному ответу (core/llm.py). Герметично: сеть, звук и
+модель не нужны, мост и синтез подменяются.
+
+Отдельно есть негативная проверка: она показывает, что тесты не пустые — если
+фильтр отключить, тот же технический текст уходит в синтез дословно.
+"""
+
+import json
+import unittest
+from unittest import mock
+
+import _kara_testbase  # noqa: F401  (ставит KARA_DATA_DIR до core.*)
+from _kara_testbase import KaraTestCase
+
+from core import llm as llm_mod
+from core import main as main_mod
+from core import speech
+
+#: Настоящий технический вывод — такой в голос попадать не должен.
+TECH_JSON = '{"id": 1, "name": "Кара", "items": [1, 2, 3], "size": 42}'
+TECH_JSON_MULTILINE = '{\n  "name": "Кара",\n  "items": [1, 2, 3]\n}'
+TECH_LISTING = "a.txt 100\nb.txt 200\nc.txt 300"
+TECH_TABLE = "| имя | размер |\n| a.txt | 100 |"
+TECH_TRACEBACK = 'Traceback (most recent call last):\n  File "main.py", line 42'
+TECH_STDERR_MIDDLE = "Команда упала: stderr: доступ запрещён"
+TECH_TRACEBACK_MIDDLE = "Ошибка: Traceback (most recent call last)"
+TECH_PATH = r"C:\Users\user\Documents\Кара\history.json"
+TECH_FILE_BODY = "# Настройки Кары\n[tts]\nvolume = 0.8\nvoice = ru-RU-SvetlanaNeural"
+TECH_FENCE = "Смотри:\n```powershell\nGet-Date\n```\nготово"
+TECH_LONG_TOKEN = "hash a3f5c9d1e8b7a6f4c2d0e9b8a7f6c5d4e3b2a1f0c9d8e7b6a5f4c3d2e1b0a9f8"
+
+TECH_CASES = {
+    "JSON одной строкой": TECH_JSON,
+    "JSON многострочный": TECH_JSON_MULTILINE,
+    "листинг": TECH_LISTING,
+    "таблица": TECH_TABLE,
+    "содержимое файла": TECH_FILE_BODY,
+    "traceback": TECH_TRACEBACK,
+    "stderr в середине строки": TECH_STDERR_MIDDLE,
+    "Traceback в середине строки": TECH_TRACEBACK_MIDDLE,
+    "длинный путь": TECH_PATH,
+    "блок кода": TECH_FENCE,
+    "длинный токен": TECH_LONG_TOKEN,
+}
+
+#: Живые человеческие фразы: их трогать нельзя (защита от ложных срабатываний).
+HUMAN_CASES = (
+    "Проверила — обновлений нет",
+    r"Нашла 12 файлов в C:\work",
+    "Внимание: файл будет перезаписан",
+    "Осторожно: удалю файл без спроса",
+    "Не смогла открыть документ",
+    "Нужно подтверждение",
+    "Доброе утро, Хозяин.",
+    "Сегодня хорошая погода, +5 градусов.",
+)
+
+
+class FakeTts:
+    """Синтез-заглушка: запоминает, что именно собирались произнести."""
+
+    def __init__(self, path):
+        self.said = []
+        self.used_fallback = False
+        self._path = path
+
+    async def synth_cued(self, text):
+        self.said.append(text)
+        return str(self._path), [{"t": 0.0, "d": 0.1, "w": "тест"}]
+
+
+class SpeechReadyTests(KaraTestCase, unittest.TestCase):
+    """Сам фильтр: что вырезается, что остаётся, что уходит в окно."""
+
+    def test_technical_is_not_spoken(self):
+        for label, raw in TECH_CASES.items():
+            with self.subTest(case=label):
+                spoken, details = speech.speech_ready(raw)
+                self.assertNotEqual(spoken, raw, "технический текст ушёл в речь")
+                self.assertEqual(details, raw, "подробности потерялись")
+                self.assertTrue(spoken.strip(), "речь не должна быть пустой")
+
+    def test_human_phrases_are_untouched(self):
+        for phrase in HUMAN_CASES:
+            with self.subTest(phrase=phrase):
+                spoken, details = speech.speech_ready(phrase)
+                self.assertEqual(spoken, phrase)
+                self.assertEqual(details, "", "нечего показывать — нечего и присылать")
+
+    def test_no_silence_when_everything_cut(self):
+        for label, raw in TECH_CASES.items():
+            with self.subTest(case=label):
+                spoken, _ = speech.speech_ready(raw)
+                self.assertTrue(spoken.strip(), "молчания быть не должно")
+
+    def test_human_part_survives_next_to_technical(self):
+        raw = "Проверила обновления, новых нет.\n" + TECH_LISTING
+        spoken, details = speech.speech_ready(raw)
+        self.assertIn("обновления", spoken)
+        self.assertNotIn("a.txt 100", spoken)
+        self.assertEqual(details, raw)
+
+    def test_important_warning_is_never_cut(self):
+        """«Внимание» проходит, даже если внутри техническое."""
+        raw = "Внимание: файл будет перезаписан\n" + TECH_JSON
+        spoken, details = speech.speech_ready(raw)
+        self.assertIn("Внимание: файл будет перезаписан", spoken)
+        self.assertNotIn('"id"', spoken)
+        self.assertEqual(details, raw)
+
+    def test_templates(self):
+        self.assertEqual(
+            speech.speech_ready(TECH_TRACEBACK)[0], speech.TEMPLATE_ERROR
+        )
+        self.assertEqual(
+            speech.speech_ready('{"status": "ok", "items": []}')[0],
+            speech.TEMPLATE_DONE,
+        )
+        self.assertEqual(
+            speech.speech_ready('{"found": 12, "items": []}')[0],
+            "Нашла 12 записей, показываю в окне",
+        )
+        self.assertEqual(speech.speech_ready(TECH_JSON)[0], speech.TEMPLATE_GENERIC)
+
+    def test_templates_are_recognised(self):
+        for text in (
+            speech.TEMPLATE_ERROR,
+            speech.TEMPLATE_DONE,
+            speech.TEMPLATE_GENERIC,
+            "Нашла 12 записей, показываю в окне",
+        ):
+            self.assertTrue(speech.looks_like_template(text))
+        self.assertFalse(speech.looks_like_template("Проверила — обновлений нет"))
+
+    def test_empty_and_none(self):
+        self.assertEqual(speech.speech_ready(""), ("", ""))
+        self.assertEqual(speech.speech_ready("   "), ("", ""))
+        self.assertEqual(speech.speech_ready(None), ("", ""))
+
+    def test_url_becomes_words(self):
+        spoken, details = speech.speech_ready("Смотри https://example.com/page и скажи")
+        self.assertEqual(spoken, "Смотри ссылка в окне и скажи")
+        self.assertNotIn("http", spoken)
+        self.assertEqual(details, "")
+
+    def test_multiline_becomes_one_phrase(self):
+        raw = "Купить хлеб\nПозвонить маме\n" + TECH_JSON
+        spoken, details = speech.speech_ready(raw)
+        self.assertNotIn("\n", spoken)
+        self.assertIn("Купить хлеб", spoken)
+        self.assertEqual(details, raw)
+
+    def test_unclosed_code_fence_is_cut(self):
+        raw = "Смотри:\n```python\nsecret = 1"
+        spoken, _ = speech.speech_ready(raw)
+        self.assertNotIn("secret", spoken)
+
+
+class SpeechTextWrapperTests(KaraTestCase, unittest.TestCase):
+    """Обёртка в main.py сохранена: на неё смотрят прежние проверки."""
+
+    def test_wrapper_delegates(self):
+        self.assertEqual(
+            main_mod.speech_text("Смотри https://example.com/page и скажи мнение"),
+            "Смотри ссылка в окне и скажи мнение",
+        )
+        self.assertIsNone(main_mod.speech_text(None))
+        self.assertEqual(main_mod.speech_text(""), "")
+        self.assertEqual(
+            main_mod.speech_text("Доброе утро, Хозяин."), "Доброе утро, Хозяин."
+        )
+
+    def test_wrapper_hides_technical(self):
+        spoken = main_mod.speech_text(TECH_JSON)
+        self.assertNotIn('"id"', spoken)
+        self.assertEqual(spoken, speech.TEMPLATE_GENERIC)
+
+    def test_url_regex_is_shared(self):
+        self.assertIs(main_mod.URL_IN_TEXT_RE, speech.URL_RE)
+
+
+class SpeakTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
+    """Озвучка: техническое не звучит, подробности уходят в окно."""
+
+    def setUp(self):
+        super().setUp()
+        self.mp3 = self.tempdir / "fake.mp3"
+        self.mp3.write_bytes(b"\xff\xf3" + b"\x00" * 32)
+
+    def make_kara(self):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.tts = FakeTts(self.mp3)
+        kara.settings = {"tts_volume": 0.0}
+        kara.bridge = mock.Mock()
+        kara.bridge.send = mock.AsyncMock()
+        kara._details_shown = False
+        kara._told_about_fallback = True
+        kara.sent = []
+
+        async def record(payload):
+            kara.sent.append(payload)
+
+        kara._send = record
+        return kara
+
+    def payloads(self, kara, kind):
+        """Всё, что ушло в окно: и через _send, и напрямую через мост."""
+        items = list(kara.sent)
+        for call in kara.bridge.send.await_args_list:
+            if call.args:
+                items.append(call.args[0])
+        return [
+            item
+            for item in items
+            if isinstance(item, dict) and item.get("type") == kind
+        ]
+
+    async def speak(self, kara, text):
+        with mock.patch.object(main_mod.audio, "play", lambda *a, **k: None):
+            await kara.speak(text)
+
+    async def test_technical_answer_not_spoken_but_shown(self):
+        kara = self.make_kara()
+        await self.speak(kara, TECH_JSON)
+
+        self.assertEqual(kara.tts.said, [speech.TEMPLATE_GENERIC])
+        shows = self.payloads(kara, "chat_show")
+        self.assertEqual(len(shows), 1)
+        self.assertEqual(shows[0]["title"], "Подробности")
+        self.assertEqual(shows[0]["text"], TECH_JSON)
+        self.assertEqual(shows[0]["links"], [])
+
+    async def test_human_answer_not_shown_in_window(self):
+        kara = self.make_kara()
+        await self.speak(kara, "Проверила — обновлений нет")
+
+        self.assertEqual(kara.tts.said, ["Проверила — обновлений нет"])
+        self.assertEqual(self.payloads(kara, "chat_show"), [])
+
+    async def test_details_shown_once_per_turn(self):
+        kara = self.make_kara()
+        await self.speak(kara, TECH_TRACEBACK)
+        await self.speak(kara, TECH_TRACEBACK)
+        self.assertEqual(len(self.payloads(kara, "chat_show")), 1)
+
+        kara._details_shown = False  # начался новый ход
+        await self.speak(kara, TECH_TRACEBACK)
+        self.assertEqual(len(self.payloads(kara, "chat_show")), 2)
+
+    async def test_every_turn_starts_with_reset(self):
+        kara = self.make_kara()
+        kara._details_shown = True
+        kara.pending_shot = None
+        kara.llm = mock.Mock()
+        kara.llm.ask = mock.Mock(return_value="ок")
+        kara.note_known_urls = lambda text: None
+        kara._clean_answer = lambda text: text
+        kara._auto_show_answer_links = lambda text: None
+
+        async def fake_ask(*args, **kwargs):
+            return "Проверила — обновлений нет"
+
+        kara.ask_llm = fake_ask
+        with mock.patch.object(main_mod.audio, "play", lambda *a, **k: None):
+            await kara.converse("привет")
+        self.assertFalse(kara._details_shown)
+
+    async def test_empty_text_is_not_synthesised(self):
+        kara = self.make_kara()
+        await self.speak(kara, "")
+        self.assertEqual(kara.tts.said, [])
+        self.assertEqual(self.payloads(kara, "chat_show"), [])
+
+    async def test_background_report_goes_to_window(self):
+        """Отчёт фоновой задачи/субагента: вслух шаблон, в окне — заметка.
+
+        Для уведомлений chat_show не нужен: полный текст уже ушёл заметкой,
+        второй показ того же текста был бы дублем (решение лида).
+        """
+        kara = self.make_kara()
+        raw = json.dumps(
+            {"task": "backup", "status": "ok", "files": ["a.txt", "b.txt"], "duration": 1.2},
+            ensure_ascii=False,
+        )
+        with mock.patch.object(main_mod.audio, "play", lambda *a, **k: None):
+            await kara.notify_user(raw)
+
+        spoken = kara.tts.said[0]
+        self.assertTrue(speech.looks_like_template(spoken), spoken)
+        self.assertNotIn("backup", spoken)
+
+        notes = self.payloads(kara, "chat_note")
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["text"], raw)
+        self.assertEqual(self.payloads(kara, "chat_show"), [], "дубль в окне")
+
+        # Ровно одно сообщение в окне несёт полный текст.
+        with_full_text = [
+            item
+            for item in self.payloads(kara, "chat_note") + self.payloads(kara, "chat_show")
+            if item.get("text") == raw
+        ]
+        self.assertEqual(len(with_full_text), 1)
+
+    async def test_turn_answer_shows_details_in_window(self):
+        """Ответ в ходе в окно не пишется, поэтому подробности обязаны уйти chat_show."""
+        kara = self.make_kara()
+        kara.pending_shot = None
+        kara.llm = mock.Mock()
+        kara.note_known_urls = lambda text: None
+        kara._clean_answer = lambda text: text
+        kara._auto_show_answer_links = lambda text: None
+
+        async def fake_ask(*args, **kwargs):
+            return TECH_JSON
+
+        kara.ask_llm = fake_ask
+        with mock.patch.object(main_mod.audio, "play", lambda *a, **k: None):
+            await kara.converse("привет")
+
+        self.assertEqual(kara.tts.said, [speech.TEMPLATE_GENERIC])
+        shows = self.payloads(kara, "chat_show")
+        self.assertEqual(len(shows), 1)
+        self.assertEqual(shows[0]["title"], "Подробности")
+        self.assertEqual(shows[0]["text"], TECH_JSON)
+
+    async def test_reminder_multiline_is_one_phrase(self):
+        kara = self.make_kara()
+        raw = "Купить хлеб\nПозвонить маме\n" + TECH_JSON
+        with mock.patch.object(main_mod.audio, "play", lambda *a, **k: None):
+            await kara._fire_reminder(0.0, raw)
+
+        spoken = kara.tts.said[0]
+        self.assertNotIn("\n", spoken)
+        self.assertIn("Купить хлеб", spoken)
+        self.assertNotIn('"id"', spoken)
+        reminders = self.payloads(kara, "reminder")
+        self.assertEqual(reminders[0]["text"], raw)
+        shows = self.payloads(kara, "chat_show")
+        self.assertEqual(shows[0]["text"], "Напоминание: " + raw)
+
+
+class FallbackAnswerTests(KaraTestCase, unittest.TestCase):
+    """Запасной ответ не цитирует технический результат инструмента."""
+
+    def llm(self):
+        return llm_mod.Llm.__new__(llm_mod.Llm)
+
+    def test_technical_result_becomes_short_phrase(self):
+        text = self.llm()._fallback_answer([{"role": "tool", "content": TECH_JSON}])
+        self.assertNotIn('"id"', text)
+        self.assertNotIn("{", text)
+        self.assertTrue(speech.looks_like_template(text), text)
+
+    def test_legacy_technical_line_becomes_short_phrase(self):
+        text = self.llm()._fallback_answer(
+            [{"role": "tool", "content": "Код возврата: 1 (общая ошибка команды)"}]
+        )
+        self.assertNotIn("Код возврата", text)
+        self.assertNotIn("общая ошибка", text)
+
+    def test_human_result_is_quoted(self):
+        text = self.llm()._fallback_answer(
+            [{"role": "tool", "content": "Открыла Яндекс: заголовок «Яндекс»"}]
+        )
+        self.assertTrue(text.startswith("Готово"))
+        self.assertIn("Яндекс", text)
+
+    def test_empty_draft(self):
+        self.assertEqual(self.llm()._fallback_answer([]), "Готово.")
+        self.assertEqual(
+            self.llm()._fallback_answer([{"role": "assistant", "content": None}]),
+            "Готово.",
+        )
+
+    def test_long_human_result_is_truncated(self):
+        text = self.llm()._fallback_answer([{"role": "tool", "content": "слово " * 200}])
+        self.assertLessEqual(len(text), 300)
+        self.assertTrue(text.endswith("…"))
+
+    def test_no_duplicate_check_left_in_llm(self):
+        """Логика одна: своей копии проверок в llm.py больше нет."""
+        self.assertFalse(hasattr(llm_mod.Llm, "TECH_RESULT_RE"))
+
+
+class NegativeControlTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
+    """Негативная проверка: без фильтра технический текст уходит в синтез."""
+
+    def setUp(self):
+        super().setUp()
+        self.mp3 = self.tempdir / "fake.mp3"
+        self.mp3.write_bytes(b"\xff\xf3" + b"\x00" * 32)
+
+    def make_kara(self):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.tts = FakeTts(self.mp3)
+        kara.settings = {"tts_volume": 0.0}
+        kara.bridge = mock.Mock()
+        kara.bridge.send = mock.AsyncMock()
+        kara._details_shown = False
+        kara._told_about_fallback = True
+        kara.sent = []
+
+        async def record(payload):
+            kara.sent.append(payload)
+
+        kara._send = record
+        return kara
+
+    async def test_without_filter_window_gets_nothing(self):
+        """Без фильтра подробности в окно не уходят — гарантия окна держится на нём."""
+        raw = TECH_JSON
+        kara = self.make_kara()
+        with mock.patch.object(speech, "speech_ready", lambda text: (text, "")):
+            await self.speak(kara, raw)
+        self.assertEqual([p for p in kara.sent if p.get("type") == "chat_show"], [])
+
+        # С фильтром тот же текст в окно попадает.
+        kara2 = self.make_kara()
+        await self.speak(kara2, raw)
+        shows = [p for p in kara2.sent if p.get("type") == "chat_show"]
+        self.assertEqual(len(shows), 1)
+        self.assertEqual(shows[0]["text"], raw)
+
+    async def speak(self, kara, text):
+        with mock.patch.object(main_mod.audio, "play", lambda *a, **k: None):
+            await kara.speak(text)
+
+    async def test_without_filter_technical_text_leaks_into_speech(self):
+        raw = '{"id": 1, "secret": "технический вывод"}'
+        kara = self.make_kara()
+
+        # Фильтр отключён — техвывод уходит в синтез дословно.
+        with mock.patch.object(speech, "speech_ready", lambda text: (text, "")):
+            await self.speak(kara, raw)
+        self.assertEqual(kara.tts.said, [raw], "негативная проверка не сработала")
+        self.assertIn('"id"', kara.tts.said[0])
+        with self.assertRaises(AssertionError):
+            # Ровно то утверждение, которое проверяют основные тесты:
+            # без фильтра оно падает — значит тесты не пустые.
+            self.assertNotIn('"id"', kara.tts.said[0])
+
+        # Фильтр включён — того же текста в речи нет.
+        kara2 = self.make_kara()
+        await self.speak(kara2, raw)
+        self.assertNotEqual(kara2.tts.said[0], raw)
+        self.assertNotIn('"id"', kara2.tts.said[0])
+        self.assertTrue(speech.looks_like_template(kara2.tts.said[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

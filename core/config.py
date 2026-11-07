@@ -133,6 +133,7 @@ FIELD_NAMES = {
     "access_mode": "Доступ Кары",
     "workdir": "Рабочая папка",
     "allow_outside_paths": "Выход из папки",
+    "confirm_sound": "Звук при запросе разрешения",
 }
 
 
@@ -172,6 +173,11 @@ def _as_flag(value):
     return None
 
 
+#: Публичное имя: ядру тоже нужно разбирать галочки из настроек (например,
+#: confirm_sound), а логика разбора должна остаться одна.
+as_flag = _as_flag
+
+
 DEFAULTS = {
     "ptt_key": PTT_KEY,
     "see_hotkey": SEE_HOTKEY,
@@ -198,6 +204,9 @@ DEFAULTS = {
     # Разрешение выходить за рабочую папку. Включает ТОЛЬКО пользователь (трей):
     # ассистент не может расширить себе доступ сам.
     "allow_outside_paths": False,
+    # Короткий системный сигнал, когда Кара показывает панель подтверждения:
+    # без него запрос легко пропустить, если окно скрыто или смотришь в другое.
+    "confirm_sound": True,
 }
 
 
@@ -259,7 +268,7 @@ def apply_settings(patch, base=None):
                     s[field] = v
                 else:
                     errors[field] = "%s: только кнопка 4 или 5" % FIELD_NAMES[field]
-        elif field in ("voice_id_enabled", "ignore_other_voices"):
+        elif field in ("voice_id_enabled", "ignore_other_voices", "confirm_sound"):
             v = _as_flag(raw)
             if v is None:
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]

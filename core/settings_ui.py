@@ -320,6 +320,37 @@ def voice_instance(kara):
         return None
 
 
+def save_setting(kara, field: str, value) -> None:
+    """Сохраняет одну настройку и сразу пишет её на диск.
+
+    Галочки применяются на месте (как автозапуск): отдельная кнопка «Сохранить»
+    для них не нужна, а после закрытия окна значение уже в settings.json.
+    """
+    kara.settings[field] = value
+    try:
+        from .config import save_settings
+
+        save_settings(kara.settings)
+    except Exception as e:  # noqa: BLE001
+        _log.warning("Настройка %s не сохранилась: %s", field, e.__class__.__name__)
+
+
+def _confirm_sound_on(kara) -> bool:
+    """Галочка «Звук при запросе разрешения»: по умолчанию включена.
+
+    Мусор в значении считаем включённым — так же, как ядро
+    (Kara._confirm_sound_enabled): одна логика на окно и на звук, иначе галочка
+    показывала бы одно, а звук делал другое.
+    """
+    from .config import as_flag
+
+    settings = getattr(kara, "settings", None)
+    if not isinstance(settings, dict):
+        return True
+    value = as_flag(settings.get("confirm_sound", True))
+    return True if value is None else bool(value)
+
+
 def save_voice_setting(kara, field: str, value) -> None:
     """Сохраняет одну настройку голоса и сразу применяет её к модулю."""
     kara.settings[field] = value
@@ -626,6 +657,19 @@ def _build_general_tab(frame, kara, loop):
         variable=autostart_var,
         command=_autostart_changed,
     ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(10, 0))
+    row += 1
+
+    confirm_sound_var = tk.BooleanVar(value=_confirm_sound_on(kara))
+
+    def _confirm_sound_changed() -> None:
+        save_setting(kara, "confirm_sound", bool(confirm_sound_var.get()))
+
+    ttk.Checkbutton(
+        frame,
+        text="Звук при запросе разрешения",
+        variable=confirm_sound_var,
+        command=_confirm_sound_changed,
+    ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
     row += 1
 
     ttk.Button(

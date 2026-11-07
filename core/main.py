@@ -14,6 +14,7 @@ import base64
 import faulthandler
 import html
 import shutil
+import threading
 import uuid
 from pathlib import Path
 import os
@@ -371,6 +372,33 @@ def _clean_field(value, limit: int) -> str:
     value = re.sub(r"[\r\n\t]+", " ", value)
     value = re.sub(r"\s{2,}", " ", value).strip()
     return value[:limit]
+
+
+def _beep_now() -> None:
+    """Сам сигнал. Отдельная функция — её же зовёт поток из confirm_beep()."""
+    try:
+        import winsound
+    except Exception:  # noqa: BLE001 — не Windows или модуля нет: тихий no-op
+        return
+    try:
+        winsound.MessageBeep()
+    except Exception:  # noqa: BLE001 — звук не важнее запроса разрешения
+        pass
+
+
+def confirm_beep() -> None:
+    """Короткий сигнал: Кара спрашивает разрешение и ждёт ответа.
+
+    MessageBeep — системный звук уведомления: он асинхронный и это НЕ PortAudio,
+    поэтому sd.play()/sd.stop() здесь не нужны и запрещены (проект дважды падал
+    с 0xc0000005 из-за звука). Поток-демон на случай, если система всё же
+    задумается: ждать звук в горячем пути нельзя, ответ пользователя важнее.
+    Нет winsound (не Windows, тесты) — просто ничего не происходит.
+    """
+    try:
+        threading.Thread(target=_beep_now, daemon=True).start()
+    except Exception:  # noqa: BLE001 — без потока сигнала просто не будет
+        pass
 
 
 class Kara:
@@ -987,6 +1015,21 @@ class Kara:
     #: копию или с резервной копией, поэтому действие обратимо.
     CONSENT_KINDS = frozenset({"file_write", "form_submit"})
 
+    def _confirm_sound_enabled(self) -> bool:
+        """Галочка «Звук при запросе разрешения» (по умолчанию включена).
+
+        Настроек может не быть вовсе — объект собран вручную в тестах или при
+        встраивании; тогда предпочтения нет и мы молчим. Мусор в значении
+        считаем включённым: сигнал полезнее тишины, а падать из-за него нельзя.
+        """
+        settings = getattr(self, "settings", None)
+        if not isinstance(settings, dict):
+            return False
+        from .config import as_flag
+
+        value = as_flag(settings.get("confirm_sound", True))
+        return True if value is None else bool(value)
+
     def request_confirm(self, text: str, kind: str = "action", timeout: float = CONFIRM_TIMEOUT) -> bool:
         """Спрашивает у пользователя разрешение и ждёт ответа кнопок в окне.
 
@@ -1033,6 +1076,11 @@ class Kara:
                 }
             )
             _log.info("Спрашиваю подтверждение (%s)", kind)
+            if self._confirm_sound_enabled():
+                # Панель уже ушла в окно (окно может быть скрыто или прозрачно
+                # для кликов — панель всё равно показывается), поэтому сигнал
+                # здесь: ровно один раз на запрос, до ожидания ответа.
+                confirm_beep()
             try:
                 await asyncio.wait_for(done.wait(), timeout)
             except asyncio.TimeoutError:

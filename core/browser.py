@@ -58,6 +58,7 @@ import base64
 import ctypes
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -86,6 +87,32 @@ EDGE_EXE = "msedge.exe"
 #: работать и не могла закрыть «запущенный» Edge — живая проверка 04.11.2026.
 EDGE_NOT_EDGE = ("msedgewebview2", "msedge_proxy", "msedgeupdate", "microsoftedgeupdate", "identity_helper")
 ALLOWED_SCHEMES = ("http", "https")
+
+# --- сколько текста страницы уходит модели --------------------------------
+# Владелец 07.11.2026: «Кара вываливает полотно страницы». Полотно не должно
+# ДОХОДИТЬ до модели, поэтому лимит стоит здесь — на источнике ответа
+# инструмента, а не в озвучке и не в промпте.
+#
+#: Рабочий потолок: больше этого в ответ инструмента не попадёт никогда.
+MAX_TOOL_TEXT_CHARS = 2000
+#: Абсолютный потолок: даже если кто-то поднимет рабочий лимит, выше него не
+#: отдаём (страховка от случайной правки константы).
+MAX_TOOL_TEXT_CHARS_HARD = 4000
+#: Выжимка для action=text: заголовок + первый осмысленный блок.
+DIGEST_TEXT_CHARS = 1200
+#: Сколько ссылок оставляем в тексте (больше — мусор и дубли).
+MAX_LINKS = 10
+#: Ссылка длиннее этого — почти наверняка трескер, выкидываем.
+MAX_LINK_CHARS = 300
+#: Строка-заголовок страницы не длиннее этого.
+MAX_TITLE_LINE = 160
+
+#: Честная пометка об обрезке — её видит и модель, и пользователь в окне.
+TRUNCATION_NOTE = "… (текст страницы обрезан — показаны первые %d символов)"
+#: Пометка, когда выжимку не удалось распознать.
+NO_BLOCK_NOTE = "(не удалось распознать блок — показан заголовок и первый абзац)"
+#: То же, когда кроме заголовка показывать нечего.
+NO_BLOCK_NOTE_SHORT = "(не удалось распознать блок на странице)"
 
 # Внутренние константные выражения. Публичного «выполни JS» в модуле нет.
 _JS_TEXT = "(document.body && document.body.innerText) || ''"
@@ -340,6 +367,310 @@ def _quad_center(quads):
 
 
 # ---------------------------------------------------------------------------
+# Текст страницы -> ответ инструмента
+# ---------------------------------------------------------------------------
+#
+# Ответ инструмента browser уходит прямо в модель, а модель — в голос. Поэтому
+# источник (innerText) превращается в короткий человеческий блок: чистка мусора,
+# выжимка «заголовок + главный блок» и жёсткий лимит с честной пометкой об
+# обрезке. Всё ниже — чистые функции, их можно проверять без Edge.
+
+#: Служебные атрибуты разметки и артефакты снимков доступности.
+_MARKUP_RE = re.compile(
+    r"(?<![\w-])(?:\[ref=[^\]]*\]|ref=[^\s\]]+"
+    r"|(?:class|id|data-[\w-]+|aria-[\w-]+)="
+    r"(?:\"[^\"]{0,200}\"|'[^']{0,200}'|[^\s\"'<>]+))"
+)
+#: Продолжение cookie-баннера без слова «cookie»: «продолжая пользоваться
+#: сайтом, вы соглашаетесь с политикой…».
+_CONSENT_RE = re.compile(
+    r"(?i)(продолжая пользоваться|соглашаетесь с политикой|соглашаясь с политикой|"
+    r"принимая условия|by continuing to use|you agree to our)"
+)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]{0,200})?/?>")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SPACES_RE = re.compile(r"[ \t\u00a0]+")
+_URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]]+")
+_FOOTER_RE = re.compile(
+    r"(?i)(©|copyright|все права защищены|all rights reserved|"
+    r"политика конфиденциальности|пользовательское соглашение|оферта)"
+)
+_COOKIE_WORDS = ("cookie", "куки", "cookies")
+_COOKIE_ACTIONS = (
+    "принять", "принима", "соглас", "использ", "accept", "разреш", "настро",
+    "политик", "подтверд", "закрыть",
+)
+_NAV_WORDS = (
+    "войти", "вход", "регистрац", "корзина", "каталог", "главная", "профиль",
+    "избранное", "сравнени", "поиск", "меню", "наверх", "личный кабинет",
+    "подписаться", "соцсет", "версия для", "мобильная версия", "все категории",
+    "категории", "фильтр", "сортировк", "показать ещё", "показать еще",
+    "перейти к содержимому", "перейти к основному", "skip to content",
+)
+_CONTENT_WORDS = (
+    "заказ", "статус", "готов", "выдач", "получ", "доставк", "сумм", "итого",
+    "к оплате", "товар", "артикул", "адрес", "трек", "номер", "дата", "оплат",
+    "скидк", "остат", "наличи", "цен", "руб", "₽", "track", "order", "status",
+    "total", "price", "amount", "delivery", "cart", "quantity", "qty",
+)
+#: Параметры ссылок, которые ничего не значат для человека (трекеры).
+_TRACKING_PARAMS = (
+    "utm_", "yclid", "gclid", "fbclid", "_openstat", "mc_cid", "mc_eid",
+    "spm", "scm", "ref", "source", "from", "wm_", "pad", "partner",
+)
+
+
+def tool_text_limit(max_chars=None) -> int:
+    """Сколько символов страницы разрешено отдать в ответ инструмента.
+
+    Потолок жёсткий: MAX_TOOL_TEXT_CHARS (рабочий) и MAX_TOOL_TEXT_CHARS_HARD
+    (абсолютный, страховка от случайной правки). max_chars <= 0 или мусор —
+    значит «как по умолчанию».
+    """
+    hard = max(1, int(MAX_TOOL_TEXT_CHARS_HARD))
+    running = min(max(1, int(MAX_TOOL_TEXT_CHARS)), hard)
+    if max_chars is None:
+        return running
+    try:
+        wanted = int(max_chars)
+    except (TypeError, ValueError):
+        return running
+    if wanted <= 0:
+        return running
+    return min(wanted, running)
+
+
+def cut_with_note(text: str, limit: int) -> str:
+    """Обрезает текст и честно помечает это (пометка входит в лимит)."""
+    text = str(text or "")
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = MAX_TOOL_TEXT_CHARS
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    probe = TRUNCATION_NOTE % limit
+    if limit <= len(probe) + 1:
+        # Лимит крошечный (тесты/отладка): помечать некуда, просто режем.
+        return text[:limit]
+    shown = max(0, limit - len(probe))
+    note = TRUNCATION_NOTE % shown
+    shown = max(0, limit - len(note))
+    note = TRUNCATION_NOTE % shown
+    return text[:shown] + note
+
+
+def looks_like_nav(line: str) -> bool:
+    """Строка похожа на пункт меню/навигации, а не на содержание."""
+    line = line or ""
+    if len(line) > 60:
+        return False
+    low = line.lower()
+    return any(word in low for word in _NAV_WORDS)
+
+
+def looks_like_content(line: str) -> bool:
+    """Строка похожа на содержательный блок (заказ, статус, абзац)."""
+    line = line or ""
+    if len(line) < 20:
+        return False
+    low = line.lower()
+    if any(word in low for word in _CONTENT_WORDS):
+        return True
+    return len(low.split()) >= 8
+
+
+def _is_tracking_param(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return any(low.startswith(prefix) for prefix in _TRACKING_PARAMS)
+
+
+def clean_link(url: str) -> str:
+    """Ссылка без трекеров и без мусора; '' — если это не ссылка или она огромна."""
+    url = (url or "").strip()
+    if not url or len(url) > MAX_LINK_CHARS:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return ""
+    if parts.scheme not in ALLOWED_SCHEMES or not parts.netloc:
+        return ""
+    try:
+        query = urllib.parse.parse_qsl(parts.query, keep_blank_values=False)
+    except ValueError:
+        query = []
+    kept = [(key, value) for key, value in query if not _is_tracking_param(key)]
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(kept), "")
+    )
+
+
+def _link_key(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return "%s%s?%s" % (parts.netloc.lower(), parts.path, parts.query)
+
+
+def _noise_reason(line: str) -> str:
+    """'' — строка полезная; иначе короткая причина, почему это мусор."""
+    if not line:
+        return "empty"
+    if _FOOTER_RE.search(line):
+        return "footer"
+    low = line.lower()
+    if any(word in low for word in _COOKIE_WORDS) and any(
+        word in low for word in _COOKIE_ACTIONS
+    ):
+        return "cookie"
+    if _CONSENT_RE.search(line):
+        return "consent"
+    if low.startswith(("skip to content", "перейти к содержимому", "перейти к основному")):
+        return "skip"
+    if len(line) == 1 and not line.isalnum():
+        return "symbol"
+    return ""
+
+
+def _process_line_links(line: str, state: dict) -> str:
+    """Нормализует ссылки в строке: без трекеров, без дублей, не больше MAX_LINKS."""
+
+    def replace(match):
+        url = clean_link(match.group(0).rstrip(".,;:!?»…"))
+        if not url:
+            return ""
+        key = _link_key(url)
+        if key in state["seen"]:
+            return ""
+        if len(state["seen"]) >= MAX_LINKS:
+            state["excess"] += 1
+            return ""
+        state["seen"][key] = url
+        return url
+
+    return _URL_RE.sub(replace, line)
+
+
+def clean_page_text(raw: str) -> str:
+    """Текст страницы без мусора: разметка, баннеры, подвал, меню, дубли, ссылки."""
+    text = _CONTROL_RE.sub("", str(raw or ""))
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+    text = text.replace("\u00a0", " ")
+    text = _HTML_TAG_RE.sub(" ", text)
+    text = _MARKUP_RE.sub(" ", text)
+    state = {"seen": {}, "excess": 0}
+    kept = []
+    seen = set()
+    for raw_line in text.split("\n"):
+        line = _SPACES_RE.sub(" ", raw_line).strip()
+        if _noise_reason(line):
+            continue
+        line = _SPACES_RE.sub(" ", _process_line_links(line, state)).strip()
+        if not line:
+            continue
+        key = line.lower()
+        if kept and key == kept[-1].lower():
+            continue  # подряд идущий дубль
+        if key in seen and len(line) <= 60 and not any(ch.isdigit() for ch in line):
+            continue  # повтор короткой строки без цифр — это меню/шапка
+        kept.append(line)
+        seen.add(key)
+    if state["excess"]:
+        kept.append("… (ссылок не показано: %d)" % state["excess"])
+    return "\n".join(kept)
+
+
+def _pick_content_lines(lines: list, budget: int) -> list:
+    """Первый осмысленный блок: пропускаем меню, начинаем с содержательной строки.
+
+    Блок заканчивается на первой строке-предложении (точка/!/?): у статьи это
+    первый абзац, а у страницы заказа строки-«поле: значение» без точек идут
+    подряд, пока хватает бюджета.
+    """
+    if budget <= 0:
+        return []
+    picked = []
+    started = False
+    used = 0
+    for line in lines:
+        if looks_like_nav(line):
+            continue
+        if not started:
+            if not looks_like_content(line):
+                continue
+            started = True
+        picked.append(line)
+        used += len(line) + 1
+        if used >= budget:
+            break
+        if len(picked) >= 1 and line.endswith((".", "!", "?")):
+            break  # закончился абзац — блок собран
+    return picked
+
+
+def _pick_title(lines: list, window: int = 6):
+    """Заголовок страницы: первая «заголовочная» строка из первых window строк.
+
+    innerText часто начинается с меню («Главная», «Новости»), поэтому просто
+    «первая строка» — плохой заголовок. Берём первую строку, которая похожа на
+    заголовок (длинная или с двоеточием/тире), а если такой нет — первую не
+    меню-строку. Возвращает (title, строки после него).
+    """
+    candidates = []
+    for index, line in enumerate(lines):
+        if looks_like_nav(line):
+            continue
+        candidates.append((index, line))
+        if len(candidates) >= window:
+            break
+    if not candidates:
+        return "", list(lines)
+    chosen_index, chosen = candidates[0]
+    for index, line in candidates:
+        if len(line) > MAX_TITLE_LINE:
+            continue
+        if len(line) >= 20 or (any(sep in line for sep in (":", "—", " – ")) and len(line) >= 8):
+            chosen_index, chosen = index, line
+            break
+    return chosen, list(lines[chosen_index + 1:])
+
+
+def digest_page_text(raw: str, max_chars: int = DIGEST_TEXT_CHARS) -> str:
+    """Выжимка страницы: заголовок + первый осмысленный блок (не полотно).
+
+    Порядок: заголовок (h1/h2 обычно дают его в innerText), затем первый блок с
+    содержанием (заказ, статус, корзина, абзац статьи). Если блок не распознан —
+    заголовок, первый абзац и честная пометка.
+    """
+    limit = tool_text_limit(max_chars)
+    cleaned = clean_page_text(raw)
+    if not cleaned:
+        return ""
+    title, rest = _pick_title(cleaned.split("\n"))
+    title_len = len(title) + 2 if title else 0
+    body = _pick_content_lines(rest, max(0, limit - title_len))
+    if body:
+        parts = ([title] if title else []) + ["\n".join(body)]
+        return cut_with_note("\n\n".join(parts), limit)
+    first = ""
+    for line in rest:
+        if not looks_like_nav(line):
+            first = line
+            break
+    parts = [part for part in (title, first) if part]
+    if not parts:
+        # Текст на странице есть, но только меню/шапка: честно говорим, что
+        # содержательного блока не нашли (пустая строка уехала бы в «нет текста»).
+        return NO_BLOCK_NOTE_SHORT
+    if not rest:
+        # Страница из одной строки (или заголовок и всё) — отдаём как есть.
+        return cut_with_note("\n\n".join(parts), limit)
+    note = NO_BLOCK_NOTE if first else NO_BLOCK_NOTE_SHORT
+    return cut_with_note("\n\n".join(parts) + "\n\n" + note, limit)
+
+
+# ---------------------------------------------------------------------------
 # Браузер
 # ---------------------------------------------------------------------------
 
@@ -478,11 +809,30 @@ class Browser:
         return {"url": current or target, "title": title}
 
     def text(self, max_chars: int = 9000) -> str:
-        """Видимый текст активной (нашей) вкладки."""
+        """Текст страницы для ответа инструмента — выжимка, а не полотно.
+
+        Возвращает заголовок и первый осмысленный блок (заказ, статус, корзина,
+        абзац статьи). Меню, cookie-баннеры, подвал, артефакты разметки и дубли
+        вычищаются, ссылки нормализуются и ограничиваются.
+
+        Потолки жёсткие: DIGEST_TEXT_CHARS (1200) для выжимки и
+        MAX_TOOL_TEXT_CHARS (2000) вообще для текста. Даже если вызывающий
+        попросит 9000 (main.py: BROWSER_TEXT_CHARS), в модель больше не уедет,
+        а остаток честно помечается.
+        """
+        raw = self._eval_string(_JS_TEXT, self._ensure_session())
+        limit = min(tool_text_limit(max_chars), DIGEST_TEXT_CHARS)
+        return digest_page_text(raw, limit)
+
+    def page_text(self, max_chars: int = 0) -> str:
+        """Полный видимый текст вкладки — для отладки, не для модели.
+
+        В ответ инструмента не идёт; всё равно ограничен жёстким потолком,
+        чтобы случайный вызов не вытащил в память мегабайты.
+        """
         value = self._eval_string(_JS_TEXT, self._ensure_session())
-        if max_chars and max_chars > 0 and len(value) > max_chars:
-            return value[:max_chars]
-        return value
+        limit = tool_text_limit(max_chars) if max_chars else MAX_TOOL_TEXT_CHARS
+        return cut_with_note(value, limit)
 
     def html(self) -> str:
         """DOM нашей вкладки (outerHTML), не длиннее 200 КБ."""

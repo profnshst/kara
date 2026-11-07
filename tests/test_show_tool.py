@@ -259,7 +259,8 @@ class PromptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_system_prompt_keeps_rules_and_adds_time(self):
         full = self.llm._system_prompt()
         self.assertIn(TOOL_NAME, full)
-        self.assertIn("Текущее время:", full)
+        # С task-42 время идёт одной строкой «Сейчас: …» (core/clock.py).
+        self.assertIn("Сейчас:", full)
 
 
 if __name__ == "__main__":

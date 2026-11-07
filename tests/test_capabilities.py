@@ -88,7 +88,9 @@ class PromptInjectionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn("OCR", prompt, "ограничения тоже должны быть в промпте")
         self.assertIn("F9", prompt, "про горячую клавишу разговора Кара должна знать")
         self.assertIn("Чего не умею", prompt)
-        self.assertIn("Текущее время", prompt)
+        # Дата и время в промпте: с task-42 строка формата «Сейчас: …»
+        # (её считает core/clock.py на каждый запрос, а не при старте).
+        self.assertIn("Сейчас:", prompt)
 
     def test_prompt_contains_memory_when_present(self):
         prompt = self.make_llm("- зовут Дмитрий\n- любит краткие ответы")._system_prompt()

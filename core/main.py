@@ -25,7 +25,7 @@ import time
 
 import keyboard
 
-from . import audio, log, paths, speech
+from . import audio, clock, log, paths, speech
 from .apikey import prompt_and_apply, read_key
 from .bridge import Bridge
 from .chatcontent import build_attachments
@@ -1832,7 +1832,9 @@ class Kara:
         """
         try:
             path = paths.resolve("problems.md")
-            stamp = time.strftime("%d.%m.%Y %H:%M")
+            # Метку времени берём у общего «сейчас» (core/clock.py), чтобы в
+            # журнале проблем и в промпте была одна и та же дата.
+            stamp = clock.stamp("%d.%m.%Y %H:%M")
             line = "- %s — %s%s" % (
                 stamp,
                 " ".join(str(what or "сбой").split()),
@@ -2471,7 +2473,10 @@ class Kara:
             when = "через %d мин" % round(minutes)
         else:
             when = "через %.1f ч" % (minutes / 60.0)
-        return "Напоминание установлено (%s): %s" % (when, text)
+        # Абсолютное время считаем тем же «сейчас», что уходит в промпт: иначе
+        # форматы и источники времени разъедутся (core/clock.py).
+        at = clock.moment_after(minutes).strftime("%H:%M")
+        return "Напоминание установлено (%s, в %s): %s" % (when, at, text)
 
     def _spawn_reminder(self, delay: float, text: str) -> None:
         asyncio.get_running_loop().create_task(self._fire_reminder(delay, text))

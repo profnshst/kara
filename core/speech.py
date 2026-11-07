@@ -84,6 +84,9 @@ _CODE_RE = re.compile(
     r"^\s*(?:import|from|def|class|return|async|await|const|let|var|function|"
     r"#include|using|package|public|private|static)\b"
 )
+#: JSON внутри строки, а не с её начала: «Напоминание: {"task": …}». Без этого
+#: правила техническое после человеческого префикса уходило в голос целиком.
+_JSON_INLINE_RE = re.compile(r"[\{\[][^\{\}\[\]]*\"[^\"\n]{1,40}\"\s*:")
 
 #: Признаки настоящего сбоя. Одиночное русское «ошибка» сюда НЕ входит: оно
 #: встречается и в нейтральном тексте сообщения («общая ошибка команды»), а
@@ -146,6 +149,8 @@ def _line_is_technical(line: str) -> bool:
     if _CODE_RE.match(stripped):
         return True
     if _looks_like_json(stripped):
+        return True
+    if _JSON_INLINE_RE.search(stripped):
         return True
     if _has_path(stripped):
         return True

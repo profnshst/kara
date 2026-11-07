@@ -15,33 +15,35 @@ import contextvars
 import hmac
 import json
 import os
-import re
 import secrets
 import time
 
 import websockets
 from websockets.exceptions import ConnectionClosed
 
-from . import log, paths
+from . import log, paths, speech
 
 _log = log.get("kara.bridge")
 
-#: Разметка вызова инструмента, которую модель иногда присылает В ТЕКСТ ответа
-#: («<|DSML|invoke name="browser">…»). Пользователю её показывать нельзя, а
-#: проверок в ядре может не хватить: разные пути, разные версии. Поэтому чистим
-#: на самом выходе — в мосте, через который уходит всё.
-_TOOL_MARKUP_RE = re.compile(
-    r"<\|?\s*/?\s*DSML|</?DSML|<\s*/?\s*(?:invoke|parameter|function_calls)\b|antml:",
-    re.IGNORECASE,
-)
-
 
 def _clean_outgoing(payload: dict) -> dict:
-    """Не выпускает клиентам служебную разметку вызова инструмента."""
+    """Не выпускает клиентам служебную разметку вызова инструмента.
+
+    Мост — последний рубеж: через него уходит всё, поэтому проверяем и здесь.
+    Своего шаблона разметки у моста НЕТ: правило одно на проект и живёт в
+    core/speech.py. Копии разъезжались буквально: прежний местный шаблон требовал
+    границы слова после «invoke» и форму «<invoke_name="read_file">» не ловил —
+    именно так разметка и доехала до окна и до синтеза (жалоба владельца
+    07.11.2026). Теперь обнаружение общее, поэтому такая форма ловится и тут.
+
+    Ответ целиком заменяем короткой фразой, а не отдаём остатки вырезанной
+    разметки: человеческий текст в ответе сохраняет основной путь (main.py),
+    а здесь важнее гарантия, что мусор не уйдёт клиенту ни при каком пути.
+    """
     if not isinstance(payload, dict) or payload.get("type") != "chat_assistant":
         return payload
     text = payload.get("text")
-    if isinstance(text, str) and _TOOL_MARKUP_RE.search(text):
+    if isinstance(text, str) and speech.has_tool_markup(text):
         _log.warning("Убрал разметку вызова инструмента из ответа клиенту")
         cleaned = dict(payload)
         cleaned["text"] = "Готово."

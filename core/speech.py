@@ -88,6 +88,29 @@ _CODE_RE = re.compile(
 #: правила техническое после человеческого префикса уходило в голос целиком.
 _JSON_INLINE_RE = re.compile(r"[\{\[][^\{\}\[\]]*\"[^\"\n]{1,40}\"\s*:")
 
+#: Разметка вызова инструмента, пришедшая от модели ОБЫЧНЫМ ТЕКСТОМ: модель
+#: написала вызов вместо того, чтобы его сделать. Живая жалоба владельца
+#: 07.11.2026: Кара прочитала такую разметку вслух и показала её в окне.
+#: Прежние правила требовали границы слова после «invoke», поэтому форма
+#: «<invoke_name="read_file">» (подчёркивание — тоже словообразующий символ) и
+#: теги «<tool_calls>» не ловились вовсе. Здесь шаблон съедает тег ЦЕЛИКОМ,
+#: до «>», иначе в тексте остался бы мусор вида «="read_file">».
+_TOOL_TAG_RE = re.compile(
+    r"<\|?\s*/?\s*(?:tool_calls?|function_calls?|tool_use|tool_result|"
+    r"invoke\w*|parameter\w*|dsml\w*)[^>]{0,300}>?"
+    r"|antml\s*:[a-z_]{0,40}(?:\s+[a-z_]{1,30}\s*=\s*[\"'][^\"']{0,80}[\"'])*",
+    re.IGNORECASE,
+)
+#: Имя инструмента внутри такой разметки — только для предупреждения в журнале.
+_TOOL_NAME_RE = re.compile(
+    r"(?:invoke|tool|function)_?name\s*=\s*[\"']([^\"'\s>]{1,60})[\"']",
+    re.IGNORECASE,
+)
+
+#: Имя инструмента, оставшееся от вырезанной разметки: «read_file», «list_dir».
+#: Одиночный токен со подчёркиванием — это не фраза, а имя функции.
+_TOOL_NAME_ONLY_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+
 #: Признаки настоящего сбоя. Одиночное русское «ошибка» сюда НЕ входит: оно
 #: встречается и в нейтральном тексте сообщения («общая ошибка команды»), а
 #: живой ответ «Код возврата: 1 (общая ошибка команды)» должен остаться
@@ -152,6 +175,8 @@ def _line_is_technical(line: str) -> bool:
         return True
     if _JSON_INLINE_RE.search(stripped):
         return True
+    if _TOOL_NAME_ONLY_RE.match(stripped):
+        return True
     if _has_path(stripped):
         return True
     if _LONG_TOKEN_RE.search(stripped):
@@ -213,6 +238,33 @@ def looks_like_template(text: str) -> bool:
     return bool(re.match(r"^Нашла \d+ записей, показываю в окне$", text or ""))
 
 
+def has_tool_markup(text) -> bool:
+    """Есть ли в тексте разметка вызова инструмента — в ЛЮБОЙ позиции.
+
+    Ловит и многострочный блок («<tool_calls>…</tool_calls>»), и один тег внутри
+    человеческой фразы («Сейчас посмотрю: <invoke_name="read_file">»).
+    """
+    return bool(text) and bool(_TOOL_TAG_RE.search(str(text)))
+
+
+def tool_markup_tools(text) -> list:
+    """Имена инструментов из разметки — только для журнала.
+
+    Исполнять разметку нельзя: модель могла выдумать вызов, а это опасное
+    поведение. Нам нужно лишь видеть в логе, какой инструмент она назвала.
+    """
+    found = {match.group(1) for match in _TOOL_NAME_RE.finditer(str(text or ""))}
+    return sorted(found)
+
+
+def strip_tool_markup(text) -> str:
+    """Убирает разметку вызова инструмента, оставляя человеческие слова."""
+    if not text:
+        return ""
+    cleaned = _TOOL_TAG_RE.sub(" ", str(text))
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
 def speech_ready(text) -> tuple:
     """(что произносить, что показать в окне).
 
@@ -226,7 +278,12 @@ def speech_ready(text) -> tuple:
     if not original.strip():
         return "", ""
 
-    body = URL_RE.sub(URL_WORDS, original)
+    # Разметку вызова инструмента вырезаем ДО разбора строк: она может стоять и
+    # блоком, и внутри человеческой фразы — тогда фраза должна остаться, а теги
+    # нет. В «подробности» для окна она тоже не попадает: это не подробности,
+    # а сломанный вызов (живая жалоба владельца 07.11.2026).
+    without_markup, markup_hits = _TOOL_TAG_RE.subn(" ", original)
+    body = URL_RE.sub(URL_WORDS, without_markup)
     # Блок кода вырезаем целиком — и закрытый, и оборванный (модель часто не
     # дописывает закрывающие кавычки). Оборванный иначе утёк бы в речь.
     without_fences, fences = _FENCE_RE.subn(" ", body)
@@ -238,7 +295,7 @@ def speech_ready(text) -> tuple:
     dump = _whole_text_is_structured(body)
 
     kept = []
-    cut = fences > 0
+    cut = fences > 0 or markup_hits > 0
     for index, line in enumerate(lines):
         if not line.strip():
             continue
@@ -250,9 +307,11 @@ def speech_ready(text) -> tuple:
             continue
         kept.append(line.strip())
 
+    # В окно уходит текст без разметки; если от неё ничего не осталось — пусто.
+    details_text = strip_tool_markup(original) if markup_hits else original
     if not kept:
         # Ни одной человеческой строки не осталось — молчания быть не должно.
-        return _template(body), original
+        return _template(body), details_text
 
     spoken = " ".join(" ".join(kept).split())
-    return spoken, (original if cut else "")
+    return spoken, (details_text if cut else "")

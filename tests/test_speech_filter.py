@@ -9,6 +9,7 @@
 """
 
 import json
+import re
 import unittest
 from unittest import mock
 
@@ -31,6 +32,33 @@ TECH_PATH = r"C:\Users\user\Documents\Кара\history.json"
 TECH_FILE_BODY = "# Настройки Кары\n[tts]\nvolume = 0.8\nvoice = ru-RU-SvetlanaNeural"
 TECH_FENCE = "Смотри:\n```powershell\nGet-Date\n```\nготово"
 TECH_LONG_TOKEN = "hash a3f5c9d1e8b7a6f4c2d0e9b8a7f6c5d4e3b2a1f0c9d8e7b6a5f4c3d2e1b0a9f8"
+
+#: Точный пример владельца (07.11.2026): модель написала вызов инструмента ТЕКСТОМ,
+#: Кара приняла это за ответ, показала в окне и прочитала вслух.
+OWNER_TOOL_MARKUP = (
+    "<tool_calls>\n"
+    '<invoke_name="read_file">\n'
+    '<parameter_name="path">C:\\Users\\user\\AppData\\Local\\zapret\\run.ps1</parameter_>\n'
+    "</invoke_>\n"
+    '<invoke_name="read_file">\n'
+    '<parameter_name="path">C:\\Users\\user\\AppData\\Local\\zapret\\telegram-ipset.txt</parameter_>\n'
+    "</invoke_>\n"
+    "</tool_calls>"
+)
+#: Та же разметка внутри человеческой фразы: человек должен звучать, теги — нет.
+MIXED_TOOL_MARKUP = 'Сейчас посмотрю: <invoke_name="read_file"> и скажу'
+
+#: Варианты разметки: каждый проверяется отдельно.
+TOOL_MARKUP_VARIANTS = {
+    "одиночный <tool_call>": '<tool_call>{"name": "read_file"}</tool_call>',
+    "antml:invoke": 'antml:invoke name="read_file"',
+    "закрывающие теги": "</tool_calls></invoke_></parameter_>",
+    "<function_call>": '<function_call name="browser">открой</function_call>',
+    "DSML": '<|DSML|invoke name="browser">',
+    "<|tool_call|>": "<|tool_call|>read_file<|/tool_call|>",
+    "только открывающий": "<tool_calls",
+    "внутри фразы": 'Готово. <parameter_name="path">C:\\temp\\a.txt</parameter_> Всё.',
+}
 
 TECH_CASES = {
     "JSON одной строкой": TECH_JSON,
@@ -157,6 +185,160 @@ class SpeechReadyTests(KaraTestCase, unittest.TestCase):
         raw = "Смотри:\n```python\nsecret = 1"
         spoken, _ = speech.speech_ready(raw)
         self.assertNotIn("secret", spoken)
+
+
+class ToolMarkupTests(KaraTestCase, unittest.TestCase):
+    """Разметка вызова инструмента, пришедшая текстом: не звучит и не видна."""
+
+    def test_owner_example_is_not_spoken_and_not_shown(self):
+        spoken, details = speech.speech_ready(OWNER_TOOL_MARKUP)
+
+        self.assertTrue(spoken.strip(), "молчания быть не должно")
+        self.assertFalse(speech.has_tool_markup(spoken), "теги ушли в речь")
+        self.assertFalse(speech.has_tool_markup(details), "теги ушли в окно")
+        for tag in ("<tool_calls", "<invoke", "<parameter", "</tool_calls>"):
+            self.assertNotIn(tag, spoken)
+            self.assertNotIn(tag, details)
+        self.assertNotIn("invoke_name", details)
+
+    def test_markup_inside_human_phrase_keeps_the_human_part(self):
+        spoken, details = speech.speech_ready(MIXED_TOOL_MARKUP)
+
+        self.assertIn("Сейчас посмотрю", spoken, "человеческая часть потерялась")
+        self.assertFalse(speech.has_tool_markup(spoken))
+        self.assertFalse(speech.has_tool_markup(details))
+
+    def test_only_markup_gives_short_phrase(self):
+        for raw in ("<tool_calls></tool_calls>", "</invoke_>", "<|DSML|invoke>"):
+            with self.subTest(case=raw):
+                spoken, _ = speech.speech_ready(raw)
+                self.assertTrue(spoken.strip(), "пустота вместо фразы")
+                self.assertTrue(speech.looks_like_template(spoken), spoken)
+
+    def test_tag_variants_are_never_spoken_or_shown(self):
+        for label, raw in TOOL_MARKUP_VARIANTS.items():
+            with self.subTest(case=label):
+                spoken, details = speech.speech_ready(raw)
+                self.assertTrue(spoken.strip(), label)
+                self.assertFalse(speech.has_tool_markup(spoken), label)
+                self.assertFalse(speech.has_tool_markup(details), label)
+
+    def test_helpers(self):
+        self.assertTrue(speech.has_tool_markup(OWNER_TOOL_MARKUP))
+        self.assertTrue(speech.has_tool_markup(MIXED_TOOL_MARKUP))
+        self.assertFalse(speech.has_tool_markup("Проверила — обновлений нет"))
+        self.assertEqual(speech.tool_markup_tools(OWNER_TOOL_MARKUP), ["read_file"])
+        self.assertEqual(speech.tool_markup_tools("просто текст"), [])
+        stripped = speech.strip_tool_markup(OWNER_TOOL_MARKUP)
+        self.assertFalse(speech.has_tool_markup(stripped))
+        self.assertNotIn("=", stripped, "от тега остался мусор вида =\"read_file\"")
+
+    def test_human_phrases_are_not_mistaken_for_markup(self):
+        for phrase in HUMAN_CASES:
+            with self.subTest(phrase=phrase):
+                self.assertFalse(speech.has_tool_markup(phrase))
+
+
+class CleanAnswerMarkupTests(KaraTestCase, unittest.TestCase):
+    """Ответ модели с разметкой: в окне — без тегов, и ничего не исполняем."""
+
+    def kara(self):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        kara.problems = []
+        kara.note_problem = lambda what, detail="": kara.problems.append(what)
+        return kara
+
+    def test_owner_example_is_cleaned_for_window(self):
+        kara = self.kara()
+        with self.assertLogs("kara.main", level="WARNING") as logs:
+            cleaned = kara._clean_answer(OWNER_TOOL_MARKUP)
+
+        self.assertFalse(speech.has_tool_markup(cleaned))
+        self.assertEqual(cleaned, main_mod.TOOL_MARKUP_REPLY)
+        self.assertTrue(cleaned.strip(), "в окне не должно быть пустоты")
+        # Имя инструмента видно в журнале — такие случаи надо замечать.
+        self.assertIn("read_file", "\n".join(logs.output))
+        self.assertTrue(kara.problems)
+
+    def test_mixed_answer_keeps_human_text(self):
+        kara = self.kara()
+        with self.assertLogs("kara.main", level="WARNING"):
+            cleaned = kara._clean_answer(MIXED_TOOL_MARKUP)
+
+        self.assertIn("Сейчас посмотрю", cleaned)
+        self.assertFalse(speech.has_tool_markup(cleaned))
+
+    def test_human_answer_is_untouched(self):
+        kara = self.kara()
+        self.assertEqual(
+            kara._clean_answer("Проверила — обновлений нет"), "Проверила — обновлений нет"
+        )
+
+    def test_no_tools_are_executed(self):
+        """Разметку не парсим и не исполняем: модель могла выдумать вызов."""
+        kara = self.kara()
+        calls = []
+        kara.run_tool = lambda name, args=None: calls.append((name, args))
+        with self.assertLogs("kara.main", level="WARNING"):
+            kara._clean_answer(OWNER_TOOL_MARKUP)
+        self.assertEqual(calls, [], "разметку нельзя исполнять")
+
+    def test_note_path_is_cleaned_too(self):
+        """Разметка не должна попадать в окно и заметкой (отчёты фоновых задач)."""
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.sent = []
+
+        async def send(payload):
+            kara.sent.append(payload)
+
+        kara._send = send
+
+        async def idle():
+            return None
+
+        kara._idle = idle
+        kara._details_shown = False
+        import asyncio
+
+        with self.assertLogs("kara.main", level="WARNING"):
+            asyncio.run(kara.notify_user(OWNER_TOOL_MARKUP, voice=False))
+
+        notes = [item for item in kara.sent if item.get("type") == "chat_note"]
+        self.assertEqual(len(notes), 1)
+        self.assertFalse(speech.has_tool_markup(notes[0]["text"]))
+        self.assertEqual(notes[0]["text"], main_mod.TOOL_MARKUP_REPLY)
+
+
+class MarkupNegativeControlTests(KaraTestCase, unittest.TestCase):
+    """Негативный контроль: без правила разметка уходит в речь и в окно."""
+
+    #: Шаблон, который не совпадает ни с чем: «правило выключено».
+    NEVER = re.compile(r"(?!x)x")
+
+    def test_without_rule_markup_would_be_spoken(self):
+        with mock.patch.object(speech, "_TOOL_TAG_RE", self.NEVER):
+            spoken, _details = speech.speech_ready(OWNER_TOOL_MARKUP)
+
+        self.assertIn("<tool_calls", spoken, "негативная проверка не сработала")
+        self.assertIn("invoke_name", spoken)
+        with self.assertRaises(AssertionError):
+            # Ровно то утверждение, которое проверяют основные тесты: без правила
+            # оно падает — значит тесты не пустые.
+            self.assertNotIn("<tool_calls", spoken)
+
+    def test_without_rule_markup_would_reach_the_window(self):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        kara.note_problem = lambda what, detail="": None
+
+        with mock.patch.object(speech, "_TOOL_TAG_RE", self.NEVER):
+            cleaned = kara._clean_answer(OWNER_TOOL_MARKUP)
+
+        # Старая проверка llm.py эту форму не знает (после «invoke» идёт «_»,
+        # а не граница слова) — поэтому без нового правила мусор доходит до окна.
+        self.assertIn("<tool_calls", cleaned)
+        self.assertIn("invoke_name", cleaned)
 
 
 class SpeechTextWrapperTests(KaraTestCase, unittest.TestCase):
@@ -486,6 +668,75 @@ class NegativeControlTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(kara2.tts.said[0], raw)
         self.assertNotIn('"id"', kara2.tts.said[0])
         self.assertTrue(speech.looks_like_template(kara2.tts.said[0]))
+
+
+class BridgeOutgoingMarkupTests(KaraTestCase, unittest.TestCase):
+    """Мост — последний рубеж: разметка не уходит клиенту и здесь.
+
+    Своего шаблона у моста быть не должно: правило одно на проект, в core/speech.
+    Прежняя местная копия требовала границы слова после «invoke» и форму
+    владельца («<invoke_name=…>») не ловила.
+    """
+
+    def test_owner_example_is_cleaned(self):
+        from core import bridge
+
+        payload = {"type": "chat_assistant", "text": OWNER_TOOL_MARKUP}
+        cleaned = bridge._clean_outgoing(payload)
+
+        self.assertNotEqual(cleaned, payload)
+        self.assertFalse(speech.has_tool_markup(cleaned["text"]))
+        self.assertTrue(cleaned["text"].strip(), "в окне не должно быть пустоты")
+        # Исходный payload не портим: мост отдаёт копию.
+        self.assertEqual(payload["text"], OWNER_TOOL_MARKUP)
+
+    def test_tag_variants_are_cleaned(self):
+        from core import bridge
+
+        for label, raw in TOOL_MARKUP_VARIANTS.items():
+            with self.subTest(case=label):
+                payload = {"type": "chat_assistant", "text": raw}
+                cleaned = bridge._clean_outgoing(payload)
+                self.assertFalse(speech.has_tool_markup(cleaned["text"]), label)
+
+    def test_normal_answer_and_other_types_untouched(self):
+        from core import bridge
+
+        payload = {"type": "chat_assistant", "text": "Готово: открыла Яндекс."}
+        self.assertIs(bridge._clean_outgoing(payload), payload)
+        note = {"type": "chat_note", "text": OWNER_TOOL_MARKUP}
+        self.assertIs(bridge._clean_outgoing(note), note)
+        self.assertEqual(bridge._clean_outgoing("строка"), "строка")
+
+    def test_bridge_has_no_own_markup_regex(self):
+        """Страж: копия правила разметки в мосте не должна появиться снова."""
+        import ast
+        from pathlib import Path
+
+        from core import bridge
+
+        self.assertFalse(hasattr(bridge, "_TOOL_MARKUP_RE"), "в мосте своя копия шаблона")
+        source = Path(bridge.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("_TOOL_MARKUP_RE", source)
+        self.assertIn("speech", source, "мост должен использовать общий фильтр")
+
+        markup_words = re.compile(r"tool_calls?|invoke|parameter|dsml|antml", re.IGNORECASE)
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = getattr(func, "attr", "") or getattr(func, "id", "")
+            if name != "compile" or not node.args:
+                continue
+            try:
+                pattern = ast.literal_eval(node.args[0])
+            except (ValueError, SyntaxError):
+                continue
+            self.assertIsInstance(pattern, str)
+            self.assertIsNone(
+                markup_words.search(pattern),
+                "в bridge.py снова завели свой шаблон разметки: %r" % pattern,
+            )
 
 
 if __name__ == "__main__":

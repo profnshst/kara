@@ -170,6 +170,39 @@ class PromptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             prompt.index("Сейчас:"),
         )
 
+    def test_prompt_forbids_remarks_about_the_clock(self):
+        """Ответ про время — только факт, без ремарок о надёжности часов.
+
+        Живая проверка на 1.7.12: «Вернула 22:08. Похоже, часы и правда идут —
+        в начале разговора системное время отставало.» Время верное, ремарка
+        лишняя; образец ответа — «Сейчас 21:51, суббота, 7 ноября.»
+        """
+        prompt = self.make_llm()._system_prompt()
+        self.assertIn("только факт", prompt)
+        self.assertIn("без ремарок", prompt)
+        # Регистр не важен: фраза может стоять в начале предложения.
+        self.assertIn("рассуждай о часах", prompt.lower())
+        # Примеры лишних ремарок перечислены в промпте как запрещённые.
+        for remark in ("похоже, часы идут", "отставало", "часы не обновились", "сверься с"):
+            self.assertIn(remark, prompt, "нет запрета на ремарку «%s»" % remark)
+        # Образец ответа и случай с командой.
+        self.assertIn("Сейчас 22:08, суббота, 7 ноября", prompt)
+        self.assertIn("Сегодня суббота, 7 ноября", prompt)
+        for command in ("Get-Date", "date /t", "time /t"):
+            self.assertIn(command, prompt)
+        self.assertIn("Вернула 22:08", prompt)
+        # Запрет не должен глушить остальные ответы.
+        self.assertIn("на другие вопросы отвечай как обычно", prompt)
+
+    def test_time_rules_survive_together(self):
+        """Прежнее правило про авторитетность и новый запрет ремарок — оба на месте."""
+        prompt = self.make_llm()._system_prompt()
+        self.assertIn("Считай её верной и не перепроверяй", prompt)
+        self.assertIn("не советуй пользователю смотреть время на телефоне", prompt)
+        self.assertIn("без ремарок про часы", prompt)
+        self.assertIn("системное время", prompt)
+        self.assertIn("Время и дата", prompt)
+
     def test_each_request_gets_a_new_line(self):
         holder = {"moment": MOMENT_A}
         client = FakeClient([response("первый"), response("второй")])

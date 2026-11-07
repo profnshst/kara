@@ -22,6 +22,7 @@ import html as html_module
 import importlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -647,14 +648,28 @@ def edit_docx(src: str, dst: str, edits: list, overwrite: bool = False) -> str:
     if target.exists() and source.exists() and _same_file(source, target):
         raise DocError("src и dst — один и тот же файл: исходный документ менять нельзя")
     target = _prepare_output(dst, overwrite, ".docx")
+    # Открываем источник и здесь: битый docx должен давать понятную ошибку, а не
+    # молча копироваться. Для копии без правок результат открытия не нужен.
     doc = _open_docx(source)
     if edits is not None and (isinstance(edits, (str, bytes)) or not isinstance(edits, (list, tuple))):
         raise DocError("edits должен быть списком правок")
-    for index, edit in enumerate(list(edits or [])):
+    items = list(edits or [])
+    if not items:
+        # Пустые правки — это именно КОПИЯ, а не пересохранение. python-docx
+        # штампует в ZIP текущее время с гранулярностью 2 секунды, поэтому
+        # пересохранённая копия перестаёт быть побайтово равной исходнику, если
+        # сохранение попало в другое окно: из-за этого «изредка» падал
+        # tests/test_docs_module.py::test_empty_edits_make_a_copy (task-45).
+        # Копирование байтов верно всегда и не зависит от часов; исходник уже
+        # помечен как Word 2013+ тем, кто его создавал (create_docx).
+        _save_atomic(target, lambda temp: shutil.copyfile(source, temp))
+        _log.info("DOCX %s скопирован как %s (правок: 0)", source.name, target)
+        return str(target)
+    for index, edit in enumerate(items):
         _apply_edit(doc, edit, index)
     _save_atomic(target, doc.save)
     _modernize_docx(target)
-    _log.info("DOCX %s сохранён как %s (правок: %d)", source.name, target, len(list(edits or [])))
+    _log.info("DOCX %s сохранён как %s (правок: %d)", source.name, target, len(items))
     return str(target)
 
 

@@ -8,11 +8,18 @@
 
 import hashlib
 import logging
+import os
 import subprocess
+import sys
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
+
+# Каталог tests/ в sys.path: без этого `python -m unittest tests.test_docs_module...`
+# падает с ModuleNotFoundError на `_kara_testbase` (discover кладёт его сам).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _kara_testbase  # noqa: F401
 from _kara_testbase import KaraTestCase
@@ -484,6 +491,31 @@ class CreateDocxTests(DocsTestCase, unittest.TestCase):
 # --- правка DOCX ------------------------------------------------------------
 
 
+def zip_stamps(path):
+    """Метки времени членов ZIP внутри docx (их штампует сохраняющий)."""
+    with zipfile.ZipFile(path) as archive:
+        return sorted({item.date_time for item in archive.infolist()})
+
+
+def freeze_zip_stamps(path, stamp=(2020, 1, 1, 0, 0, 0)):
+    """Перезаписывает docx, ставя всем членам ZIP заданную метку времени.
+
+    Так воспроизводится ситуация «исходник создан в другом двухсекундном окне,
+    чем сохраняется копия» — именно она делала прежний тест плавающим.
+    """
+    source = Path(path)
+    temp = source.with_name(source.name + ".frozen")
+    with zipfile.ZipFile(source) as zin, \
+            zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            fresh = zipfile.ZipInfo(item.filename, date_time=stamp)
+            fresh.compress_type = item.compress_type
+            fresh.external_attr = item.external_attr
+            zout.writestr(fresh, data)
+    os.replace(temp, source)
+
+
 class EditDocxTests(DocsTestCase, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -565,6 +597,35 @@ class EditDocxTests(DocsTestCase, unittest.TestCase):
         dst = self.tmp / "копия.docx"
         docs.edit_docx(str(self.src), str(dst), [])
         self.assertTrue(dst.exists())
+        self.assertEqual(self.sha(self.src), self.sha(dst))
+
+    def test_copy_is_byte_identical_even_with_old_zip_stamps(self):
+        """Регресс плавающего теста (task-45): копия не зависит от времени.
+
+        Прежний edit_docx пересохранял документ через python-docx, а ZIP хранит
+        время с гранулярностью 2 секунды: если исходник создан в одном окне, а
+        копия сохранялась уже в другом (в полном прогоне под нагрузкой это
+        случалось), sha копии отличался от sha исходника — тест падал «изредка».
+        Здесь метки исходника принудительно старые: на прежнем коде тест падал
+        бы ВСЕГДА, на копировании байт — всегда проходит.
+        """
+        freeze_zip_stamps(self.src)
+        old_stamps = zip_stamps(self.src)
+        dst = self.tmp / "копия-старые-метки.docx"
+        docs.edit_docx(str(self.src), str(dst), [])
+        self.assertEqual(self.sha(self.src), self.sha(dst), "копия не побайтовая")
+        self.assertEqual(zip_stamps(dst), old_stamps, "метки ZIP внутри копии другие")
+        self.assertIn("Выручка", docs.read_document(dst), "копия не читается как docx")
+
+    def test_empty_edits_respect_existing_dst(self):
+        """Копирование без правок не обходит запрет перезаписи."""
+        dst = self.tmp / "занято-копией.docx"
+        dst.write_bytes(b"\x00\x01\x02")
+        with self.assertRaises(docs.DocError):
+            docs.edit_docx(str(self.src), str(dst), [])
+        self.assertEqual(dst.read_bytes(), b"\x00\x01\x02", "чужой файл перезаписан")
+        self.assertEqual(docs.edit_docx(str(self.src), str(dst), [], overwrite=True),
+                         str(dst))
         self.assertEqual(self.sha(self.src), self.sha(dst))
 
     def test_edits_must_be_list(self):

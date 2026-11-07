@@ -82,6 +82,21 @@ _OUTWARD_RE = _word_re(_OUTWARD_MARKERS)
 _DESTRUCTIVE_RE = _word_re(list(DESTRUCTIVE_MARKERS) + list(_EXTRA_DESTRUCTIVE))
 _PRIVILEGE_RE = re.compile("|".join(_PRIVILEGE_PATTERNS), re.IGNORECASE)
 
+#: Стоп-лист разложен по форме: одно слово — имя команды, два слова — фраза
+#: («net user», «reg add», «powershell -enc»). Оба набора строятся из
+#: DENY_COMMANDS, чтобы правило оставалось в одном месте.
+_DENY_SINGLE = frozenset(
+    _collapse(item) for item in DENY_COMMANDS if " " not in _collapse(item)
+)
+_DENY_PHRASES = frozenset(
+    _collapse(item) for item in DENY_COMMANDS if " " in _collapse(item)
+)
+
+#: Оболочки, которые выполняют свой аргумент как отдельную команду.
+_SHELL_NAMES = frozenset(("powershell", "pwsh", "cmd"))
+_SHELL_FLAGS = frozenset(("-command", "-c", "/c", "-k", "/k",
+                          "-encodedcommand", "-enc"))
+
 
 def _norm(path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
@@ -175,6 +190,108 @@ def _command_tokens(command: str) -> list:
     except ValueError:
         raw = command.split()
     return [token.strip("\"'") for token in raw if token.strip("\"'")]
+
+
+def _segments(command: str) -> list:
+    """Куски команды по разделителям ; && || | & и переводам строк — ВНЕ кавычек.
+
+    Внутри кавычек разделитель не делит: `echo "a; format b"` — это одна команда
+    echo, а `cmd /c "a & format c:"` разберётся уже внутри payload оболочки.
+    """
+    chunks = []
+    current = []
+    quote = ""
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            current.append(char)
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            current.append(char)
+            index += 1
+            continue
+        if command[index:index + 2] in ("&&", "||"):
+            chunks.append("".join(current))
+            current = []
+            index += 2
+            continue
+        if char in ";|&\n":
+            chunks.append("".join(current))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    chunks.append("".join(current))
+    return [chunk for chunk in chunks if chunk.strip()]
+
+
+def _command_name(token: str) -> str:
+    """Имя команды из токена: без кавычек, ведущего «&», пути и расширения.
+
+    `& "C:\\Windows\\System32\\format.com"` → `format`. Параметр `-Format` даёт
+    `-format` и в стоп-лист не попадает: имени `-format` там нет.
+    """
+    text = token.strip().strip("\"'").strip()
+    while text[:1] == "&":
+        text = text[1:].strip().strip("\"'")
+    text = text.rstrip(";|&")
+    name = ntpath.basename(text.replace("/", "\\"))
+    stem, extension = ntpath.splitext(name)
+    if extension.lower() in (".exe", ".com", ".bat", ".cmd", ".ps1"):
+        name = stem
+    return name.strip().lower()
+
+
+def _shell_payload(tokens: list) -> str:
+    """Аргумент оболочки, который она выполнит как команду (иначе пусто)."""
+    for position, token in enumerate(tokens[1:], start=1):
+        if token.lower() in _SHELL_FLAGS:
+            return " ".join(tokens[position + 1:])
+    return ""
+
+
+def _as_written(name: str, command: str) -> str:
+    """Слово стоп-листа в том виде, как его написали — для понятного отказа."""
+    index = command.lower().find(name.lower())
+    return command[index:index + len(name)] if index >= 0 else name
+
+
+def _deny_hit(command: str, depth: int = 0) -> str:
+    """Слово стоп-листа, стоящее на месте КОМАНДЫ. Пустая строка — чисто.
+
+    Подстрочный поиск здесь нельзя: `Get-Date -Format 'HH:mm'` и
+    `Get-ChildItem -Filter *.log` — это параметры, а не форматирование диска
+    (реальный ложный отказ из журнала действий, task-44). Опасное слово считается
+    командой, только если стоит в начале сегмента (после ; && || | & вне кавычек)
+    или это имя исполняемого файла. Внутрь оболочки
+    (`powershell -Command "…"`, `cmd /c …`) заглядываем отдельно: там своя команда.
+    """
+    if not command or not _DENY_RE.search(command):
+        return ""  # быстрый путь: слов из стоп-листа в строке нет вовсе
+    for segment in _segments(command):
+        tokens = _command_tokens(segment)
+        if not tokens:
+            continue
+        name = _command_name(tokens[0])
+        if name in _DENY_SINGLE:
+            return _as_written(name, command)
+        if len(tokens) > 1:
+            phrase = "%s %s" % (name, _command_name(tokens[1]))
+            if phrase in _DENY_PHRASES:
+                return _as_written(phrase, command)
+        if depth < 2 and name in _SHELL_NAMES:
+            payload = _shell_payload(tokens)
+            if payload:
+                inner = _deny_hit(payload, depth + 1)
+                if inner:
+                    return inner
+    return ""
 
 
 def _looks_like_path(token: str) -> bool:
@@ -325,11 +442,17 @@ def check_command(command, *, workdir=None, allow_outside: bool = False) -> str:
     if not text:
         raise GuardError("Пустая команда: нечего выполнять.")
     flat = _collapse(text)
-    match = _DENY_RE.search(flat) or _PRIVILEGE_RE.search(flat)
-    if match:
+    # Стоп-лист — токенный: опасное слово считается командой, только если стоит
+    # на месте имени команды (или это исполняемый файл). Параметр `-Format`
+    # командой не является (ложный отказ из журнала, task-44). Подъём прав
+    # (`sudo`, `start /high`, `/admin`, `-Verb runas`) ловим отдельно, как раньше.
+    deny_word = _deny_hit(flat)
+    privilege = _PRIVILEGE_RE.search(flat)
+    if deny_word or privilege:
+        shown = deny_word or privilege.group(0).strip()
         raise GuardError(
             "Не выполняю: подъём прав/системная команда («%s»). "
-            "Попроси пользователя сделать это вручную." % match.group(0).strip()
+            "Попроси пользователя сделать это вручную." % shown
         )
     for token in _command_tokens(text):
         if _is_drive_root(token):

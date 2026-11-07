@@ -367,7 +367,11 @@ class StageRuntimeTests(StageMixin, unittest.TestCase):
             "python/_tkinter.pyd", "python/tcl86t.dll", "python/tk86t.dll",
             "python/Lib/tkinter/__init__.py", "python/tcl/tcl8.6",
             "scripts/start_kara.ps1", "scripts/stop_kara.ps1",
-            "scripts/watchdog_core.ps1", "scripts/set_key.py",
+            "scripts/watchdog_core.py", "scripts/set_key.py",
+            # Окно консоли рядом с Карой появляться не должно, поэтому ярлык,
+            # автозапуск и сторож идут без консольных процессов: PowerShell —
+            # через скрытый стартер, сторож — на pythonw.
+            "scripts/kara_launch.vbs",
             "preview/Kara.exe", "VERSION", "assets/icon/kara.ico",
         ]
         missing = [rel for rel in required if not (STAGE / rel).exists()]

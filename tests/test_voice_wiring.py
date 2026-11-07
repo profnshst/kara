@@ -728,31 +728,12 @@ class VoiceToolTests(VoiceTestCase, unittest.TestCase):
             self.assertTrue(voice_tools.voice_profile({"action": "list"}))
 
 
-# --- трей -----------------------------------------------------------------
+# --- окно настроек --------------------------------------------------------
 
 
-class VoiceTrayTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
-    def tray_items(self, kara):
-        import pystray
-
-        from core import tray
-
-        captured = {}
-
-        class FakeIcon:
-            def __init__(self, name, image, title, menu):
-                captured["menu"] = menu
-
-            def run(self, setup=None):
-                return None
-
-        loop = asyncio.get_running_loop()
-        with mock.patch.object(pystray, "Icon", FakeIcon), mock.patch("threading.Thread", ImmediateThread):
-            tray.start_tray(kara, loop)
-        return {str(item.text): item for item in captured["menu"]}
-
+class VoiceSettingsUiTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
     def make_tray_kara(self):
-        """Кадр для трея: иконка берётся из PROJECT_ROOT, поэтому копируем её."""
+        """Кадр для окна настроек: иконка трея больше не нужна, но пусть будет."""
         import shutil
 
         icon_dir = self.project / "assets" / "icon"
@@ -770,40 +751,46 @@ class VoiceTrayTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
         kara.voice_instance = instance
         return kara
 
-    async def test_voice_items_present(self):
-        kara = self.make_tray_kara()
-        items = self.tray_items(kara)
-        for label in (
-            "Голос: узнавать хозяина",
-            "Голос: реагировать только на хозяина",
-            "Голос: кто записан…",
-            "Голос: забыть профиль…",
+    async def test_voice_handlers_live_in_settings_ui(self):
+        """Голос переехал из трея в окно «Настройки…»: обработчики на месте."""
+        from core import settings_ui
+
+        for name in (
+            "do_toggle_voice",
+            "do_toggle_ignore",
+            "do_show_voices",
+            "do_forget_voices",
+            "apply_thresholds",
         ):
-            self.assertIn(label, items, "нет пункта «%s»" % label)
+            self.assertTrue(callable(getattr(settings_ui, name)), name)
+        self.assertIn("Голос", [title for title, _ in settings_ui.TABS])
 
     async def test_toggle_enabled(self):
+        from core import settings_ui
+
         kara = self.make_tray_kara()
-        items = self.tray_items(kara)
-        items["Голос: узнавать хозяина"](None)
+        settings_ui.do_toggle_voice(kara, asyncio.get_running_loop())
         await asyncio.sleep(0.05)
         self.assertIs(kara.settings["voice_id_enabled"], False)
         self.assertIn("голос", " ".join(kara.bridge.notes()).lower())
         self.assertIs(config.load_settings()["voice_id_enabled"], False)
 
     async def test_toggle_ignore(self):
+        from core import settings_ui
+
         kara = self.make_tray_kara()
-        items = self.tray_items(kara)
-        items["Голос: реагировать только на хозяина"](None)
+        settings_ui.do_toggle_ignore(kara, asyncio.get_running_loop())
         await asyncio.sleep(0.05)
         self.assertIs(kara.settings["ignore_other_voices"], True)
 
     async def test_show_profiles_sends_window_block(self):
+        from core import settings_ui
+
         kara = self.make_tray_kara()
         kara.voice_instance._profiles = [
             {"name": "Хозяин", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
         ]
-        items = self.tray_items(kara)
-        items["Голос: кто записан…"](None)
+        settings_ui.do_show_voices(kara, asyncio.get_running_loop())
         await asyncio.sleep(0.1)
         blocks = [item for item in kara.bridge.sent if item.get("type") == "chat_show"]
         self.assertTrue(blocks, "список профилей не ушёл в окно")
@@ -811,43 +798,47 @@ class VoiceTrayTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertIn("voice", blocks[-1]["text"], "нужен путь к каталогу профилей")
 
     async def test_forget_asks_confirmation_and_deletes(self):
+        from core import settings_ui
+
         kara = self.make_tray_kara()
         kara.voice_instance._profiles = [
             {"name": "Хозяин", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
         ]
-        items = self.tray_items(kara)
-        from core import tray
-
-        with mock.patch.object(tray, "_ask_yes_no", lambda *a: True), mock.patch("threading.Thread", ImmediateThread):
-            items["Голос: забыть профиль…"](None)
+        with mock.patch.object(settings_ui, "ask_yes_no", lambda *a: True), mock.patch(
+            "threading.Thread", ImmediateThread
+        ):
+            settings_ui.do_forget_voices(kara, asyncio.get_running_loop())
         self.assertEqual(kara.voice_instance.forgotten, ["Хозяин"])
 
     async def test_forget_declined_keeps_profile(self):
+        from core import settings_ui
+
         kara = self.make_tray_kara()
         kara.voice_instance._profiles = [
             {"name": "Хозяин", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
         ]
-        items = self.tray_items(kara)
-        from core import tray
-
-        with mock.patch.object(tray, "_ask_yes_no", lambda *a: False), mock.patch("threading.Thread", ImmediateThread):
-            items["Голос: забыть профиль…"](None)
+        with mock.patch.object(settings_ui, "ask_yes_no", lambda *a: False), mock.patch(
+            "threading.Thread", ImmediateThread
+        ):
+            settings_ui.do_forget_voices(kara, asyncio.get_running_loop())
         self.assertEqual(kara.voice_instance.forgotten, [])
         self.assertEqual(len(kara.voice_instance.profiles()), 1)
 
     async def test_forget_without_profiles_is_quiet(self):
+        from core import settings_ui
+
         kara = self.make_tray_kara()
-        items = self.tray_items(kara)
         with mock.patch("threading.Thread", ImmediateThread):
-            items["Голос: забыть профиль…"](None)
+            settings_ui.do_forget_voices(kara, asyncio.get_running_loop())
         await asyncio.sleep(0.05)
         self.assertEqual(kara.voice_instance.forgotten, [])
 
-    async def test_tray_survives_missing_voice_module(self):
+    async def test_settings_ui_survives_missing_voice_module(self):
+        from core import settings_ui
+
         kara = self.make_tray_kara()
         kara.voice_id_instance = _no_module
-        items = self.tray_items(kara)
-        items["Голос: кто записан…"](None)
+        settings_ui.do_show_voices(kara, asyncio.get_running_loop())
         await asyncio.sleep(0.1)
         blocks = [item for item in kara.bridge.sent if item.get("type") == "chat_show"]
         self.assertTrue(blocks)

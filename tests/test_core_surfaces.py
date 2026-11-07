@@ -101,9 +101,77 @@ class TrayTests(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCase):
                     winreg.SetValueEx(key, tray.APP_NAME, 0, winreg.REG_SZ, previous)
             self.assertEqual(tray.autostart_enabled(), previous is not None)
 
-    async def test_tray_menu_items_do_their_jobs(self):
+    async def test_tray_menu_has_exactly_six_items(self):
+        """Трей — ровно шесть строк, «Стоп!» первой: аварийный стоп в один клик."""
+        menu, _kara = self.build_tray()
+        labels = [str(item.text) for item in menu]
+        self.assertEqual(len(labels), 6, "в трее должно быть ровно шесть пунктов: %s" % labels)
+        self.assertEqual(labels[0], "Стоп!", "«Стоп!» обязан быть первым пунктом")
+        self.assertIn(labels[1], ("Показать", "Скрыть"), "одна строка про окно: %s" % labels[1])
+        self.assertEqual(
+            labels[2:],
+            ["Диалог с Карой…", "Настройки…", "О программе…", "Выход"],
+        )
+        # Всё остальное переехало в окно «Настройки…» — на верхнем уровне этого нет.
+        for gone in (
+            "Очистить историю",
+            "Автозапуск",
+            "API-ключ…",
+            "Настройка…",
+            "Голос: узнавать хозяина",
+            "Голос: реагировать только на хозяина",
+            "Голос: кто записан…",
+            "Голос: забыть профиль…",
+            "Фоновые задачи…",
+            "Субагенты…",
+            "Папка плагинов…",
+            "Разрешить выход из папки",
+            "Журнал действий…",
+            "Журнал проблем…",
+            "Что Кара помнит…",
+            "Очистить память",
+            "Доступ Кары",
+        ):
+            self.assertNotIn(gone, labels, "пункт «%s» должен был переехать в настройки" % gone)
+
+    async def test_tray_items_do_their_jobs(self):
+        menu, kara = self.build_tray()
+        items = {str(item.text): item for item in menu}
+
+        items["Диалог с Карой…"](None)
+        await asyncio.sleep(0.05)
+        self.assertIn({"type": "command", "command": "chat_open"}, kara.bridge.sent)
+
+        # «Показать/Скрыть» — одна динамическая строка: подпись отражает состояние.
+        toggle = [item for item in menu if str(item.text) in ("Показать", "Скрыть")][0]
+        before = str(toggle.text)
+        toggle(None)
+        await asyncio.sleep(0.05)
+        self.assertIn({"type": "command", "command": "toggle"}, kara.bridge.sent)
+        self.assertNotEqual(str(toggle.text), before, "подпись не отражает состояние окна")
+
+        items["Выход"](SimpleNamespace(stop=lambda: None))
+        await asyncio.sleep(0.05)
+        self.assertEqual(kara._events.get_nowait(), "quit", "выход не приводит к завершению")
+
+    async def test_memory_and_journal_handlers_moved_to_settings(self):
+        """Память и журналы переехали в окно настроек: обработчики на месте."""
+        from core import settings_ui
+
+        kara = FakeKara()
+        kara._events = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        settings_ui.do_clear_history(kara, loop)
+        await asyncio.sleep(0.2)
+        self.assertGreaterEqual(kara.llm.cleared, 1, "история не очищена")
+
+    def build_tray(self, kara=None):
+        """Собирает меню трея на фейковой иконке и возвращает (menu, kara)."""
         import pystray
 
+        kara = kara if kara is not None else FakeKara()
+        kara._events = asyncio.Queue()
+        loop = asyncio.get_running_loop()
         captured = {}
 
         class FakeIcon:
@@ -114,42 +182,12 @@ class TrayTests(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCase):
             def run(self, setup=None):
                 return None
 
-        kara = FakeKara()
-        kara._events = asyncio.Queue()
-        loop = asyncio.get_running_loop()
-
         with mock.patch.object(pystray, "Icon", FakeIcon), mock.patch(
             "threading.Thread", lambda *a, **k: type("T", (), {"start": lambda self: None})()
         ):
             tray.start_tray(kara, loop)
-
-        menu = captured.get("menu")
-        self.assertIsNotNone(menu, "меню трея не собрано")
-        labels = [str(item.text) for item in menu]
-        for expected in ("Показать", "Скрыть", "Диалог с Карой…", "Очистить историю", "Автозапуск", "API-ключ…", "Настройка…", "О программе…", "Выход"):
-            self.assertIn(expected, labels, "нет пункта «%s»" % expected)
-
-        items = {str(item.text): item for item in menu}
-        # pystray вызывает пункт как item(icon), внутри — action(icon, item).
-        items["Показать"](None)
-        await asyncio.sleep(0.05)
-        self.assertIn({"type": "command", "command": "show"}, kara.bridge.sent)
-
-        items["Скрыть"](None)
-        await asyncio.sleep(0.05)
-        self.assertIn({"type": "command", "command": "hide"}, kara.bridge.sent)
-
-        items["Диалог с Карой…"](None)
-        await asyncio.sleep(0.05)
-        self.assertIn({"type": "command", "command": "chat_open"}, kara.bridge.sent)
-
-        items["Очистить историю"](None)
-        await asyncio.sleep(0.2)
-        self.assertGreaterEqual(kara.llm.cleared, 1, "история не очищена")
-
-        items["Выход"](SimpleNamespace(stop=lambda: None))
-        await asyncio.sleep(0.05)
-        self.assertEqual(kara._events.get_nowait(), "quit", "выход не приводит к завершению")
+        self.assertIsNotNone(captured.get("menu"), "меню трея не собрано")
+        return captured["menu"], kara
 
 
 class ApiKeyTests(_kara_testbase.KaraTestCase):

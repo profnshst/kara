@@ -1,0 +1,581 @@
+"""Тесты трея из шести пунктов и окна «Настройки…» с вкладками.
+
+Герметично: каталог данных временный (tests/_kara_testbase.py), трей собирается
+на фейковой иконке, окно — на настоящем tkinter, но без входа в главный цикл
+(как в scripts/check_dialogs.ps1). Если в сборке нет tkinter — тесты окна
+пропускаются, а не падают.
+"""
+
+import asyncio
+import json
+import sys
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _kara_testbase  # noqa: E402  (ставит KARA_DATA_DIR до core.*)
+
+from core import config, settings_ui, tray  # noqa: E402
+
+#: Шесть подписей трея, ровно в этом порядке.
+TRAY_LABELS = ["Стоп!", None, "Диалог с Карой…", "Настройки…", "О программе…", "Выход"]
+#: Подписи, которые обязаны были переехать в окно настроек.
+MOVED_LABELS = (
+    "Очистить историю",
+    "Автозапуск",
+    "API-ключ…",
+    "Настройка…",
+    "Голос: узнавать хозяина",
+    "Голос: реагировать только на хозяина",
+    "Голос: кто записан…",
+    "Голос: забыть профиль…",
+    "Фоновые задачи…",
+    "Субагенты…",
+    "Папка плагинов…",
+    "Разрешить выход из папки",
+    "Журнал действий…",
+    "Журнал проблем…",
+    "Что Кара помнит…",
+    "Очистить память",
+    "Доступ Кары",
+)
+
+
+class ImmediateThread:
+    """Поток, который выполняется сразу: тесты не ждут планировщик."""
+
+    def __init__(self, target=None, daemon=None, **kwargs):
+        self._target = target
+
+    def start(self):
+        if self._target is not None:
+            self._target()
+
+
+class FakeBridge:
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, payload):
+        self.sent.append(payload)
+
+    def notes(self):
+        return [item.get("text", "") for item in self.sent if item.get("type") == "chat_note"]
+
+    def blocks(self):
+        return [item for item in self.sent if item.get("type") == "chat_show"]
+
+
+class FakeLlm:
+    def __init__(self):
+        self.cleared = 0
+
+    def clear_history(self):
+        self.cleared += 1
+
+
+class FakeVoice:
+    """Заглушка VoiceId: пороги и профили без модели."""
+
+    def __init__(self):
+        self._low, self._high = 0.45, 0.60
+        self._profiles = []
+        self.forgotten = []
+
+    def thresholds(self):
+        return (self._low, self._high)
+
+    def set_thresholds(self, low, high):
+        if not float(low) < float(high):
+            raise RuntimeError("Пороги должны идти по возрастанию.")
+        self._low, self._high = float(low), float(high)
+
+    def profiles(self):
+        return [dict(item) for item in self._profiles]
+
+    def forget(self, name):
+        self.forgotten.append(name)
+        self._profiles = [item for item in self._profiles if item["name"] != name]
+        return "Забыла голос: %s" % name
+
+
+class FakeKara:
+    def __init__(self):
+        self.bridge = FakeBridge()
+        self.llm = FakeLlm()
+        self.settings = dict(config.DEFAULTS)
+        self._events = None
+        self._dispatcher = None
+        self.voice = FakeVoice()
+        self.applied = 0
+        self.journal_shown = 0
+
+    def voice_id_instance(self):
+        return self.voice
+
+    def apply_voice_settings(self, settings=None):
+        """Как настоящее ядро: переносит пороги в объект голоса."""
+        self.applied += 1
+        values = settings if isinstance(settings, dict) else self.settings
+        self.voice.set_thresholds(
+            values.get("voice_threshold_low", 0.45),
+            values.get("voice_threshold_high", 0.60),
+        )
+
+    def show_journal(self):
+        self.journal_shown += 1
+
+
+class SettingsUiTestCase(_kara_testbase.KaraTestCase):
+    def setUp(self):
+        super().setUp()
+        icon_dir = self.project / "assets" / "icon"
+        icon_dir.mkdir(parents=True, exist_ok=True)
+        import shutil
+
+        shutil.copy2(
+            _kara_testbase.PROJECT_ROOT / "assets" / "icon" / "tray_icon.png",
+            icon_dir / "tray_icon.png",
+        )
+
+    def make_kara(self) -> FakeKara:
+        return FakeKara()
+
+    def build_tray(self, kara=None, loop=None):
+        """Собирает меню трея на фейковой иконке: возвращает (menu, kara)."""
+        import pystray
+
+        kara = kara if kara is not None else self.make_kara()
+        kara._events = asyncio.Queue()
+        captured = {}
+
+        class FakeIcon:
+            def __init__(self, name, image, title, menu):
+                captured["menu"] = menu
+
+            def run(self, setup=None):
+                return None
+
+        with mock.patch.object(pystray, "Icon", FakeIcon), mock.patch(
+            "threading.Thread", ImmediateThread
+        ):
+            tray.start_tray(kara, loop)
+        self.assertIsNotNone(captured.get("menu"), "меню трея не собрано")
+        return captured["menu"], kara
+
+
+# --- трей -----------------------------------------------------------------
+
+
+class TrayCompositionTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
+    async def test_exactly_six_items_and_stop_first(self):
+        menu, _kara = self.build_tray(loop=asyncio.get_running_loop())
+        labels = [str(item.text) for item in menu]
+        self.assertEqual(len(labels), 6, "в трее должно быть ровно шесть пунктов: %s" % labels)
+        self.assertEqual(labels[0], "Стоп!", "аварийный стоп обязан быть первым")
+        self.assertIn(labels[1], ("Показать", "Скрыть"), "одна строка про окно")
+        self.assertEqual(labels[2:], TRAY_LABELS[2:])
+
+    async def test_moved_labels_are_gone_from_tray(self):
+        menu, _kara = self.build_tray(loop=asyncio.get_running_loop())
+        labels = [str(item.text) for item in menu]
+        for gone in MOVED_LABELS:
+            self.assertNotIn(gone, labels, "«%s» должен был переехать в настройки" % gone)
+
+    async def test_toggle_label_follows_state(self):
+        menu, kara = self.build_tray(loop=asyncio.get_running_loop())
+        toggle = [item for item in menu if str(item.text) in ("Показать", "Скрыть")][0]
+        before = str(toggle.text)
+        toggle(None)
+        await asyncio.sleep(0.05)
+        self.assertNotEqual(str(toggle.text), before, "подпись не отражает состояние окна")
+        self.assertIn({"type": "command", "command": "toggle"}, kara.bridge.sent)
+        toggle(None)
+        await asyncio.sleep(0.05)
+        self.assertEqual(str(toggle.text), before, "подпись должна вернуться")
+
+    async def test_stop_item_calls_emergency_stop(self):
+        kara = self.make_kara()
+        calls = []
+
+        async def stop():
+            calls.append(True)
+
+        kara.do_emergency_stop = stop
+        menu, _kara = self.build_tray(kara, loop=asyncio.get_running_loop())
+        items = {str(item.text): item for item in menu}
+        items["Стоп!"](None)
+        await asyncio.sleep(0.05)
+        self.assertEqual(calls, [True], "«Стоп!» не запускает аварийный стоп")
+
+    async def test_chat_and_exit_items_work(self):
+        menu, kara = self.build_tray(loop=asyncio.get_running_loop())
+        items = {str(item.text): item for item in menu}
+        items["Диалог с Карой…"](None)
+        await asyncio.sleep(0.05)
+        self.assertIn({"type": "command", "command": "chat_open"}, kara.bridge.sent)
+        items["Выход"](SimpleNamespace(stop=lambda: None))
+        await asyncio.sleep(0.05)
+        self.assertEqual(kara._events.get_nowait(), "quit")
+
+    async def test_settings_item_opens_window(self):
+        opened = []
+        menu, _kara = self.build_tray(loop=asyncio.get_running_loop())
+        items = {str(item.text): item for item in menu}
+        with mock.patch.object(
+            settings_ui, "open_settings_window", lambda kara, loop: opened.append(True)
+        ), mock.patch("threading.Thread", ImmediateThread):
+            items["Настройки…"](None)
+        self.assertEqual(opened, [True], "пункт «Настройки…» не открывает окно")
+
+    async def test_about_item_shows_about(self):
+        shown = []
+        menu, _kara = self.build_tray(loop=asyncio.get_running_loop())
+        items = {str(item.text): item for item in menu}
+        with mock.patch.object(tray, "show_about", lambda s=None: shown.append(s)), mock.patch(
+            "threading.Thread", ImmediateThread
+        ):
+            items["О программе…"](None)
+        self.assertEqual(len(shown), 1, "«О программе…» ничего не показал")
+
+    def test_tray_stays_thin(self):
+        """tray.py — иконка и шесть пунктов; обработчики живут в settings_ui.py."""
+        source = Path(tray.__file__).read_text(encoding="utf-8")
+        for moved in (
+            "def do_show_memory",
+            "def do_clear_memory",
+            "def do_show_journal",
+            "def do_show_tasks",
+            "def do_show_subagents",
+            "def do_open_plugins",
+            "def set_access_mode",
+            "def do_toggle_voice",
+            "def do_forget_voices",
+            "def open_settings(kara, loop) -> None",
+        ):
+            self.assertNotIn(moved, source, "логика осталась в трее: %s" % moved)
+        self.assertIn("settings_ui", source, "трей должен звать окно настроек")
+
+
+# --- окно -----------------------------------------------------------------
+
+
+class SettingsWindowTests(SettingsUiTestCase, unittest.TestCase):
+    def build_window(self, kara=None):
+        """Собирает окно без входа в главный цикл (как check_dialogs.ps1)."""
+        import tkinter as tk
+
+        kara = kara if kara is not None else self.make_kara()
+        original = tk.Tk.mainloop
+        tk.Tk.mainloop = lambda self: None
+        try:
+            root = settings_ui.open_settings_window(kara, None)
+        except tk.TclError as e:  # нет дисплея — честно пропускаем
+            self.skipTest("tkinter недоступен: %s" % e)
+        finally:
+            tk.Tk.mainloop = original
+        self.addCleanup(self._destroy, root)
+        return root
+
+    @staticmethod
+    def _destroy(root):
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def notebook(self, root):
+        for child in root.winfo_children():
+            if child.winfo_class() == "TNotebook":
+                return child
+        self.fail("в окне нет Notebook")
+
+    def test_window_has_all_tabs_in_order(self):
+        root = self.build_window()
+        notebook = self.notebook(root)
+        titles = [notebook.tab(tab, "text") for tab in notebook.tabs()]
+        self.assertEqual(titles, [title for title, _ in settings_ui.TABS])
+        self.assertEqual(
+            titles, ["Общие", "Доступ", "Голос", "Память и журналы", "Задачи и плагины"]
+        )
+
+    def test_window_builds_without_bridge_or_llm(self):
+        """Окно собирается и на «пустом» ядре (как в scripts/check_dialogs.ps1)."""
+        kara = SimpleNamespace(settings=dict(config.DEFAULTS))
+        root = self.build_window(kara)
+        self.assertIsNotNone(root)
+
+    def test_general_tab_has_key_widgets(self):
+        root = self.build_window()
+        texts = self.widget_texts(root)
+        for expected in ("Голос (удерживать):", "Показать экран:", "Объяснить буфер:",
+                         "Диалог (в окне Кары):", "Микрофон мышью:", "Громкость голоса:"):
+            self.assertIn(expected, texts, "нет поля «%s»" % expected)
+        self.assertIn("Запускать Кару вместе с Windows", texts)
+        self.assertIn("API-ключ…", texts)
+
+    def test_access_tab_explains_what_stays_closed(self):
+        root = self.build_window()
+        texts = self.window_text(root)
+        for fragment in ("только чтение", "Разрешить выход из папки", "закрыты всегда"):
+            self.assertIn(fragment, texts, "нет «%s»" % fragment)
+
+    def test_voice_tab_has_thresholds_and_profiles(self):
+        root = self.build_window()
+        texts = self.window_text(root)
+        for fragment in ("Узнавать хозяина по голосу", "Реагировать только на хозяина",
+                         "Порог «чужой»", "Порог «свой»", "Кто записан…", "Забыть профиль…"):
+            self.assertIn(fragment, texts, "нет «%s»" % fragment)
+        self.assertIn("voice", texts, "нужен путь к каталогу профилей")
+
+    def test_memory_and_tasks_tabs_have_buttons(self):
+        root = self.build_window()
+        texts = self.widget_texts(root)
+        for expected in ("Что Кара помнит…", "Очистить память", "Очистить историю",
+                         "Журнал действий…", "Журнал проблем…",
+                         "Фоновые задачи…", "Субагенты…", "Папка плагинов…"):
+            self.assertIn(expected, texts, "нет кнопки «%s»" % expected)
+
+    def test_window_has_save_and_close(self):
+        root = self.build_window()
+        texts = self.widget_texts(root)
+        self.assertIn("Сохранить", texts)
+        self.assertIn("Закрыть", texts)
+
+    # --- обход виджетов ---------------------------------------------------
+
+    def widget_texts(self, widget) -> list:
+        """Все подписи виджетов (кнопки, галочки, метки) в окне."""
+        found = []
+        try:
+            text = widget.cget("text")
+        except Exception:  # noqa: BLE001 — у фреймов и ползунков текста нет
+            text = ""
+        if text:
+            found.append(str(text))
+        for child in widget.winfo_children():
+            found.extend(self.widget_texts(child))
+        return found
+
+    def window_text(self, root) -> str:
+        return "\n".join(self.widget_texts(root))
+
+
+# --- обработчики ----------------------------------------------------------
+
+
+class HandlerTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
+    async def test_clear_history_calls_llm(self):
+        kara = self.make_kara()
+        settings_ui.do_clear_history(kara, asyncio.get_running_loop())
+        await asyncio.sleep(0.2)
+        self.assertGreaterEqual(kara.llm.cleared, 1)
+        self.assertTrue(any("История" in note for note in kara.bridge.notes()))
+
+    async def test_show_memory_sends_block(self):
+        kara = self.make_kara()
+        with mock.patch("core.memory.facts", lambda: ["Зовут Дмитрий"]):
+            settings_ui.do_show_memory(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.1)
+        blocks = kara.bridge.blocks()
+        self.assertTrue(blocks)
+        self.assertIn("Дмитрий", blocks[-1]["text"])
+
+    async def test_show_memory_when_empty(self):
+        kara = self.make_kara()
+        with mock.patch("core.memory.facts", lambda: []):
+            settings_ui.do_show_memory(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.1)
+        self.assertIn("Пока ничего важного", kara.bridge.blocks()[-1]["text"])
+
+    async def test_clear_memory_calls_module(self):
+        kara = self.make_kara()
+        called = []
+        with mock.patch("core.memory.clear", lambda: called.append(True)):
+            settings_ui.do_clear_memory(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.2)
+        self.assertEqual(called, [True])
+
+    async def test_show_problems_reads_file(self):
+        kara = self.make_kara()
+        (self.data / "problems.md").write_text("# Журнал проблем\nсбой", encoding="utf-8")
+        settings_ui.do_show_problems(kara, asyncio.get_running_loop())
+        await asyncio.sleep(0.1)
+        self.assertIn("сбой", kara.bridge.blocks()[-1]["text"])
+
+    async def test_show_journal_asks_core(self):
+        kara = self.make_kara()
+        settings_ui.do_show_journal(kara, asyncio.get_running_loop())
+        self.assertEqual(kara.journal_shown, 1)
+
+    async def test_access_mode_is_saved_and_reported(self):
+        kara = self.make_kara()
+        settings_ui.set_access_mode(kara, asyncio.get_running_loop(), "workdir")
+        await asyncio.sleep(0.05)
+        self.assertEqual(kara.settings["access_mode"], "workdir")
+        # Проверяем именно запись на диск: load_settings() тут не годится —
+        # apply_settings в config.py не разбирает access_mode (см. отчёт).
+        saved = json.loads((self.data / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["access_mode"], "workdir", "режим не записан на диск")
+        self.assertTrue(any("Доступ изменён" in note for note in kara.bridge.notes()))
+
+    async def test_no_tool_can_change_access_mode(self):
+        """Инвариант: режим меняет только человек, инструмента у модели нет."""
+        from core.tools import REGISTRY, register_builtin
+
+        register_builtin()
+        names = set(REGISTRY.names())
+        self.assertNotIn("set_access_mode", names)
+        self.assertNotIn("set_mode", names)
+        for name in names:
+            self.assertNotIn("access", name, "инструмент %s трогает доступ" % name)
+
+    async def test_toggle_outside_flips_and_updates_dispatcher(self):
+        kara = self.make_kara()
+        kara._dispatcher = SimpleNamespace(ctx=SimpleNamespace(allow_outside=False))
+        settings_ui.do_toggle_outside(kara, asyncio.get_running_loop())
+        await asyncio.sleep(0.05)
+        self.assertIs(kara.settings["allow_outside_paths"], True)
+        self.assertIs(kara._dispatcher.ctx.allow_outside, True)
+
+    async def test_show_tasks_and_subagents(self):
+        kara = self.make_kara()
+        kara.background_stats_text = lambda: "задач: 2"
+        kara.subagent_stats_text = lambda: "субагентов: 1"
+        loop = asyncio.get_running_loop()
+        settings_ui.do_show_tasks(kara, loop)
+        settings_ui.do_show_subagents(kara, loop)
+        await asyncio.sleep(0.1)
+        texts = " ".join(block["text"] for block in kara.bridge.blocks())
+        self.assertIn("задач: 2", texts)
+        self.assertIn("субагентов: 1", texts)
+
+    async def test_show_tasks_without_core_helpers(self):
+        kara = self.make_kara()
+        loop = asyncio.get_running_loop()
+        settings_ui.do_show_tasks(kara, loop)
+        settings_ui.do_show_subagents(kara, loop)
+        await asyncio.sleep(0.1)
+        texts = " ".join(block["text"] for block in kara.bridge.blocks())
+        self.assertIn("Фоновых задач нет", texts)
+        self.assertIn("Субагентов не запускала", texts)
+
+    async def test_open_plugins_opens_folder(self):
+        kara = self.make_kara()
+        opened = []
+        with mock.patch("core.tools.plugins.plugin_dir", lambda: self.tempdir), mock.patch(
+            "os.startfile", lambda path: opened.append(path), create=True
+        ):
+            settings_ui.do_open_plugins(kara, asyncio.get_running_loop())
+        self.assertEqual(opened, [str(self.tempdir)])
+
+    async def test_open_plugins_reports_failure(self):
+        kara = self.make_kara()
+        with mock.patch("core.tools.plugins.plugin_dir", side_effect=OSError("нет папки")):
+            settings_ui.do_open_plugins(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.05)
+        self.assertTrue(any("плагинов" in note for note in kara.bridge.notes()))
+
+    async def test_handlers_survive_missing_voice_module(self):
+        kara = self.make_kara()
+        kara.voice_id_instance = lambda: None
+        shown = []
+        with mock.patch.object(settings_ui, "voice_module", lambda: None), mock.patch.object(
+            settings_ui, "message_box", lambda *a: shown.append(a)
+        ):
+            settings_ui.do_show_voices(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.1)
+            self.assertIn("недоступно", kara.bridge.blocks()[-1]["text"])
+            settings_ui.do_forget_voices(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.05)
+        self.assertTrue(shown, "нужно сообщение, что профили недоступны")
+
+
+# --- пороги голоса --------------------------------------------------------
+
+
+class ThresholdTests(SettingsUiTestCase, unittest.TestCase):
+    def test_valid_thresholds_are_saved_and_applied(self):
+        kara = self.make_kara()
+        error = settings_ui.apply_thresholds(kara, 0.35, 0.7)
+        self.assertEqual(error, "")
+        self.assertEqual(kara.settings["voice_threshold_low"], 0.35)
+        self.assertEqual(kara.settings["voice_threshold_high"], 0.7)
+        self.assertEqual(config.load_settings()["voice_threshold_low"], 0.35)
+        self.assertEqual(kara.voice.thresholds(), (0.35, 0.7))
+        self.assertGreaterEqual(kara.applied, 1, "пороги не применены к модулю голоса")
+
+    def test_low_must_be_below_high(self):
+        kara = self.make_kara()
+        before = dict(kara.settings)
+        error = settings_ui.apply_thresholds(kara, 0.8, 0.3)
+        self.assertTrue(error, "нужна понятная ошибка")
+        self.assertEqual(kara.settings["voice_threshold_low"], before["voice_threshold_low"])
+        self.assertEqual(kara.voice.thresholds(), (0.45, 0.60), "пороги не должны меняться")
+
+    def test_equal_thresholds_are_rejected(self):
+        kara = self.make_kara()
+        self.assertTrue(settings_ui.apply_thresholds(kara, 0.5, 0.5))
+
+    def test_junk_thresholds_are_rejected(self):
+        kara = self.make_kara()
+        for low, high in (("много", 0.7), (0.3, None), ("", "")):
+            with self.subTest(low=low, high=high):
+                self.assertTrue(settings_ui.apply_thresholds(kara, low, high))
+
+    def test_out_of_range_is_rejected(self):
+        kara = self.make_kara()
+        self.assertTrue(settings_ui.apply_thresholds(kara, 0.0, 0.5))
+        self.assertTrue(settings_ui.apply_thresholds(kara, 0.5, 1.0))
+
+    def test_defaults_come_from_voice_module(self):
+        from core import voice_id
+
+        self.assertEqual(
+            settings_ui.voice_threshold_defaults(),
+            (voice_id.DEFAULT_LOW, voice_id.DEFAULT_HIGH),
+        )
+        self.assertEqual(config.DEFAULTS["voice_threshold_low"], voice_id.DEFAULT_LOW)
+
+    def test_save_voice_setting_applies_immediately(self):
+        kara = self.make_kara()
+        settings_ui.save_voice_setting(kara, "ignore_other_voices", True)
+        self.assertIs(kara.settings["ignore_other_voices"], True)
+        self.assertIs(config.load_settings()["ignore_other_voices"], True)
+        self.assertGreaterEqual(kara.applied, 1)
+
+
+class HelperTests(SettingsUiTestCase, unittest.TestCase):
+    def test_note_ignores_missing_bridge_and_loop(self):
+        settings_ui.note(SimpleNamespace(), None, "текст")  # не бросает
+
+    def test_message_box_never_raises(self):
+        """Ошибка Win32 не должна валить обработчик (и не показывает окно в тестах)."""
+        broken = SimpleNamespace(
+            user32=SimpleNamespace(
+                MessageBoxW=lambda *a: (_ for _ in ()).throw(OSError("нет окна"))
+            )
+        )
+        with mock.patch("ctypes.windll", broken, create=True):
+            settings_ui.message_box("Кара", "текст")  # не бросает
+
+    def test_run_guarded_swallows_errors(self):
+        def boom():
+            raise RuntimeError("сломалось")
+
+        with mock.patch("threading.Thread", ImmediateThread), mock.patch.object(
+            settings_ui, "message_box", lambda *a: None
+        ):
+            settings_ui.run_guarded("Проверка", boom)  # не бросает
+
+    def test_settings_window_alias_in_tray(self):
+        """check_dialogs.ps1 зовёт tray.open_settings — обёртка должна остаться."""
+        self.assertTrue(callable(tray.open_settings))
+
+
+if __name__ == "__main__":
+    unittest.main()

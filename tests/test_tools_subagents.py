@@ -492,7 +492,12 @@ class KaraWiringTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         finally:
             loop.close()
         labels = {str(item.text) for item in captured["menu"]}
-        self.assertIn("Субагенты…", labels)
+        # Субагенты переехали из трея в окно «Настройки…» (вкладка «Задачи и плагины»).
+        self.assertNotIn("Субагенты…", labels, "пункт должен был переехать в настройки")
+        from core import settings_ui
+
+        self.assertIn("Задачи и плагины", [title for title, _ in settings_ui.TABS])
+        self.assertTrue(callable(settings_ui.do_show_subagents))
 
 
 if __name__ == "__main__":

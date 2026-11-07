@@ -49,6 +49,9 @@ class ProtocolContractTests(unittest.TestCase):
         self.main = self.core_sources["main.py"]
         self.bridge = self.core_sources["bridge.py"]
         self.tray = self.core_sources["tray.py"]
+        # Окно «Настройки…» переехало в отдельный модуль: часть сообщений окну
+        # (chat_note, chat_show) и внутренний save_settings теперь оттуда.
+        self.settings_ui = self.core_sources["settings_ui.py"]
 
     # --- ядро -> окно -----------------------------------------------------
     def test_window_handles_every_core_message_type(self):
@@ -57,7 +60,7 @@ class ProtocolContractTests(unittest.TestCase):
         self.assertEqual(missing, set(), "окно не разбирает сообщения ядра: %s" % sorted(missing))
 
     def test_core_sends_no_unknown_types(self):
-        text = self.main + self.tray + self.bridge
+        text = self.main + self.tray + self.settings_ui + self.bridge
         sent = set(re.findall(r'"type"\s*:\s*"([^"]+)"', text))
         # «type» есть и у блоков документа (markup_to_blocks): это структура для
         # core/docs.py, по мосту такие словари не ходят — держим их отдельно,
@@ -65,9 +68,14 @@ class ProtocolContractTests(unittest.TestCase):
         doc_blocks = {"heading", "paragraph", "list", "table"}
         allowed = CORE_TO_GUI | {"pong", "save_settings"} | doc_blocks
         self.assertEqual(sent - allowed, set())
-        # save_settings по мосту не ходит: это внутренний вызов трея.
+        # save_settings по мосту не ходит: это внутренний вызов окна настроек
+        # (раньше жил в трее) — принимаем обе локации, инвариант тот же.
         self.assertNotIn('"type": "save_settings"', self.preview)
-        self.assertIn('handle_gui({"type": "save_settings"', self.tray)
+        call = 'handle_gui({"type": "save_settings"'
+        self.assertTrue(
+            call in self.settings_ui or call in self.tray,
+            "вызов save_settings не найден ни в окне настроек, ни в трее",
+        )
 
     def test_pong_is_liveness_signal_for_window(self):
         self.assertIn('"pong"', self.bridge)

@@ -57,8 +57,12 @@ _OUTWARD_MARKERS = (
     "git clone", "ssh", "telnet",
 )
 
-#: Разрушительное, чего нет в DESTRUCTIVE_MARKERS (форматирование диска).
-_EXTRA_DESTRUCTIVE = ("form", "format")
+#: Разрушительное, чего нет в DESTRUCTIVE_MARKERS.
+#: «form» и «format» — форматирование диска (в limits.py их нет), а
+#: «format-volume» — единственный командлет с глаголом Format, который реально
+#: форматирует том; остальные Format-* (Table, List, Wide, Custom, Hex, Default)
+#: только оформляют вывод и подтверждения не требуют.
+_EXTRA_DESTRUCTIVE = ("form", "format", "format-volume")
 
 
 def _collapse(text) -> str:
@@ -96,6 +100,51 @@ _DENY_PHRASES = frozenset(
 _SHELL_NAMES = frozenset(("powershell", "pwsh", "cmd"))
 _SHELL_FLAGS = frozenset(("-command", "-c", "/c", "-k", "/k",
                           "-encodedcommand", "-enc"))
+
+#: Разрушительные маркеры тоже разложены по форме (слово/фраза): параметр
+#: `-Format` или `-Filter` командой не является и подтверждения не требует.
+#: `>` и `>>` остаются отдельным признаком: у них нет границ слова.
+_DESTRUCTIVE_SINGLE = frozenset(
+    _collapse(item)
+    for item in (list(DESTRUCTIVE_MARKERS) + list(_EXTRA_DESTRUCTIVE))
+    if " " not in _collapse(item) and _collapse(item).strip(">")
+)
+_DESTRUCTIVE_PHRASES = frozenset(
+    _collapse(item)
+    for item in (list(DESTRUCTIVE_MARKERS) + list(_EXTRA_DESTRUCTIVE))
+    if " " in _collapse(item) and _collapse(item).strip(">")
+)
+#: Командлеты вида «Copy-Item», «Move-Item», «Remove-Item»: глагол до дефиса —
+#: тот же маркер. «form»/«format» сюда НЕ входят: Format-Table, Format-List,
+#: Format-Hex — безобидное форматирование вывода, а не форматирование диска.
+_DESTRUCTIVE_PREFIX_RE = re.compile(
+    r"^(?:%s)-" % "|".join(
+        re.escape(word) for word in sorted(_DESTRUCTIVE_SINGLE - {"form", "format"})
+    ),
+    re.IGNORECASE,
+)
+
+#: «Наружу» (установка, сеть, реестр, службы) — по тем же правилам: имя команды,
+#: а не слово в параметре (`Get-ChildItem -Filter install` ничего не ставит).
+_OUTWARD_SINGLE = frozenset(
+    _collapse(item) for item in _OUTWARD_MARKERS if " " not in _collapse(item)
+)
+_OUTWARD_PHRASES = frozenset(
+    _collapse(item) for item in _OUTWARD_MARKERS if " " in _collapse(item)
+)
+
+#: Слова вне позиции команды, но всё ещё команда/подкоманда: `npm install`,
+#: `python -m pip install` (у «наружу» такого маркера иначе не поймать), а также
+#: системные слова и файловые глаголы в конструкциях вида
+#: `for %f in (*) do del %f`. Значение параметра командой не считается: перед
+#: словом стоит флаг (`-Filter install`, `-Pattern move`).
+#: «format»/«form» в эти наборы НЕ входят — они и были источником ложных
+#: срабатываний (`-Format`, Format-Table, Format-List).
+_OUTWARD_ANYWHERE = frozenset(("install",))
+_DENY_ANYWHERE = frozenset(word for word in _DENY_SINGLE if word != "format")
+_DESTRUCTIVE_ANYWHERE = frozenset(
+    word for word in _DESTRUCTIVE_SINGLE if word not in ("form", "format")
+)
 
 
 def _norm(path) -> str:
@@ -262,36 +311,73 @@ def _as_written(name: str, command: str) -> str:
     return command[index:index + len(name)] if index >= 0 else name
 
 
-def _deny_hit(command: str, depth: int = 0) -> str:
-    """Слово стоп-листа, стоящее на месте КОМАНДЫ. Пустая строка — чисто.
+def _list_hit(command: str, single, phrases, prefilter=None, prefix_re=None,
+              anywhere=None, depth: int = 0) -> str:
+    """Слово из набора, стоящее на месте КОМАНДЫ. Пустая строка — чисто.
 
     Подстрочный поиск здесь нельзя: `Get-Date -Format 'HH:mm'` и
-    `Get-ChildItem -Filter *.log` — это параметры, а не форматирование диска
-    (реальный ложный отказ из журнала действий, task-44). Опасное слово считается
-    командой, только если стоит в начале сегмента (после ; && || | & вне кавычек)
-    или это имя исполняемого файла. Внутрь оболочки
+    `Get-ChildItem -Filter *.log` — это параметры, а не форматирование диска и не
+    команда из стоп-листа (реальный ложный отказ из журнала действий, task-44;
+    тот же класс — лишнее подтверждение на чтение времени). Опасное слово
+    считается командой, если стоит в начале сегмента (после ; && || | & вне
+    кавычек), это имя исполняемого файла или (``anywhere``) слово-подкоманда
+    вроде `npm install` — но не значение параметра. Внутрь оболочки
     (`powershell -Command "…"`, `cmd /c …`) заглядываем отдельно: там своя команда.
+    ``prefix_re`` нужен для командлетов вида «Copy-Item»: у них маркер — глагол.
     """
-    if not command or not _DENY_RE.search(command):
-        return ""  # быстрый путь: слов из стоп-листа в строке нет вовсе
+    if not command:
+        return ""
+    if prefilter is not None and not prefilter.search(command):
+        return ""  # быстрый путь: слов из набора в строке нет вовсе
     for segment in _segments(command):
         tokens = _command_tokens(segment)
         if not tokens:
             continue
         name = _command_name(tokens[0])
-        if name in _DENY_SINGLE:
+        if name in single:
+            return _as_written(name, command)
+        if prefix_re is not None and prefix_re.match(name):
             return _as_written(name, command)
         if len(tokens) > 1:
             phrase = "%s %s" % (name, _command_name(tokens[1]))
-            if phrase in _DENY_PHRASES:
+            if phrase in phrases:
                 return _as_written(phrase, command)
+        if anywhere:
+            for position, token in enumerate(tokens):
+                word = _command_name(token)
+                if word not in anywhere:
+                    continue
+                previous = tokens[position - 1] if position else ""
+                if previous[:1] in ("-", "/"):
+                    continue  # это значение параметра, а не команда
+                return _as_written(word, command)
         if depth < 2 and name in _SHELL_NAMES:
             payload = _shell_payload(tokens)
             if payload:
-                inner = _deny_hit(payload, depth + 1)
+                inner = _list_hit(payload, single, phrases, prefilter, prefix_re,
+                                  anywhere, depth + 1)
                 if inner:
                     return inner
     return ""
+
+
+def _deny_hit(command: str, depth: int = 0) -> str:
+    """Слово стоп-листа на месте команды (обёртка над общим сопоставителем)."""
+    return _list_hit(command, _DENY_SINGLE, _DENY_PHRASES, _DENY_RE, None,
+                     _DENY_ANYWHERE, depth)
+
+
+def _destructive_hit(command: str, depth: int = 0) -> str:
+    """Слово-маркер разрушительного на месте команды."""
+    return _list_hit(command, _DESTRUCTIVE_SINGLE, _DESTRUCTIVE_PHRASES,
+                     _DESTRUCTIVE_RE, _DESTRUCTIVE_PREFIX_RE,
+                     _DESTRUCTIVE_ANYWHERE, depth)
+
+
+def _outward_hit(command: str, depth: int = 0) -> str:
+    """Маркер «наружу» (установка/сеть/реестр/службы) на месте команды."""
+    return _list_hit(command, _OUTWARD_SINGLE, _OUTWARD_PHRASES, _OUTWARD_RE,
+                     None, _OUTWARD_ANYWHERE, depth)
 
 
 def _looks_like_path(token: str) -> bool:
@@ -477,13 +563,18 @@ def check_command(command, *, workdir=None, allow_outside: bool = False) -> str:
 
 
 def is_destructive(command) -> bool:
-    """Может ли команда удалить/перезаписать/переместить данные или файлы."""
+    """Может ли команда удалить/перезаписать/переместить данные или файлы.
+
+    Слова-маркеры считаются командой (как в стоп-листе): параметр `-Format`,
+    `-Filter` или `-Force` сам по себе ничего не разрушает и подтверждения не
+    требует. Перенаправление `>`/`>>` остаётся признаком разрушительного.
+    """
     flat = _collapse(command)
     if not flat:
         return False
     if ">" in flat:  # перенаправление вывода перезаписывает файл
         return True
-    return bool(_DESTRUCTIVE_RE.search(flat))
+    return bool(_destructive_hit(flat))
 
 
 def needs_confirm(command) -> bool:
@@ -493,4 +584,4 @@ def needs_confirm(command) -> bool:
         return False
     if is_destructive(flat):
         return True
-    return bool(_OUTWARD_RE.search(flat))
+    return bool(_outward_hit(flat))

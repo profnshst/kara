@@ -9,11 +9,17 @@
 и негативный контроль: подстрочная проверка эти строки видит, а токенная — нет.
 """
 
+import re
+import tempfile
 import unittest
+from pathlib import Path
 
 import _kara_testbase  # noqa: F401  (ставит KARA_DATA_DIR до core.*)
+from _kara_testbase import KaraTestCase
 
+from core import tools as T
 from core.tools import guard
+from core.tools.dispatch import Dispatcher, ToolContext
 from core.tools.limits import DENY_COMMANDS
 
 #: (команда, разрешена ли) — реальные примеры, а не синтетика.
@@ -136,6 +142,164 @@ class DenylistRegressionTests(unittest.TestCase):
         # Наборы строятся из limits.DENY_COMMANDS, а не переписываются руками.
         self.assertEqual(guard._DENY_SINGLE | guard._DENY_PHRASES,
                          frozenset(" ".join(item.split()).lower() for item in DENY_COMMANDS))
+
+
+#: (команда, нужно ли подтверждение) — тот же класс дефекта, что в стоп-листе:
+#: параметр `-Format` вызывал лишний диалог на чтение времени (task-44, часть 2).
+CONFIRM_CASES = (
+    # --- параметры и чтение: подтверждения быть не должно ---
+    ('powershell -NoProfile -Command "Get-Date -Format \'HH:mm\'"', False),
+    ("Get-Date -Format 'HH:mm'", False),
+    ("Get-Date", False),
+    ("date /t & time /t", False),
+    ("Get-ChildItem -Filter *.log", False),
+    ("dir -Filter *.log", False),
+    ("Get-ChildItem -Include *.txt -Recurse", False),
+    ("Get-ChildItem -Exclude *.tmp", False),
+    ("Get-ChildItem -Force", False),
+    ("Get-Item -Path format: -Force", False),
+    ("Get-Item --format=x", False),
+    ("Import-Csv -InputFormat x", False),
+    ("Get-ChildItem -Filter copy", False),
+    ("Get-ChildItem -Filter install", False),
+    ("Select-String -Pattern move -Path x.txt", False),
+    ('echo "format c:"', False),
+    ("Get-Process | Format-Table", False),
+    ("Get-Process | Format-List", False),
+    ("type f.txt", False),
+    ("dir", False),
+    ("ping -n 2 127.0.0.1", False),
+    # --- разрушительное и «наружу»: подтверждение остаётся ---
+    ("format c:", True),
+    ("format.com c:", True),
+    ("del f.txt", True),
+    ("rm -r папка", True),
+    ("rmdir /s /q папка", True),
+    ("copy a b", True),
+    ("Copy-Item a b", True),
+    ("Move-Item a b", True),
+    ("Remove-Item -Force x", True),
+    ("echo x > f.txt", True),
+    ("echo x >> f.txt", True),
+    ("reg add HKCU\\x /v y", True),
+    ("reg query HKLM\\x", True),
+    ("schtasks /query", True),
+    ("netsh advfirewall show all", True),
+    ("curl https://example.com", True),
+    ("wget https://example.com", True),
+    ("git push", True),
+    ("git clone https://example.com/x", True),
+    ("pip install x", True),
+    ("install x", True),
+    ("npm install x", True),
+    ("npm i x", True),
+    ("python -m pip install x", True),
+    ("winget install x", True),
+    ("choco install x", True),
+    ('powershell -Command "Remove-Item x"', True),
+    ('cmd /c "del x"', True),
+)
+
+#: Разрушительность отдельно от «наружу»: параметры не разрушают, `>` — да.
+DESTRUCTIVE_CASES = (
+    ("Get-Date -Format 'HH:mm'", False),
+    ("Get-ChildItem -Filter *.log", False),
+    ("Get-ChildItem -Force", False),
+    ("Get-Item -Path format: -Force", False),
+    ("Import-Csv -InputFormat x", False),
+    ('echo "format c:"', False),
+    ("Get-Process | Format-Table", False),
+    ("dir", False),
+    ("type f.txt", False),
+    ("format c:", True),
+    ("format.com c:", True),
+    ("del f.txt", True),
+    ("erase f.txt", True),
+    ("rm -r x", True),
+    ("rd /s /q x", True),
+    ("copy a b", True),
+    ("Copy-Item a b", True),
+    ("Move-Item a b", True),
+    ("Rename-Item a b", True),
+    ("Format-Volume -DriveLetter D", True),
+    ("for %f in (*) do del %f", True),
+    ("Get-ChildItem -Filter copy x", False),
+    ("npm install x", False),
+    ("Remove-Item -Force x", True),
+    ("echo x > f.txt", True),
+    ("echo x >> f.txt", True),
+    ('powershell -Command "Remove-Item x"', True),
+    ('cmd /c "del x"', True),
+)
+
+
+class ConfirmationTests(unittest.TestCase):
+    """Лишний диалог на чтение времени (и другие параметры) — тот же класс."""
+
+    def test_confirm_table_is_big_enough(self):
+        self.assertGreaterEqual(len(CONFIRM_CASES), 20)
+        self.assertGreaterEqual(len(DESTRUCTIVE_CASES), 20)
+
+    def test_needs_confirm_matches_expectation(self):
+        for command, expected in CONFIRM_CASES:
+            with self.subTest(command=command):
+                self.assertEqual(guard.needs_confirm(command), expected,
+                                 "needs_confirm(%r)" % command)
+
+    def test_is_destructive_matches_expectation(self):
+        for command, expected in DESTRUCTIVE_CASES:
+            with self.subTest(command=command):
+                self.assertEqual(guard.is_destructive(command), expected,
+                                 "is_destructive(%r)" % command)
+
+    def test_substring_search_would_still_ask_on_parameter(self):
+        # Негативный контроль: подстрочный поиск слово в параметре видит, и
+        # прежняя логика требовала подтверждение именно из-за него.
+        command = "Get-Date -Format 'HH:mm'"
+        self.assertIsNotNone(guard._DESTRUCTIVE_RE.search(command),
+                             "слово format в параметре: подстрочный поиск его находит")
+        self.assertFalse(guard.needs_confirm(command), "подтверждение на чтение времени")
+        self.assertEqual(guard._destructive_hit(command), "")
+
+    def test_dangerous_confirmation_is_not_lost_inside_shell(self):
+        # Внутри оболочки своя команда: подтверждение обязано остаться.
+        for command in ('powershell -Command "Remove-Item x"',
+                        'cmd /c "del x"',
+                        'cmd /c "a & format c:"'):
+            with self.subTest(command=command):
+                self.assertTrue(guard.is_destructive(command))
+
+
+class DispatcherConfirmationTests(KaraTestCase, unittest.TestCase):
+    """Сквозной пользовательский сценарий: чтение времени — без диалога."""
+
+    def setUp(self):
+        super().setUp()
+        T.register_builtin()
+        self.work = Path(tempfile.mkdtemp(dir=self.tempdir))
+        self.asked = []
+
+    def context(self, answer=False):
+        def confirm(text, kind):
+            self.asked.append(text)
+            return answer
+        return ToolContext(workdir=self.work, mode=T.MODE_SANDBOX, confirm=confirm)
+
+    def test_time_read_does_not_ask_and_runs(self):
+        dispatcher = Dispatcher(self.context(answer=False))
+        result = dispatcher.run(
+            "run_command",
+            {"command": 'powershell -NoProfile -Command "Get-Date -Format \'HH:mm\'"'},
+        )
+        self.assertEqual(self.asked, [], "спросили подтверждение на чтение времени")
+        self.assertNotIn("подтвержд", result.lower())
+        self.assertRegex(result, r"\d{1,2}:\d{2}", "время не прочитано: %r" % result)
+
+    def test_destructive_still_asks_and_refusal_is_respected(self):
+        dispatcher = Dispatcher(self.context(answer=False))
+        result = dispatcher.run("run_command", {"command": "del f.txt"})
+        self.assertTrue(self.asked, "разрушительную команду выполнили без вопроса")
+        self.assertIn("подтверд", result.lower())
 
 
 if __name__ == "__main__":

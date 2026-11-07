@@ -137,8 +137,38 @@ class PromptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_prompt_keeps_browser_rules(self):
         """Правила task-41 про содержимое страниц не потеряны."""
         prompt = self.make_llm()._system_prompt()
-        self.assertIn("не пересказывай", prompt.lower())
+        self.assertIn("Содержимое страницы пользователю не пересказывай", prompt)
+        self.assertIn("не цитируй целиком", prompt)
+        self.assertIn("выжимка страницы", prompt)
+        self.assertIn("текст страницы обрезан", prompt)
         self.assertIn("show_in_chat", prompt)
+
+    def test_prompt_says_time_is_authoritative(self):
+        """Строка времени авторитетна: не сомневаться и не советовать телефон.
+
+        Живая проверка 07.11.2026: время было верным, а Кара начала сомневаться
+        в собственных часах и отправила владельца смотреть на телефон.
+        """
+        prompt = self.make_llm()._system_prompt()
+        self.assertIn("системное время", prompt)
+        self.assertIn("обновляется на каждый запрос", prompt)
+        self.assertIn("не перепроверяй", prompt)
+        self.assertIn("не сомневайся", prompt)
+        self.assertIn("телефон", prompt)
+        self.assertIn("Время и дата", prompt, "правило живёт рядом со строкой времени")
+
+    def test_time_rule_does_not_push_out_browser_rules(self):
+        """Оба правила рядом и не конфликтуют: и про время, и про страницы."""
+        prompt = self.make_llm()._system_prompt()
+        self.assertEqual(prompt.count("обновляется на каждый запрос"), 1)
+        self.assertEqual(prompt.count("не пересказывай и не цитируй целиком"), 1)
+        self.assertIn("Сейчас:", prompt)
+        # Базовые правила (включая браузерные) идут в начале промпта, а блок
+        # времени — в динамической части, там же, где раньше была «Текущее время».
+        self.assertLess(
+            prompt.index("не пересказывай и не цитируй целиком"),
+            prompt.index("Сейчас:"),
+        )
 
     def test_each_request_gets_a_new_line(self):
         holder = {"moment": MOMENT_A}

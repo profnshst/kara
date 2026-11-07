@@ -234,5 +234,119 @@ class SettingsFileTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(config.load_settings()["chat_key"], "k")
 
 
+class AccessPersistenceTests(KaraTestCase, unittest.TestCase):
+    """Ступень доступа и «разрешить выход из папки» обязаны переживать перезапуск.
+
+    Дефект (task-30): apply_settings не разбирал access_mode, workdir и
+    allow_outside_paths — они писались в файл, но при чтении отбрасывались.
+    Направление сброса небезопасное: выбранное человеком «только чтение» после
+    перезапуска превращалось в песочницу, где запись РАЗРЕШЕНА.
+    """
+
+    def save_and_reload(self, patch):
+        """Как настоящий перезапуск: записали на диск — прочитали заново."""
+        merged, errors = config.apply_settings(patch, config.DEFAULTS)
+        self.assertEqual(errors, {}, "настройки не приняты: %s" % errors)
+        config.save_settings(merged)
+        return config.load_settings()
+
+    def test_read_only_survives_restart(self):
+        """Самый неприятный случай: «только чтение» не должно стать песочницей."""
+        loaded = self.save_and_reload({"access_mode": "read"})
+        self.assertEqual(loaded["access_mode"], "read")
+        self.assertNotEqual(
+            loaded["access_mode"],
+            config.DEFAULTS["access_mode"],
+            "ограничение потерялось: режим сбросился в песочницу",
+        )
+
+    def test_all_three_steps_survive_restart(self):
+        for mode in ("read", "sandbox", "workdir"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.save_and_reload({"access_mode": mode})["access_mode"], mode)
+
+    def test_allow_outside_survives_restart(self):
+        loaded = self.save_and_reload({"allow_outside_paths": True})
+        self.assertIs(loaded["allow_outside_paths"], True)
+        loaded = self.save_and_reload({"allow_outside_paths": False})
+        self.assertIs(loaded["allow_outside_paths"], False)
+
+    def test_workdir_survives_restart(self):
+        loaded = self.save_and_reload({"workdir": "C:/work/Кара"})
+        self.assertEqual(loaded["workdir"], "C:/work/Кара")
+
+    def test_full_access_patch_survives_restart(self):
+        loaded = self.save_and_reload(
+            {"access_mode": "read", "allow_outside_paths": True, "workdir": "D:/проект"}
+        )
+        self.assertEqual(loaded["access_mode"], "read")
+        self.assertIs(loaded["allow_outside_paths"], True)
+        self.assertEqual(loaded["workdir"], "D:/проект")
+
+    def test_garbage_access_mode_keeps_current_value(self):
+        base = dict(config.DEFAULTS)
+        base["access_mode"] = "read"
+        merged, errors = config.apply_settings({"access_mode": "полный доступ"}, base)
+        self.assertIn("access_mode", errors)
+        self.assertEqual(merged["access_mode"], "read", "мусор не должен менять ступень")
+
+    def test_garbage_access_mode_does_not_widen_access(self):
+        """Мусор в файле не должен поднимать права до песочницы по умолчанию."""
+        base = dict(config.DEFAULTS)
+        base["access_mode"] = "read"
+        merged, _ = config.apply_settings({"access_mode": 42}, base)
+        self.assertEqual(merged["access_mode"], "read")
+
+    def test_garbage_workdir_is_ignored(self):
+        base = dict(config.DEFAULTS)
+        base["workdir"] = "C:/work"
+        merged, errors = config.apply_settings({"workdir": 123}, base)
+        self.assertEqual(merged["workdir"], "C:/work")
+        self.assertEqual(errors, {}, "мусор в пути — не повод ругаться на другие поля")
+
+    def test_empty_workdir_means_default(self):
+        base = dict(config.DEFAULTS)
+        base["workdir"] = "C:/work"
+        merged, errors = config.apply_settings({"workdir": "   "}, base)
+        self.assertEqual(errors, {})
+        self.assertEqual(merged["workdir"], "C:/work", "пустая строка — «по умолчанию»")
+
+    def test_garbage_flag_reports_error_and_keeps_value(self):
+        base = dict(config.DEFAULTS)
+        base["allow_outside_paths"] = True
+        merged, errors = config.apply_settings({"allow_outside_paths": "может быть"}, base)
+        self.assertIn("allow_outside_paths", errors)
+        self.assertIs(merged["allow_outside_paths"], True)
+
+    def test_flag_accepts_strings(self):
+        merged, errors = config.apply_settings({"allow_outside_paths": "да"})
+        self.assertEqual(errors, {})
+        self.assertIs(merged["allow_outside_paths"], True)
+
+    def test_garbage_file_does_not_crash_load(self):
+        (self.data / "settings.json").write_text(
+            json.dumps(
+                {
+                    "access_mode": "полный доступ",
+                    "workdir": [1, 2, 3],
+                    "allow_outside_paths": "может быть",
+                    "tts_volume": 0.5,
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded = config.load_settings()  # не бросает
+        self.assertEqual(loaded["access_mode"], config.DEFAULTS["access_mode"])
+        self.assertEqual(loaded["workdir"], config.DEFAULTS["workdir"])
+        self.assertIs(loaded["allow_outside_paths"], config.DEFAULTS["allow_outside_paths"])
+        self.assertEqual(loaded["tts_volume"], 0.5, "соседние поля не пострадали")
+
+    def test_known_modes_come_from_registry(self):
+        from core.tools.registry import MODE_ORDER
+
+        self.assertEqual(set(config._known_modes()), set(MODE_ORDER))
+        self.assertIn("read", config._known_modes())
+
+
 if __name__ == "__main__":
     unittest.main()

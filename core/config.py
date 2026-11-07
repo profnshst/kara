@@ -4,7 +4,9 @@ import os
 
 from dotenv import load_dotenv
 
-from . import paths, secret
+from . import log, paths, secret
+
+_log = log.get("kara.config")
 
 
 def load_env_file(path=None) -> str:
@@ -128,6 +130,9 @@ FIELD_NAMES = {
     "ignore_other_voices": "Реагировать только на хозяина",
     "voice_threshold_low": "Порог «чужой»",
     "voice_threshold_high": "Порог «свой»",
+    "access_mode": "Доступ Кары",
+    "workdir": "Рабочая папка",
+    "allow_outside_paths": "Выход из папки",
 }
 
 
@@ -196,6 +201,20 @@ DEFAULTS = {
 }
 
 
+def _known_modes() -> tuple:
+    """Допустимые ступени доступа: из реестра инструментов, иначе — свои.
+
+    Импорт ленивый: config.py подгружается очень рано, а реестр тянет за собой
+    инструменты; заодно config остаётся рабочим без них (скрипты, установщик).
+    """
+    try:
+        from .tools.registry import MODE_ORDER
+
+        return tuple(MODE_ORDER)
+    except Exception:  # noqa: BLE001 — без реестра живут те же три ступени
+        return ("read", "sandbox", "workdir")
+
+
 def apply_settings(patch, base=None):
     """Сливает патч с текущими настройками; возвращает (настройки, ошибки)."""
     s = dict(base if base is not None else DEFAULTS)
@@ -256,6 +275,34 @@ def apply_settings(patch, base=None):
                     s[field] = round(v, 2)
                 else:
                     errors[field] = "%s: число от -1 до 1" % FIELD_NAMES[field]
+        elif field == "access_mode":
+            # Ступень доступа выбирает только человек, и она обязана переживать
+            # перезапуск: молчаливый сброс в песочницу РАСШИРЯЕТ права (был
+            # выбран «только чтение» — стало «запись разрешена»), поэтому
+            # непонятное значение не применяем, а оставляем прежнее и говорим.
+            v = str(raw).strip().lower() if isinstance(raw, str) else ""
+            if v in _known_modes():
+                s[field] = v
+            else:
+                errors[field] = "%s: только чтение, песочница или полный доступ" % FIELD_NAMES[field]
+                _log.warning(
+                    "Настройка доступа не разобрана (%d символов) — оставляю %r",
+                    len(str(raw)),
+                    s.get(field, DEFAULTS[field]),
+                )
+        elif field == "workdir":
+            if isinstance(raw, str) and raw.strip():
+                s[field] = raw.strip()
+            elif raw not in ("", None):
+                # Пустая строка — это «папка по умолчанию», а не ошибка;
+                # а вот число или список в файле настроек — уже мусор.
+                _log.warning("Рабочая папка в настройках не строка — оставляю прежнюю")
+        elif field == "allow_outside_paths":
+            v = _as_flag(raw)
+            if v is None:
+                errors[field] = "%s: да или нет" % FIELD_NAMES[field]
+            else:
+                s[field] = v
     source = base if base is not None else DEFAULTS
     # Пороги проверяем вместе: по отдельности каждый может быть верным,
     # а вместе они бессмысленны (нижний обязан быть меньше верхнего).

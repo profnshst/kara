@@ -299,6 +299,52 @@ class CorePathTests(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCas
             await kara.voice_turn(str(self.tempdir / "фраза.wav"))
         self.assertEqual(kara.captured["ts"], receipt, "метка должна быть от приёма записи")
 
+    def test_prompt_says_mark_is_service_only(self):
+        """Метка реплики — служебная: в ответе о ней не рассказывать (task-48).
+
+        Живая проверка 1.7.14: Кара отвечала «метку вижу: двадцать два пятьдесят
+        семь» и «ровно минута после первой» — то есть проговаривала метку словами.
+        Поэтому проверяем правило в промпте, а не только цифры.
+        """
+        prompt = make_llm()._system_prompt()
+        self.assertIn("служебная метка", prompt)
+        low = prompt.lower()
+        self.assertIn("не упоминай метку", low)
+        self.assertIn("не сообщай пользователю время его реплик", low)
+        # Примеры-запреты из живого ответа.
+        self.assertIn("вижу метку", low)
+        self.assertIn("ровно минута после первой", low)
+        self.assertIn("время идёт", low)
+        # Разрешение: только прямой вопрос «когда я это сказал?».
+        self.assertIn("когда он это сказал", low)
+        # Понимать время по существу правило не запрещает.
+        self.assertIn("ты говорил это час назад", low)
+
+    def test_earlier_time_and_browser_rules_survived(self):
+        """Правила task-41 (страницы), task-43 (время авторитетно) и task-46 (сухо) на месте."""
+        prompt = make_llm()._system_prompt()
+        # task-43: время авторитетно.
+        self.assertIn("Считай её верной и не перепроверяй", prompt)
+        self.assertIn("не советуй пользователю смотреть время на телефоне", prompt)
+        # task-46: ответ про время — только факт, без ремарок.
+        self.assertIn("только факт", prompt)
+        self.assertIn("без ремарок", prompt)
+        self.assertIn("Вернула 22:08", prompt)
+        # task-41: страницы не пересказывать целиком.
+        self.assertIn("Содержимое страницы пользователю не пересказывай", prompt)
+        self.assertIn("выжимка страницы", prompt)
+        # Метка — только у реплик пользователя, строка «Сейчас:» одна.
+        self.assertEqual(prompt.count("Сейчас:"), 1)
+
+    def test_service_mark_rule_is_next_to_time_block(self):
+        """Правило про метку живёт в том же блоке «Время и дата», а не в копии."""
+        prompt = make_llm()._system_prompt()
+        self.assertIn("## Время и дата", prompt)
+        start = prompt.index("## Время и дата")
+        end = prompt.find("## Инструменты")  # блока инструментов может и не быть
+        block = prompt[start:] if end < 0 else prompt[start:end]
+        self.assertIn("служебная метка", block)
+
     def test_prompt_still_has_current_time_and_reminder_format_unchanged(self):
         llm = make_llm()
         prompt = llm._system_prompt()

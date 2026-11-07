@@ -208,6 +208,10 @@ var chat_attach: Label
 var chat_attach_clear: Button
 var chat_voice: CheckButton
 var chat_send_btn: Button
+#: Кнопки размера шрифта чата («A−»/«A+») и сам размер в пунктах.
+var chat_font_minus: Button
+var chat_font_plus: Button
+var chat_font_size := CHAT_FONT_DEFAULT
 #: Кнопка «Добавить файл» и диалог выбора (нативный, системный).
 var chat_file_btn: Button
 var chat_file_dialog: FileDialog
@@ -251,6 +255,13 @@ const CHAT_MAX_LINES := 400
 # Сырой BBCode лога для проверок разметки: держим только хвост.
 const CHAT_RAW_MAX := 32768
 const CHAT_RAW_KEEP := 16384
+# Размер шрифта чата: один на окно (лог, поле ввода, подписи вложений).
+# Диапазон 11…20 pt, шаг 1. Дефолт 15 — ровно тот вид, который был у окна до
+# появления кнопок: лог и поле ввода стояли на 15 pt, подписи — на 13/12.
+const CHAT_FONT_MIN := 11
+const CHAT_FONT_MAX := 20
+const CHAT_FONT_STEP := 1
+const CHAT_FONT_DEFAULT := 15
 
 func _ready() -> void:
 	# Ограничиваем FPS: анимации плавные, лишняя нагрузка не нужна.
@@ -311,11 +322,18 @@ func _unhandled_input(event: InputEvent) -> void:
 					android_mode = not android_mode
 					_refresh_look()
 				KEY_MINUS:
+					if ev.ctrl_pressed:
+						# В окне чата Ctrl+- меняет шрифт (_chat_window_input);
+						# бледность здесь трогать нельзя — было двойное срабатывание.
+						return
 					pale_mix = maxf(pale_mix - 0.05, 0.0)
 					_refresh_look()
 					_save_settings()
 					_update_hint()
 				KEY_EQUAL:
+					if ev.ctrl_pressed:
+						# Ctrl+= — шрифт чата, а не бледность.
+						return
 					pale_mix = minf(pale_mix + 0.05, 1.0)
 					_refresh_look()
 					_save_settings()
@@ -538,6 +556,11 @@ func _load_settings() -> void:
 	var m := int(cfg.get_value("view", "model", saved_model))
 	if m >= 0 and m < MODELS.size():
 		saved_model = m
+	# Размер шрифта чата: мусор (строка, null) игнорируем и оставляем дефолт.
+	var fs: Variant = cfg.get_value("view", "chat_font_size", chat_font_size)
+	if fs is float or fs is int:
+		chat_font_size = clampi(int(fs), CHAT_FONT_MIN, CHAT_FONT_MAX)
+	_apply_chat_font()
 	if cfg.has_section_key("view", "window_pos"):
 		_place_window(cfg.get_value("view", "window_pos", Vector2.ZERO))
 
@@ -550,7 +573,11 @@ func _save_settings() -> void:
 	cfg.set_value("view", "pale_mix", pale_mix)
 	cfg.set_value("view", "ui_mode", ui_mode)
 	cfg.set_value("view", "model", model_index)
-	cfg.set_value("view", "window_pos", Vector2(DisplayServer.window_get_position()))
+	cfg.set_value("view", "chat_font_size", chat_font_size)
+	# В headless-прогоне (оконные проверки запускают сцену без экрана) позиции у
+	# окна нет: писать туда (0,0) нельзя — это затирает настоящее место Кары.
+	if DisplayServer.get_screen_count() > 0:
+		cfg.set_value("view", "window_pos", Vector2(DisplayServer.window_get_position()))
 	var err := cfg.save(USER_SETTINGS_PATH)
 	if err != OK:
 		push_warning("[settings] не удалось сохранить %s (код %d)" % [USER_SETTINGS_PATH, err])
@@ -1629,9 +1656,9 @@ func _build_chat_window() -> void:
 	chat_log.meta_underlined = true
 	chat_log.meta_clicked.connect(_chat_meta_clicked)
 	chat_log.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	chat_log.add_theme_font_size_override("normal_font_size", 15)
-	chat_log.add_theme_font_size_override("bold_font_size", 15)
-	chat_log.add_theme_font_size_override("italics_font_size", 15)
+	chat_log.add_theme_font_size_override("normal_font_size", chat_font_size)
+	chat_log.add_theme_font_size_override("bold_font_size", chat_font_size)
+	chat_log.add_theme_font_size_override("italics_font_size", chat_font_size)
 	chat_log.add_theme_color_override("default_color", Color(0.87, 0.89, 0.93))
 	vbox.add_child(chat_log)
 	# Строка вложений — ПОДПИСЬ, а не кнопка. Раньше клик по ней молча стирал
@@ -1643,13 +1670,13 @@ func _build_chat_window() -> void:
 	chat_attach.visible = false
 	chat_attach.clip_text = true
 	chat_attach.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	chat_attach.add_theme_font_size_override("font_size", 13)
+	chat_attach.add_theme_font_size_override("font_size", chat_font_size - 2)
 	attach_row.add_child(chat_attach)
 	chat_attach_clear = Button.new()
 	chat_attach_clear.text = "Убрать"
 	chat_attach_clear.visible = false
 	chat_attach_clear.flat = true
-	chat_attach_clear.add_theme_font_size_override("font_size", 12)
+	chat_attach_clear.add_theme_font_size_override("font_size", chat_font_size - 3)
 	chat_attach_clear.pressed.connect(_chat_clear_files)
 	attach_row.add_child(chat_attach_clear)
 	vbox.add_child(attach_row)
@@ -1662,7 +1689,7 @@ func _build_chat_window() -> void:
 	chat_input.custom_minimum_size = Vector2(0, 64)
 	chat_input.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	chat_input.scroll_fit_content_height = true
-	chat_input.add_theme_font_size_override("font_size", 15)
+	chat_input.add_theme_font_size_override("font_size", chat_font_size)
 	var input_sb := StyleBoxFlat.new()
 	input_sb.bg_color = CHAT_INPUT_BG
 	input_sb.set_content_margin_all(8.0)
@@ -1670,7 +1697,34 @@ func _build_chat_window() -> void:
 	chat_input.add_theme_stylebox_override("normal", input_sb)
 	chat_input.add_theme_stylebox_override("focus", input_sb)
 	chat_input.gui_input.connect(_chat_input_gui)
-	vbox.add_child(chat_input)
+	# «A−»/«A+» — рядом с полем ввода: компактно, без отдельной панели-рамки и
+	# без изменения высоты строки (поле ввода как было 64 px, так и осталось).
+	chat_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var input_row := HBoxContainer.new()
+	input_row.add_theme_constant_override("separation", 6)
+	input_row.add_child(chat_input)
+	var font_row := HBoxContainer.new()
+	font_row.add_theme_constant_override("separation", 2)
+	chat_font_minus = Button.new()
+	chat_font_minus.text = "A−"
+	chat_font_minus.flat = true
+	chat_font_minus.tooltip_text = "Меньше шрифт чата (Ctrl+-)"
+	chat_font_minus.add_theme_font_size_override("font_size", 13)
+	chat_font_minus.custom_minimum_size = Vector2(30, 0)
+	chat_font_minus.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	chat_font_minus.pressed.connect(func() -> void: _chat_font_nudge(-CHAT_FONT_STEP))
+	font_row.add_child(chat_font_minus)
+	chat_font_plus = Button.new()
+	chat_font_plus.text = "A+"
+	chat_font_plus.flat = true
+	chat_font_plus.tooltip_text = "Больше шрифт чата (Ctrl+=)"
+	chat_font_plus.add_theme_font_size_override("font_size", 13)
+	chat_font_plus.custom_minimum_size = Vector2(30, 0)
+	chat_font_plus.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	chat_font_plus.pressed.connect(func() -> void: _chat_font_nudge(CHAT_FONT_STEP))
+	font_row.add_child(chat_font_plus)
+	input_row.add_child(font_row)
+	vbox.add_child(input_row)
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 8)
 	chat_voice = CheckButton.new()
@@ -1703,6 +1757,8 @@ func _build_chat_window() -> void:
 	vbox.add_child(row)
 	chat_win.add_child(panel)
 	add_child(chat_win)
+	# Размеры и доступность кнопок размера — из сохранённого значения.
+	_apply_chat_font()
 
 func _chat_toggle() -> void:
 	if chat_win != null and chat_win.visible:
@@ -1764,8 +1820,44 @@ func _chat_hide() -> void:
 
 func _chat_window_input(event: InputEvent) -> void:
 	if event is InputEventKey and (event as InputEventKey).pressed and not (event as InputEventKey).echo:
-		if (event as InputEventKey).keycode == KEY_ESCAPE:
+		var key_event := event as InputEventKey
+		if key_event.keycode == KEY_ESCAPE:
 			_chat_hide()
+		# Ctrl+= / Ctrl+- — размер шрифта чата. Ctrl+V не трогаем: вставку
+		# обрабатывает _chat_input_gui.
+		elif key_event.ctrl_pressed and key_event.keycode == KEY_EQUAL:
+			_chat_font_nudge(CHAT_FONT_STEP)
+		elif key_event.ctrl_pressed and key_event.keycode == KEY_MINUS:
+			_chat_font_nudge(-CHAT_FONT_STEP)
+
+func _chat_font_nudge(delta: int) -> void:
+	# На границах диапазона значение просто не меняется — без ошибок и записей.
+	var target := clampi(chat_font_size + delta, CHAT_FONT_MIN, CHAT_FONT_MAX)
+	if target == chat_font_size:
+		return
+	chat_font_size = target
+	_apply_chat_font()
+	_save_settings()
+
+func _apply_chat_font() -> void:
+	chat_font_size = clampi(chat_font_size, CHAT_FONT_MIN, CHAT_FONT_MAX)
+	var size := chat_font_size
+	if chat_input != null:
+		chat_input.add_theme_font_size_override("font_size", size)
+	if chat_log != null:
+		chat_log.add_theme_font_size_override("normal_font_size", size)
+		chat_log.add_theme_font_size_override("bold_font_size", size)
+		chat_log.add_theme_font_size_override("italics_font_size", size)
+	# Подписи вложений следуют за размером чата с прежним смещением: при дефолте
+	# выходит ровно 13 и 12, то есть вид окна не меняется.
+	if chat_attach != null:
+		chat_attach.add_theme_font_size_override("font_size", maxi(10, size - 2))
+	if chat_attach_clear != null:
+		chat_attach_clear.add_theme_font_size_override("font_size", maxi(10, size - 3))
+	if chat_font_minus != null:
+		chat_font_minus.disabled = size <= CHAT_FONT_MIN
+	if chat_font_plus != null:
+		chat_font_plus.disabled = size >= CHAT_FONT_MAX
 
 func _chat_input_gui(event: InputEvent) -> void:
 	if event is InputEventKey and (event as InputEventKey).pressed and not (event as InputEventKey).echo:

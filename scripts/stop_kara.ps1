@@ -1,21 +1,67 @@
-﻿# Остановка ядра и окна Kara (дерево разработки).
+﻿# Остановка ядра, окна и сторожа Kara в дереве разработки (F:\Кара).
+#
+# Тот же дефект, что был в поставке (task-40): скрипт гасил только pythonw с
+# core.main, а сторож — отдельный процесс (`…\scripts\watchdog_core.py`, в
+# старых сборках watchdog_core.ps1). Он поднимал ядро заново прямо во время
+# сборки/рестарта, поэтому сторожа приходилось гасить руками. Теперь сторож
+# гасится первым, а после остановки идёт контроль: если что-то осталось живо —
+# понятная строка в лог.
+#
+# Этот скрипт зовут build.ps1, core_restart.ps1 и acceptance_live.ps1.
 $ErrorActionPreference = 'SilentlyContinue'
-$root = Split-Path -Parent $PSScriptRoot
-$rootlc = $root.ToLowerInvariant()
+$root = (Split-Path -Parent $PSScriptRoot).ToLowerInvariant()
 
-Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" |
-  Where-Object { $_.CommandLine -and ($_.CommandLine.ToLowerInvariant().Contains($rootlc)) -and ($_.CommandLine -match 'core\.main|core[\\/]main\.py') } |
+# Процессы Кары, относящиеся ИМЕННО к дереву разработки: чужие копии
+# (установленная Кара, второй стенд) не трогаем — у них свой корень.
+function Get-KaraProcesses {
+  Get-CimInstance Win32_Process -Filter "Name='Kara.exe' OR Name='godot.exe' OR Name='godot_console.exe' OR Name='pythonw.exe' OR Name='python.exe' OR Name='powershell.exe' OR Name='pwsh.exe'" |
+    Where-Object {
+      $cmd = "$($_.CommandLine)".ToLowerInvariant()
+      $exe = "$($_.ExecutablePath)".ToLowerInvariant()
+      $ours = $cmd.Contains($root) -or $exe.StartsWith($root)
+      $ours -and (
+        $cmd.Contains('watchdog_core') -or
+        $cmd -match 'core\.main|core[\\/]main\.py' -or
+        $cmd.Contains('godot') -or
+        $exe.EndsWith('\preview\kara.exe')
+      )
+    }
+}
+
+# Понятная строка в лог: молчаливое «остановлено» при живом стороже — то, из-за
+# чего дефект долго не замечали. Командные строки не пишем: в них бывает
+# одноразовый токен моста, ему в логе не место.
+function Write-StopProblem([string]$message) {
+  Write-Warning $message
+  $data = if ($env:KARA_DATA_DIR) { $env:KARA_DATA_DIR } else { Join-Path $env:LOCALAPPDATA 'Kara' }
+  $dir = Join-Path $data 'logs'
+  try {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Add-Content -LiteralPath (Join-Path $dir 'watchdog.err.log') -Value "$stamp stop_kara.ps1 (dev): $message" -Encoding UTF8
+  } catch { }
+}
+
+# 1. Сторож — первым: иначе он поднимет ядро заново, пока мы его останавливаем.
+Get-KaraProcesses |
+  Where-Object { "$($_.CommandLine)".ToLowerInvariant().Contains('watchdog_core') } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep -Milliseconds 400
 
-# Godot в разработке стоит вне дерева проекта, поэтому ищем по командной строке
-# (--path <корень>), а не по пути к исполняемому файлу.
-Get-CimInstance Win32_Process -Filter "Name='godot.exe' OR Name='godot_console.exe'" |
-  Where-Object { $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($rootlc) } |
-  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+# 2. Ядро, окно и Godot дерева разработки.
+Get-KaraProcesses | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep -Milliseconds 600
 
-# Собранное окно (установленная копия или локальный экспорт).
-Get-Process -Name 'Kara' -ErrorAction SilentlyContinue |
-  Where-Object { $_.Path -and ($_.Path.ToLowerInvariant().StartsWith($rootlc)) } |
-  Stop-Process -Force
-
-Write-Output 'Kara остановлена'
+# 3. Контроль с одной повторной попыткой: процесс мог быть в момент завершения.
+$left = @(Get-KaraProcesses)
+if ($left.Count -gt 0) {
+  $left | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+  Start-Sleep -Milliseconds 600
+  $left = @(Get-KaraProcesses)
+}
+if ($left.Count -gt 0) {
+  $names = ($left | ForEach-Object { "$($_.Name) (PID $($_.ProcessId))" }) -join ', '
+  Write-StopProblem "не удалось остановить процессы Кары: $names — останови их вручную"
+} else {
+  Write-Output 'Kara остановлена'
+}

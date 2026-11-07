@@ -56,7 +56,17 @@ if (-not $Iscc -and -not $SkipInstaller) {
 }
 
 Step "Kara ${version}: подготовка"
+# Сначала дерево разработки — своим скриптом (он гасит dev-ядро, окно и Godot).
 & (Join-Path $root 'scripts\stop_kara.ps1') | Out-Null
+# И установленную копию, если она есть: её сторож живёт в своём корне, поэтому
+# скрипт дерева его не видит и не гасит. А он поднимал ядро прямо во время
+# сборки — из-за этого установленную Кару приходилось останавливать руками
+# (найдено на репетиции «новой машины», task-39/40). Останавливаем её скриптом
+# из самой установки: он отбирает процессы по своему корню.
+$installedStop = Join-Path $env:LOCALAPPDATA 'Programs\Kara\scripts\stop_kara.ps1'
+if (Test-Path -LiteralPath $installedStop) {
+  & $installedStop | Out-Null
+}
 Start-Sleep -Milliseconds 500
 
 # --- стенд: чистим всё, кроме комплектного Python (это окружение, не исходники) ---
@@ -80,7 +90,18 @@ Copy-Item (Join-Path $root 'assets') $stage -Recurse -Force
 Copy-Item (Join-Path $root 'VERSION') $stage -Force
 Copy-Item (Join-Path $root '.env.example') $stage -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'scripts') | Out-Null
-Copy-Item (Join-Path $root 'installer\app_scripts\*') (Join-Path $stage 'scripts') -Recurse -Force
+# Копируем прикладные скрипты поштучно, исключая питон-кэш: `Copy-Item
+# app_scripts\*` тащил в поставку `__pycache__\watchdog_core.cpython-312.pyc`
+# (он появляется от импортов на машине сборки, получателю не нужен).
+Get-ChildItem -LiteralPath (Join-Path $root 'installer\app_scripts') -Force |
+  Where-Object { $_.Name -ne '__pycache__' -and $_.Extension -notin '.pyc', '.pyo' } |
+  ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stage 'scripts') -Recurse -Force }
+# Проверка: питон-кэша в поставке быть не должно.
+$strayCache = @(Get-ChildItem -LiteralPath (Join-Path $stage 'scripts') -Recurse -Force -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -eq '__pycache__' -or $_.Extension -in '.pyc', '.pyo' })
+if ($strayCache.Count -gt 0) {
+  throw ("В поставку попал питон-кэш: " + (($strayCache | ForEach-Object { $_.Name }) -join ', '))
+}
 
 # --- модель распознавания говорящего (ONNX, без PyTorch) ---
 # Голос — необязательная надстройка: SpeechBrain-модель ECAPA лежит в поставке

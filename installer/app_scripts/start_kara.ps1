@@ -1,4 +1,4 @@
-# Запуск Kara из установленной копии.
+﻿# Запуск Kara из установленной копии.
 # Все пути считаются от расположения скрипта: {app}\scripts\start_kara.ps1
 # Без переносов строк через обратный апостроф: скрипт запускает powershell.exe 5.1.
 $ErrorActionPreference = 'SilentlyContinue'

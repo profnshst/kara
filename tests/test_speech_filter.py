@@ -339,8 +339,45 @@ class SpeakTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('"id"', spoken)
         reminders = self.payloads(kara, "reminder")
         self.assertEqual(reminders[0]["text"], raw)
+
+    async def test_reminder_shows_full_text_only_once(self):
+        """Карточка напоминания уже несёт текст — chat_show был бы дублем."""
+        kara = self.make_kara()
+        raw = '{"task": "напоминание", "items": [1, 2, 3]}'
+        with mock.patch.object(main_mod.audio, "play", lambda *a, **k: None):
+            await kara._fire_reminder(0.0, raw)
+
+        self.assertTrue(speech.looks_like_template(kara.tts.said[0]))
+        self.assertEqual(self.payloads(kara, "chat_show"), [], "дубль в окне")
+        with_full_text = [
+            item
+            for item in self.payloads(kara, "reminder")
+            + self.payloads(kara, "chat_show")
+            if item.get("text") == raw
+        ]
+        self.assertEqual(len(with_full_text), 1)
+
+    async def test_long_technical_text_reaches_window_whole(self):
+        """~8000 символов технического текста уходят в окно целиком.
+
+        Потолок подробностей (DETAILS_MAX_TEXT) намеренно отдельный от
+        SHOW_MAX_TEXT: последний ограничивает ещё и инструмент показа от модели,
+        у которого своя защита от простыней.
+        """
+        kara = self.make_kara()
+        raw = '{"data": "' + "a" * 8000 + '"}'
+        self.assertGreater(len(raw), 8000)
+        self.assertGreaterEqual(main_mod.DETAILS_MAX_TEXT, 20000)
+        self.assertLess(len(raw), main_mod.DETAILS_MAX_TEXT)
+
+        await self.speak(kara, raw)
+
         shows = self.payloads(kara, "chat_show")
-        self.assertEqual(shows[0]["text"], "Напоминание: " + raw)
+        self.assertEqual(len(shows), 1)
+        self.assertEqual(len(shows[0]["text"]), len(raw))
+        self.assertEqual(shows[0]["text"], raw)
+        self.assertNotIn("обрезано", shows[0]["text"])
+        self.assertTrue(speech.looks_like_template(kara.tts.said[0]))
 
 
 class FallbackAnswerTests(KaraTestCase, unittest.TestCase):

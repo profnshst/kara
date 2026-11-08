@@ -221,28 +221,53 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         kara._idle = idle
         return kara
 
-    def stub_tts(self, kara, chunks=("a", "b"), broken=False):
+    def stub_tts(self, kara, word_batches=(3, 3), broken=False, chunk_seconds=0.2):
+        """Заглушка движка: куски потока и слова, приходящие вместе с ними.
+
+        ``word_batches`` — сколько НОВЫХ слов приходит с каждым куском: у
+        edge-tts WordBoundary идёт вперемешку с аудио, поэтому слова набегают
+        постепенно.
+        """
+
         class StubTts:
             used_fallback = False
-            last_stream_words = [{"t": 0.1, "d": 0.2, "w": "привет"}]
-            last_stream_broken = broken
 
             def __init__(self):
                 self.cued = 0
+                self.last_stream_words = []
+                self.last_stream_broken = broken
 
             async def synth_stream(self, text):
-                for item in chunks:
+                index = 0
+                for count in word_batches:
+                    for _ in range(count):
+                        index += 1
+                        self.last_stream_words.append(
+                            {"t": round(0.6 * index, 3), "d": 0.5, "w": "слово%d" % index}
+                        )
                     kara.order.append("кусок")
-                    yield pcm(0.2), 24000
+                    yield pcm(chunk_seconds), 24000
                 kara.order.append("поток-конец")
 
             async def synth_cued(self, text):
                 self.cued += 1
                 kara.order.append("файл")
-                return "файл.mp3", []
+                return "файл.mp3", [{"t": 0.1, "d": 0.2, "w": "файл-слово"}]
 
         kara.tts = StubTts()
         return kara.tts
+
+    def states(self, kara):
+        return [
+            call.args[0]
+            for call in kara.bridge.send.await_args_list
+            if call.args and call.args[0].get("type") == "state"
+        ]
+
+    async def speak_stream(self, kara, text="Проверила — обновлений нет"):
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer):
+            await kara.speak(text)
+        await asyncio.sleep(0)
 
     async def test_speak_streams_without_downloading_the_file(self):
         kara = self.stub_kara()
@@ -251,31 +276,73 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         kara._turn_timer = timer
         FakePlayer.instances = []
 
-        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer):
-            await kara.speak("Проверила — обновлений нет")
-        await asyncio.sleep(0)
+        await self.speak_stream(kara)
 
         self.assertEqual(stub.cued, 0, "файл качать не должны: сыграли потоком")
         self.assertEqual(kara.order, ["кусок", "кусок", "поток-конец"])
         player = FakePlayer.instances[-1]
         self.assertTrue(player.closed)
         self.assertEqual(len(player.feeds), 2)
-        # Метка «первый звук» есть и не позже конца воспроизведения.
+        # Мгновенный старт не пострадал: метка на первом звуке.
         self.assertIsNotNone(timer.at("first_audio"))
         self.assertLessEqual(timer.at("first_audio"), timer.at("play_done"))
-        # Окно получило состояние со словами для липсинка.
-        states = [
-            call.args[0]
-            for call in kara.bridge.send.await_args_list
-            if call.args and call.args[0].get("type") == "state"
-        ]
-        self.assertEqual(len(states), 1)
-        self.assertEqual(states[0]["state"], "talking")
-        self.assertEqual(states[0]["words"], [{"t": 0.1, "d": 0.2, "w": "привет"}])
+
+    async def test_first_message_arms_and_later_ones_append(self):
+        """Первое сообщение — как раньше (якорит речь), дальше — только append."""
+        kara = self.stub_kara()
+        self.stub_tts(kara, word_batches=(3, 3, 3))
+
+        await self.speak_stream(kara)
+
+        states = self.states(kara)
+        self.assertGreaterEqual(len(states), 2, "порций слов должно быть несколько")
+        self.assertNotIn("append", states[0], "первое сообщение — прежнее поведение")
+        for state in states[1:]:
+            self.assertIs(state.get("append"), True, "досылка обязана быть append")
+
+    async def test_long_phrase_gets_several_word_updates(self):
+        kara = self.stub_kara()
+        self.stub_tts(kara, word_batches=(3, 3, 3, 3))  # 12 слов
+
+        await self.speak_stream(kara)
+
+        states = self.states(kara)
+        self.assertGreater(len(states), 1, "на длинной фразе нужно несколько обновлений")
+
+    async def test_word_portions_are_complete_without_gaps_or_duplicates(self):
+        kara = self.stub_kara()
+        stub = self.stub_tts(kara, word_batches=(3, 1, 2, 3, 1))  # 10 слов, рвано
+
+        await self.speak_stream(kara)
+
+        words = [word for state in self.states(kara) for word in state["words"]]
+        self.assertEqual(words, stub.last_stream_words, "слова обязаны дойти все и по порядку")
+        times = [word["t"] for word in words]
+        self.assertEqual(times, sorted(times), "порции должны идти по возрастанию")
+        self.assertEqual(len(set(times)), len(times), "в порциях не должно быть дублей")
+
+    async def test_portions_are_three_words_at_a_time(self):
+        """Порция — 3 слова (обоснование: ~1 с речи вперёд по таймлайну)."""
+        kara = self.stub_kara()
+        self.stub_tts(kara, word_batches=(3, 3, 3), chunk_seconds=0.05)
+
+        await self.speak_stream(kara)
+
+        sizes = [len(state["words"]) for state in self.states(kara)]
+        self.assertEqual(sizes, [3, 3, 3], "порции должны быть по три слова")
+
+    async def test_remainder_is_sent_at_the_end_of_the_stream(self):
+        kara = self.stub_kara()
+        self.stub_tts(kara, word_batches=(3, 1, 1), chunk_seconds=0.05)  # 5 слов
+
+        await self.speak_stream(kara)
+
+        sizes = [len(state["words"]) for state in self.states(kara)]
+        self.assertEqual(sizes, [3, 2], "остаток досылается одной порцией в конце")
 
     async def test_empty_stream_falls_back_to_file_path(self):
         kara = self.stub_kara()
-        stub = self.stub_tts(kara, chunks=())
+        stub = self.stub_tts(kara, word_batches=())
         played = []
 
         with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer), \
@@ -286,6 +353,21 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stub.cued, 1, "пустой поток — откат на файл")
         self.assertEqual(len(played), 1)
         self.assertEqual(len(played[0]), 2, "играем файл с начала, без пропуска")
+
+    async def test_fallback_sends_one_full_message_without_append(self):
+        """Откат на файл: одно сообщение с полным списком, без append."""
+        kara = self.stub_kara()
+        self.stub_tts(kara, word_batches=())
+
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer), \
+                mock.patch.object(main_mod.audio, "play", lambda *a: None), \
+                mock.patch.object(main_mod.audio, "stop", lambda: None):
+            await kara.speak("Проверила — обновлений нет")
+
+        states = self.states(kara)
+        self.assertEqual(len(states), 1, "при откате — ровно одно сообщение")
+        self.assertNotIn("append", states[0])
+        self.assertEqual(states[0]["words"], [{"t": 0.1, "d": 0.2, "w": "файл-слово"}])
 
     async def test_partial_stream_plays_only_the_remainder(self):
         kara = self.stub_kara()
@@ -302,11 +384,67 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         # Уже сыгранное не повторяем: пропуск равен тому, что ушло в устройство.
         self.assertAlmostEqual(played[0][2], 0.4, delta=0.01)
 
+    async def test_cancelled_turn_sends_no_more_portions(self):
+        """«Стоп!»/barge-in: досылка слов прекращается немедленно."""
+        kara = self.stub_kara()
+        started = asyncio.Event()
+
+        class SlowTts:
+            used_fallback = False
+            last_stream_broken = False
+            last_stream_words = [{"t": 0.1, "d": 0.2, "w": "раз"}]
+
+            def __init__(self):
+                self.cued = 0
+
+            async def synth_stream(self, text):
+                yield pcm(0.2), 24000
+                started.set()
+                await asyncio.sleep(30)
+                yield pcm(0.2), 24000
+
+            async def synth_cued(self, text):
+                self.cued += 1
+                return "файл.mp3", []
+
+        kara.tts = SlowTts()
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer):
+            task = asyncio.ensure_future(kara.speak("длинная фраза"))
+            await started.wait()
+            before = len(self.states(kara))
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.assertGreaterEqual(before, 1, "первое сообщение должно успеть уйти")
+        self.assertEqual(len(self.states(kara)), before, "после отмены порций быть не должно")
+
+    async def test_negative_control_single_message_at_start(self):
+        """Негативный контроль: со «одним сообщением в начале» порций нет.
+
+        Показываем, что тест на несколько обновлений не пустой: если досылку
+        отключить (как было до правки), он падает.
+        """
+        kara = self.stub_kara()
+        self.stub_tts(kara, word_batches=(3, 3, 3))
+        original = main_mod.send_talking
+
+        async def only_first(bridge, spoken, words, append):
+            if append:
+                return
+            await original(bridge, spoken, words, append)
+
+        with mock.patch.object(main_mod, "send_talking", only_first):
+            await self.speak_stream(kara)
+
+        states = self.states(kara)
+        self.assertEqual(len(states), 1)
+        with self.assertRaises(AssertionError):
+            self.assertGreater(len(states), 1, "порций должно быть больше одной")
+
     async def test_negative_control_file_path_waits_for_the_whole_file(self):
         """Без потока звук начинается только после всего файла — ровно то, что чиним."""
         kara = self.stub_kara()
-        stub = self.stub_tts(kara, chunks=())
-        stub.synth_stream = None
+        self.stub_tts(kara, word_batches=())
         kara._stream_speak = mock.AsyncMock(return_value=("none", 0.0))
 
         with mock.patch.object(main_mod.audio, "play", lambda *a: kara.order.append("звук")), \
@@ -314,7 +452,6 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
             await kara.speak("Проверила — обновлений нет")
 
         self.assertEqual(kara.order, ["файл", "звук"])
-
 
 if __name__ == "__main__":
     unittest.main()

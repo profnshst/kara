@@ -77,6 +77,12 @@ SHOW_MAX_TITLE = 120
 # Окно рисует сообщение целиком, а предел моста (websockets, 1 МиБ на кадр) на
 # два порядка выше — ниже 20000 потолков нет.
 DETAILS_MAX_TEXT = 20000
+# Липсинк при потоковой озвучке: слова уходят в окно порциями. Порция — 3 новых
+# слова или ~1 секунда уже отданного звука, что раньше: окно знает слова примерно
+# на секунду вперёд (глаза не отстают от губ), а по мосту порция — 80–120 байт,
+# то есть на фразу в 14 слов выходит 4–5 сообщений вместо одного неполного.
+STREAM_WORDS_PER_MESSAGE = 3
+STREAM_WORDS_SECONDS = 1.0
 # Что сказать пользователю, если ответ модели состоял ТОЛЬКО из разметки вызова
 # инструмента: показать сырую разметку нельзя, а молчать — значит «Кара онемела».
 TOOL_MARKUP_REPLY = "Не получилось выполнить — попробую иначе"
@@ -339,6 +345,24 @@ def startup_maintenance() -> None:
 #: прежние проверки; сама логика речи живёт в core/speech.py — единственный
 #: источник правды о том, что читать вслух, а что показывать в окне.
 URL_IN_TEXT_RE = speech.URL_RE
+
+
+async def send_talking(bridge, spoken: str, words: list, append: bool) -> None:
+    """Отправляет окну состояние речи и слова для липсинка.
+
+    ``append`` — дописать слова к уже идущей речи, не перезапуская её: окно в
+    этом случае не трогает точку отсчёта и курсор слова, только дополняет список
+    (контракт с preview.gd, версия 1.7.22). Первое сообщение и файловый путь идут
+    без флага — прежнее поведение «заменить и заякорить».
+
+    Функция модульная, а не метод: её зовёт speak(), который в проверках
+    вызывается и на лёгкой заглушке Кары (там своих методов нет), а всё, что
+    нужно для отправки, — это мост.
+    """
+    payload = {"type": "state", "state": "talking", "text": spoken, "words": words}
+    if append:
+        payload["append"] = True
+    await bridge.send(payload)
 
 
 def speech_text(text: str) -> str:
@@ -925,6 +949,10 @@ class Kara:
         finally:
             await self._idle()
 
+    def _stream_words(self) -> list:
+        """Слова, которые поток уже получил от сервиса (в порядке речи)."""
+        return list(getattr(self.tts, "last_stream_words", []) or [])
+
     async def _stream_speak(self, spoken: str, timer) -> tuple:
         """Потоковая озвучка: играем куски edge-tts по мере прихода.
 
@@ -934,6 +962,12 @@ class Kara:
 
         Метка first_audio ставится колбэком из рабочего потока — ровно тогда,
         когда первый звук реально ушёл в устройство.
+
+        Слова для липсинка отдаются окну ПОРЦИЯМИ по мере прихода: первое
+        сообщение — как раньше, в момент первого звука; дальше — только новые
+        слова с ``append``, чтобы губы двигались по всей фразе, а не по её
+        началу. Частота: 3 новых слова или ~1 с звука, что раньше (одна порция
+        — это ~1 с речи вперёд по таймлайну, а по мосту это 80–120 байт).
         """
         loop = asyncio.get_running_loop()
         volume = float(self.settings.get("tts_volume", 0.8))
@@ -950,21 +984,35 @@ class Kara:
 
         player = audio.StreamPlayer(volume, on_first_audio=on_first_audio)
         sent_state = False
+        sent_words = 0
+        fed_seconds = 0.0
+        last_send_audio = 0.0
         try:
             async for pcm, rate in self.tts.synth_stream(spoken):
+                fed_seconds += len(pcm) / float(rate or 1)
+                words = self._stream_words()
                 if not sent_state:
                     sent_state = True
-                    # Окно берёт отсюда слова для липсинка; к первому куску их
-                    # успевает прийти немного — остальное дорисует общая анимация.
-                    await self.bridge.send(
-                        {
-                            "type": "state",
-                            "state": "talking",
-                            "text": spoken,
-                            "words": list(getattr(self.tts, "last_stream_words", []) or []),
-                        }
+                    # Первое сообщение: окно якорит речь на первом звуке.
+                    sent_words = len(words)
+                    last_send_audio = fed_seconds
+                    await send_talking(self.bridge, spoken, words, append=False)
+                else:
+                    new_words = len(words) - sent_words
+                    due = new_words >= STREAM_WORDS_PER_MESSAGE or (
+                        new_words > 0 and fed_seconds - last_send_audio >= STREAM_WORDS_SECONDS
                     )
+                    if due:
+                        sent_words = len(words)
+                        last_send_audio = fed_seconds
+                        await send_talking(
+                            self.bridge, spoken, words[sent_words - new_words :], append=True
+                        )
                 player.feed(pcm, rate)
+            # Поток кончился: остаток слов — одной порцией.
+            words = self._stream_words()
+            if sent_state and len(words) > sent_words:
+                await send_talking(self.bridge, spoken, words[sent_words:], append=True)
         except Exception as e:  # noqa: BLE001 — звук не важнее ответа
             _log.warning("Потоковая озвучка не удалась: %s", e.__class__.__name__)
         finally:
@@ -1032,9 +1080,9 @@ class Kara:
                         "text": "Облачный голос сейчас недоступен — говорю встроенным голосом Windows.",
                     }
                 )
-            await self.bridge.send(
-                {"type": "state", "state": "talking", "text": spoken, "words": words}
-            )
+            # Файловый путь: полный список слов одним сообщением, без append —
+            # окно заменяет список и якорит речь заново, как раньше.
+            await send_talking(self.bridge, spoken, words, append=False)
             volume = float(self.settings.get("tts_volume", 0.8))
             _log.info("Озвучка: воспроизведение %d символов", len(spoken))
             if timer is not None and played <= 0:

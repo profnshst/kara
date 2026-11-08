@@ -34,7 +34,7 @@ CORE_TO_GUI = {
     "chat_user_echo",
 }
 # Сообщения окна, которые обязано понимать ядро.
-GUI_TO_CORE = {"chat_user", "get_settings", "chat_clipboard_paste", "confirm_result"}
+GUI_TO_CORE = {"chat_user", "get_settings", "chat_clipboard_paste", "confirm_result", "visibility"}
 
 
 def _read(path: Path) -> str:

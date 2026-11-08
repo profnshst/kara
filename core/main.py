@@ -462,6 +462,12 @@ class Kara:
         self._told_about_fallback = False
         #: Отправлены ли уже подробности в окно в этом ходе (один раз за ход).
         self._details_shown = False
+        #: Видно ли окно Кары: его выставляет окно сообщением visibility
+        #: (shown / hidden / minimized). None — окно ещё не отчиталось, тогда
+        #: трей опирается на своё последнее известное состояние.
+        self.window_visible = None
+        #: Последнее состояние окна как есть (для журнала переходов).
+        self.window_state = None
         #: Аварийный стоп: True — инструменты не выполняются до снятия.
         self._tools_stopped = False
         #: Текущий процесс инструмента (для аварийного стопа) и диспетчер.
@@ -993,6 +999,12 @@ class Kara:
             await self.bridge.send({"type": "settings", "settings": self.settings})
         elif kind == "confirm_result":
             self._resolve_confirm(payload)
+        elif kind == "visibility":
+            # Окно сообщает о себе: показано, скрыто или свёрнуто (Win+D, панель
+            # задач). Раньше ядро не знало этого вовсе, поэтому подпись трея была
+            # «приблизительной», а утренний случай (окно свернули — вернуть нечем)
+            # в журнале не оставил следа.
+            self._apply_visibility(str(payload.get("state", "")))
         elif kind == "emergency_stop":
             # Двойной Esc в окне: глушим выполнение немедленно.
             await self.do_emergency_stop()
@@ -1047,6 +1059,31 @@ class Kara:
                 _log.warning("Настройки не сохранены: %s", errors)
             else:
                 _log.info("Настройки сохранены")
+
+    def _apply_visibility(self, state: str) -> None:
+        """Окно сказало, видно ли его: shown / hidden / minimized.
+
+        Флаг читает трей (подпись «Скрыть»/«Показать»), а каждый переход пишется
+        в журнал — чтобы в следующий раз было видно, КОГДА и КАК Кара ушла с
+        экрана (утренний случай 08.11: окно свернули, и в журнале не было следа).
+        Неизвестное состояние не меняет флаг: чужое сообщение не должно врать.
+        """
+        if state not in ("shown", "hidden", "minimized"):
+            _log.warning("Окно сообщило неизвестное состояние: %r", state)
+            return
+        self.window_visible = state == "shown"
+        if state == getattr(self, "window_state", None):
+            return
+        self.window_state = state
+        if state == "shown":
+            _log.info("Окно Кары показано")
+        elif state == "minimized":
+            _log.info(
+                "Окно Кары свёрнуто (Win+D или кнопка в панели задач) — "
+                "вернуть: трей «Показать» или Ctrl+Alt+K"
+            )
+        else:
+            _log.info("Окно Кары скрыто")
 
     # --- подтверждения пользователя -----------------------------------------
     #: Виды действий, для которых просьба пользователя считается согласием:

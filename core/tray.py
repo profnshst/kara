@@ -268,10 +268,11 @@ def start_tray(kara, loop) -> None:
         """Аварийный стоп: глушит выполнение инструментов немедленно."""
         asyncio.run_coroutine_threadsafe(kara.do_emergency_stop(), loop)
 
-    #: Про H и Ctrl+Alt+K ядро в трей не сообщает (протокол не меняем), поэтому
-    #: помним последнее известное состояние: его меняет сам пункт трея, а если
-    #: ядро когда-нибудь заведёт window_visible — возьмём его.
-    state = {"visible": bool(getattr(kara, "window_visible", True))}
+    #: Состояние окна теперь сообщает само окно (visibility: shown/hidden/
+    #: minimized), ядро кладёт его в kara.window_visible — поэтому подпись
+    #: следует за реальностью, а не за прошлым нажатием. Локальная память нужна
+    #: лишь как запасной вариант: окно ещё не отчиталось (старая сборка окна).
+    state = {"visible": True}
 
     def window_visible() -> bool:
         known = getattr(kara, "window_visible", None)
@@ -280,7 +281,11 @@ def start_tray(kara, loop) -> None:
         return state["visible"]
 
     def toggle_window(icon, item) -> None:
-        state["visible"] = not window_visible()
+        if not isinstance(getattr(kara, "window_visible", None), bool):
+            state["visible"] = not window_visible()
+        #: toggle работает и в диалоговом режиме: раньше команда делала что-то
+        #: только при ручном режиме, и пункт «Скрыть/Показать» был мёртвым.
+        #: Из свёрнутого состояния окно разворачивается само (preview.gd).
         send("toggle")
 
     menu = pystray.Menu(

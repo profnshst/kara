@@ -154,6 +154,12 @@ var content_measuring := false
 var ui_mode := "dialog"
 var win_visible := false
 var win_alpha := 0.0
+#: Реальное состояние окна, как его видит ядро: shown | hidden | minimized.
+#: Пусто — ещё не сообщали (окно отчитывается при смене и при открытии моста).
+var visibility_state := ""
+# Тестовый шов: оконная сцена подменяет отправку, чтобы видеть сообщения.
+# В обычной работе пусто → сообщение уходит в сокет.
+var visibility_send_callable := Callable()
 var fade_seconds := 1.0
 var autohide_delay := 4.0
 var autohide_wait := -1.0
@@ -397,6 +403,14 @@ func _unhandled_input(event: InputEvent) -> void:
 		passthrough_dirty = true
 
 func _process(delta: float) -> void:
+	# Окно могли свернуть снаружи (Win+D, кнопка в панели задач): пока Кара
+	# должна быть на экране — сообщаем ядру состояние minimized; пока скрыта —
+	# просто снимаем сворачивание, чтобы окно не осталось свёрнутым и невидимым.
+	if _os_window_minimized():
+		if _want_shown():
+			_report_visibility()
+		else:
+			_undo_stray_minimize()
 	if win_alpha <= 0.001:
 		# «Спящий» режим: окно скрыто. Анимации и лицо не считаем, но мост
 		# всё равно опрашиваем редко — иначе напоминания от ядра не дойдут.
@@ -629,11 +643,70 @@ func _collect_fade_materials() -> void:
 				_set_fade_alpha(m, win_alpha)
 
 func _set_win_visible(v: bool) -> void:
+	if v:
+		# «Показать» обязано вернуть окно, даже если его свернули снаружи
+		# (Win+D, кнопка в панели задач): иначе окно остаётся свёрнутым, а
+		# приложение считает, что Кару показало.
+		_restore_os_window()
 	if win_visible == v:
+		_report_visibility()
 		return
 	win_visible = v
 	if not v:
 		autohide_wait = -1.0
+	_report_visibility()
+
+# --- видимость окна для ОС и для ядра -------------------------------------
+
+func _os_window_minimized() -> bool:
+	# В headless-прогоне (оконные проверки запускают сцену без экрана) окна нет
+	# вовсе: screen_count == 0, а режим окна движок отдаёт как «свёрнуто».
+	# Выдумывать состояние minimized в этом случае нельзя.
+	if DisplayServer.get_screen_count() == 0:
+		return false
+	return DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED
+
+func _window_shown_now() -> bool:
+	# «Показано» с точки зрения человека: Кара на экране и окно не свёрнуто.
+	# Именно от этого зависит смысл команды toggle (трей и Ctrl+Alt+K).
+	return win_visible and not _os_window_minimized()
+
+func _want_shown() -> bool:
+	return win_visible or pinned or drag_mode
+
+func _restore_os_window() -> void:
+	# Главное окно Godot нельзя ни спрятать, ни показать средствами Window
+	# («Can't change visibility of main window» — окно без родителя; в
+	# DisplayServer метода «скрыть окно» нет вовсе), но его МОЖНО развернуть:
+	# свёрнутое окно сама команда show не возвращает.
+	if _os_window_minimized():
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+		passthrough_dirty = true
+		_schedule_content_measure()
+
+func _undo_stray_minimize() -> void:
+	# Пока Кара скрыта, сворачивание (Win+D, кнопка в панели задач) не должно
+	# оставлять окно «свёрнутым и невидимым» — именно в это состояние владелец
+	# и попал утром 08.11. Скрытое состояние держим согласованным: окно
+	# возвращаем в обычный режим, Кара остаётся скрытой и возвращаемой.
+	if _os_window_minimized():
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+
+func _report_visibility(force: bool = false) -> void:
+	var state := "hidden"
+	if _want_shown():
+		# Свёрнутое окно — отдельное состояние: Кара должна быть на экране, но
+		# система её свернула. Ядро и трей увидят «Показать».
+		state = "minimized" if _os_window_minimized() else "shown"
+	if state == visibility_state and not force:
+		return
+	visibility_state = state
+	print("[window] visibility: " + state)
+	var payload := {"type": "visibility", "state": state}
+	if visibility_send_callable.is_valid():
+		visibility_send_callable.call(payload)
+	elif ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		ws.send_text(JSON.stringify(payload))
 
 func set_ui_mode(mode: String) -> void:
 	if mode != "manual":
@@ -663,8 +736,15 @@ func _update_window_fade(delta: float) -> void:
 			if win_alpha > 0.0:
 				# Окно только что стало видимым: фигура могла сместиться (зум,
 				# смена модели) — обновляем замер области.
+				_restore_os_window()
 				_schedule_content_measure()
 		_apply_window_alpha()
+	# Затухание дошло до нуля — Кара скрыта (погашена и мышь сквозь). Отдельно
+	# следим, чтобы система не свернула скрытое окно: свёрнутое+невидимое окно
+	# вернуть было нечем — это и случилось утром 08.11.
+	if win_alpha <= 0.001 and target == 0.0:
+		_undo_stray_minimize()
+		_report_visibility()
 
 func _apply_window_alpha() -> void:
 	var vis := win_alpha > 0.001
@@ -1413,6 +1493,9 @@ func _poll_bridge(delta: float) -> void:
 			last_packet_ms = Time.get_ticks_msec()
 			print("[bridge] OPEN " + _bridge_url())
 			ws.send_text(JSON.stringify({"type": "get_settings"}))
+			# Сообщаем состояние окна сразу: после реконнекта ядро и трей
+			# должны знать, показана Кара, скрыта или свёрнута.
+			_report_visibility(true)
 			_update_hint()
 		var got_packet := false
 		while ws.get_available_packet_count() > 0:
@@ -1496,9 +1579,16 @@ func _poll_bridge(delta: float) -> void:
 func _handle_command(msg: Dictionary) -> void:
 	match str(msg.get("command", "")):
 		"toggle":
-			if ui_mode == "manual":
-				_set_win_visible(not win_visible)
-				_update_hint()
+			# Трей (пункт «Скрыть/Показать») и Ctrl+Alt+K шлют именно toggle.
+			# Раньше команда работала только при ui_mode == "manual", поэтому у
+			# владельца в диалоговом режиме пункт трея был мёртв.
+			var shown := _window_shown_now()
+			_set_win_visible(not shown)
+			if ui_mode == "dialog":
+				# После явного показа держим окно: иначе автозатухание по idle
+				# спрячет его через несколько секунд.
+				pinned = not shown
+			_update_hint()
 		"drag":
 			_set_drag_mode(bool(msg.get("on", false)))
 		"show":

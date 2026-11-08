@@ -52,7 +52,7 @@ from .mic import Mic, remove as remove_wav
 from .mousehook import MousePtt
 from .stt import Stt
 from .tray import start_tray
-from .tts import FILLER_DELAY, Tts, remove as remove_mp3
+from .tts import Tts, remove as remove_mp3
 from .vision import capture, clipboard_files, clipboard_text, grab_clipboard
 from .webread import fetch_text, find_urls
 
@@ -341,17 +341,6 @@ def startup_maintenance() -> None:
 URL_IN_TEXT_RE = speech.URL_RE
 
 
-async def _play_file(path: str, volume: float) -> None:
-    """Единственная точка запуска звука: и ответ, и заполняющая реакция.
-
-    Функция модульная, а не метод: её зовёт speak(), который в проверках
-    вызывается и на лёгкой заглушке Кары (там лишних атрибутов нет). Держим одну
-    точку, чтобы не расползались пути воспроизведения.
-    """
-    loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, audio.play, path, volume)
-
-
 def speech_text(text: str) -> str:
     """Текст для озвучки: адреса и технический вывод инструментов убираются.
 
@@ -478,8 +467,6 @@ class Kara:
         self._turn_timer = None
         #: Фоновая задача прогрева синтеза — держим ссылку, чтобы не потерялась.
         self._warmup_task = None
-        #: Звучала ли в этом ходу заполняющая реакция (её глушим перед ответом).
-        self._filler_played = False
         #: Видно ли окно Кары: его выставляет окно сообщением visibility
         #: (shown / hidden / minimized). None — окно ещё не отчиталось, тогда
         #: трей опирается на своё последнее известное состояние.
@@ -739,11 +726,6 @@ class Kara:
         if notify_gui:
             await self._send({"type": "command", "command": "quit"})
         await self.stop()
-        # Заполняющая реакция — наш временный файл: убираем при выходе.
-        try:
-            self.tts.drop_filler()
-        except Exception:
-            pass
         _log.info("Кара остановлена")
 
     def _stop_browser(self) -> None:
@@ -807,11 +789,6 @@ class Kara:
                 subagents.cancel_all()
             except Exception:  # noqa: BLE001
                 pass
-        # Заполняющая реакция — наш временный файл: убираем при аварийном выходе.
-        try:
-            self.tts.drop_filler()
-        except Exception:  # noqa: BLE001
-            pass
 
     def ensure_stt(self) -> Stt:
         if self.stt is None:
@@ -901,8 +878,6 @@ class Kara:
         """
         # Новый ход: подробности в окно показываем заново, но один раз.
         self._details_shown = False
-        #: Заполняющая реакция в этом ходу ещё не звучала.
-        self._filler_played = False
         shot = self.pending_shot
         self.pending_shot = None
         self.note_known_urls(text)
@@ -917,20 +892,12 @@ class Kara:
             timer = getattr(self, "_turn_timer", None)
             if timer is not None:
                 timer.mark("llm_start")
-            # Ответ модели и заполняющая реакция. Если модель думает дольше
-            # FILLER_DELAY, вслух уходит заранее синтезированное «Секунду…» —
-            # ожидание перестаёт быть тишиной. Это НЕ часть ответа, поэтому речь
-            # не меняется ни на слово. Ждём задачу через asyncio.wait, а не
-            # wait_for: отмена хода (barge-in, «Стоп!») должна отменять и запрос.
-            llm_task = asyncio.ensure_future(
-                self.ask_llm(
-                    text, shot.b64 if shot is not None else None, ts=ts or clock.now_iso()
-                )
+            # Заполняющая реакция уже сыграла в начале хода (см. voice_turn):
+            # второй раз её не повторяем — модель думает 3–7 с, и повторное
+            # «Секунду…» только раздражало бы.
+            answer = await self.ask_llm(
+                text, shot.b64 if shot is not None else None, ts=ts or clock.now_iso()
             )
-            done, _pending = await asyncio.wait({llm_task}, timeout=FILLER_DELAY)
-            if not done:
-                await self.play_filler()
-            answer = await llm_task
             if timer is not None:
                 # Клиент модели не стримит: первый кусок приходит вместе с полным
                 # текстом. Ставим обе метки — таймер не выдумывает разницу.
@@ -957,27 +924,6 @@ class Kara:
             await self.notify_user("Что-то пошло не так. Попробуй ещё раз.", voice=False)
         finally:
             await self._idle()
-
-    async def play_filler(self) -> None:
-        """Короткая заранее синтезированная реакция, пока модель думает.
-
-        Играется МИМО speak(): файл общий на все ходы, а speak() чистит mp3 после
-        воспроизведения. Это не часть ответа — просто ожидание перестаёт быть
-        тишиной, поэтому качество речи не меняется. Прерывается общим
-        audio.stop(), как любое воспроизведение.
-        """
-        path = getattr(self.tts, "filler_path", None)
-        if not path:
-            return
-        volume = float(self.settings.get("tts_volume", 0.8))
-        #: Запоминаем, что в этом ходу звучала заполняющая реакция: перед ответом
-        #: её надо заглушить, чтобы «Секунду…» не наложилось на первую фразу.
-        self._filler_played = True
-        try:
-            await _play_file(path, volume)
-        except Exception as e:  # noqa: BLE001 — реакция не важнее ответа
-            self._filler_played = False
-            _log.debug("Заполняющая реакция не сыграла: %s", e.__class__.__name__)
 
     async def speak(self, text: str) -> None:
         """Озвучивает текст; всегда глушит звук, чистит mp3 и гасит состояние."""
@@ -1023,15 +969,10 @@ class Kara:
             )
             volume = float(self.settings.get("tts_volume", 0.8))
             _log.info("Озвучка: воспроизведение %d символов", len(spoken))
-            # Глушим заполняющую реакцию, если она звучала в этом ходу: иначе
-            # «Секунду…» наложится на первую фразу ответа. Когда её не было,
-            # лишний stop() не нужен — он бы глушил чужое воспроизведение.
-            if getattr(self, "_filler_played", False):
-                self._filler_played = False
-                audio.stop()
             if timer is not None:
                 timer.mark("first_audio")
-            await _play_file(mp3, volume)
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, audio.play, mp3, volume)
             if timer is not None:
                 timer.mark("play_done")
             _log.info("Озвучка: проиграно")

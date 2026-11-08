@@ -1,8 +1,12 @@
-"""Тесты замера скорости голосового хода и тёплого синтеза (этап 1, task-51).
+"""Тесты замера скорости голосового хода и тёплого синтеза (task-51).
 
 Герметично: часы подменяются, сеть и звук не нужны — синтез подменяется
-заглушкой. Речь здесь не меняется ни на слово: проверяем только метки этапов,
-формат строки журнала, прогрев и заранее синтезированную заполняющую реакцию.
+заглушкой. Проверяем метки этапов, формат строки журнала, прогрев синтеза и то,
+что вслух идёт ТОТ ЖЕ ответ, что показан в окне (нарезки и «тихой» части нет).
+
+Ускорители ответа (короткая суть вслух, заполняющая реакция) владелец откатил:
+значимого прироста они не дали, а «Секунду…» при частом повторении раздражала.
+Замер и прогрев оставлены — они безвредны и дают цифры.
 """
 
 import asyncio
@@ -15,6 +19,26 @@ from _kara_testbase import KaraTestCase
 
 from core import main as main_mod
 from core import paths, speech, tts
+
+#: Длинный ответ: шесть предложений, около девятисот символов.
+LONG_ANSWER = (
+    "Проверила обновления системы — всё в порядке, новых версий не появилось, "
+    "установка не требуется, и перезагружать компьютер тоже не нужно. "
+    "Заодно посмотрела, сколько свободного места осталось на диске, и сравнила "
+    "с прошлой неделей, чтобы понимать, растёт ли занятое место. "
+    "Свободно примерно сто двадцать гигабайт из пятисот, это чуть больше, чем "
+    "было в прошлый раз, когда я проверяла то же самое. "
+    "Крупнее всего место занимают фотографии и видео за прошлый год, а ещё "
+    "архивы старых проектов и установочные файлы давно забытых программ. "
+    "Могу показать список самых больших папок, если тебе это сейчас интересно "
+    "и полезно, — на это уйдёт всего пара секунд. "
+    "Ещё могу почистить временные файлы, но перед этим обязательно спрошу "
+    "разрешение, как мы и договаривались в прошлый раз."
+)
+SHORT_ANSWER = "Проверила — обновлений нет"
+#: Технический ответ: вслух — шаблон, в окно — полный текст.
+TECH_LINE = '{"id": 1, "items": [1, 2, 3]}'
+TECH_DUMP = TECH_LINE + "\nфайл.txt 100\nвторой.txt 200\nтретий.txt 300"
 
 
 class FakeClock:
@@ -40,7 +64,7 @@ class FakeLogger:
 
 
 def full_turn(clock):
-    """Ход целиком: те же метки, что поставит main.py (этап 1)."""
+    """Ход целиком: те же метки, что поставит main.py."""
     timer = speech.TurnTimer(clock=clock).start("голос")
     clock.tick(0.42)
     timer.mark("stt_done")
@@ -57,6 +81,37 @@ def full_turn(clock):
     clock.tick(20.10)
     timer.mark("play_done")
     return timer
+
+
+def stub_kara():
+    """Заглушка Кары для путей озвучки: окно, синтез и звук подменены."""
+    kara = main_mod.Kara.__new__(main_mod.Kara)
+    kara.settings = {"tts_volume": 0.0}
+    kara.bridge = mock.Mock()
+    kara.bridge.send = mock.AsyncMock()
+    kara._details_shown = False
+    kara._told_about_fallback = True
+    kara._turn_timer = None
+    kara.sent = []
+    kara.said = []
+
+    async def send(payload):
+        kara.sent.append(payload)
+
+    async def idle():
+        return None
+
+    class StubTts:
+        used_fallback = False
+
+        async def synth_cued(self, text):
+            kara.said.append(text)
+            return "ответ.mp3", []
+
+    kara._send = send
+    kara._idle = idle
+    kara.tts = StubTts()
+    return kara
 
 
 class TurnTimerTests(KaraTestCase, unittest.TestCase):
@@ -202,7 +257,7 @@ class TurnTimerTests(KaraTestCase, unittest.TestCase):
 
 
 class TtsWarmupTests(KaraTestCase, unittest.TestCase):
-    """Тёплый синтез: прогрев сеанса и заранее готовая заполняющая реакция."""
+    """Тёплый синтез: прогрев сеанса холостой фразой (без заполняющей реакции)."""
 
     def engine(self):
         return tts.Tts("ru-RU-SvetlanaNeural")
@@ -228,18 +283,17 @@ class TtsWarmupTests(KaraTestCase, unittest.TestCase):
         self.addCleanup(patcher.stop)
         return calls
 
-    def test_warmup_prepares_filler(self):
+    def test_warmup_warms_synthesis(self):
         engine = self.engine()
         calls = self.patch_synth(engine)
 
         ok = asyncio.run(engine.warmup())
 
         self.assertTrue(ok)
-        self.assertEqual([text for text, _prefix in calls], [tts.WARMUP_TEXT, tts.FILLER_TEXT])
-        self.assertTrue(engine.filler_path)
-        self.assertTrue(os.path.isfile(engine.filler_path))
-        # Заполняющая реакция лежит под своим именем — видно в каталоге.
-        self.assertTrue(os.path.basename(engine.filler_path).startswith("kara_filler_"))
+        self.assertEqual([text for text, _prefix in calls], [tts.WARMUP_TEXT])
+        # Холостую фразу никто не слышит: файл сразу удаляется.
+        leftovers = [name for name in os.listdir(self.tempdir) if name.endswith(".mp3")]
+        self.assertEqual(leftovers, [])
 
     def test_warmup_is_idempotent(self):
         engine = self.engine()
@@ -248,7 +302,7 @@ class TtsWarmupTests(KaraTestCase, unittest.TestCase):
         asyncio.run(engine.warmup())
         asyncio.run(engine.warmup())
 
-        self.assertEqual(len(calls), 2, "повторный прогрев снова ходил в синтез")
+        self.assertEqual(len(calls), 1, "повторный прогрев снова ходил в синтез")
 
     def test_warmup_never_raises_and_retries_later(self):
         engine = self.engine()
@@ -265,33 +319,22 @@ class TtsWarmupTests(KaraTestCase, unittest.TestCase):
             return str(path), []
 
         with mock.patch.object(engine, "_synth_to_file", fake):
-            # Прогрев не бросает исключение и честно говорит «не готова».
+            # Прогрев не бросает исключение и честно говорит «не удался».
             self.assertFalse(asyncio.run(engine.warmup()))
-            self.assertIsNone(engine.filler_path)
 
             # Сервис вернулся — следующий прогрев доводит дело до конца.
             self.assertTrue(asyncio.run(engine.warmup()))
 
-        self.assertTrue(engine.filler_path)
-        self.assertEqual(calls.count(tts.FILLER_TEXT), 1)
+        self.assertEqual(calls.count(tts.WARMUP_TEXT), 2)
 
-    def test_filler_failure_is_quiet(self):
-        engine = self.engine()
-        self.patch_synth(engine, fail_on=(tts.FILLER_TEXT,))
-
-        self.assertFalse(asyncio.run(engine.warmup()))
-        self.assertIsNone(engine.filler_path)
-
-    def test_drop_filler_removes_file(self):
-        engine = self.engine()
-        self.patch_synth(engine)
-        asyncio.run(engine.warmup())
-        path = engine.filler_path
-
-        engine.drop_filler()
-
-        self.assertIsNone(engine.filler_path)
-        self.assertFalse(os.path.exists(path))
+    def test_no_filler_api_left(self):
+        """Заполняющей реакции нет ни в движке синтеза, ни в ядре: откатили."""
+        self.assertFalse(hasattr(tts, "FILLER_TEXT"))
+        self.assertFalse(hasattr(tts, "FILLER_DELAY"))
+        self.assertFalse(hasattr(tts.Tts, "filler_path"))
+        self.assertFalse(hasattr(tts.Tts, "drop_filler"))
+        self.assertFalse(hasattr(main_mod.Kara, "play_filler"))
+        self.assertFalse(hasattr(main_mod, "FILLER_TEXT"))
 
     def test_synth_cued_uses_given_prefix(self):
         engine = self.engine()
@@ -308,18 +351,6 @@ class TtsWarmupTests(KaraTestCase, unittest.TestCase):
         self.assertTrue(os.path.basename(path).startswith("kara_test_"))
         self.assertEqual(seen, [os.path.basename(path)])
 
-    def test_filler_is_human_speech(self):
-        """Заполняющая реакция — обычная человеческая фраза, фильтр её не режет."""
-        spoken, details = speech.speech_ready(tts.FILLER_TEXT)
-        self.assertEqual(spoken, tts.FILLER_TEXT)
-        self.assertEqual(details, "")
-        self.assertLessEqual(len(tts.FILLER_TEXT), 20, "заполняющая реакция должна быть короткой")
-
-    def test_filler_delay_is_confirmed_value(self):
-        """Задержка перед «Секунду…»: 0.7 с, иначе реакция накладывается на ответ."""
-        self.assertAlmostEqual(tts.FILLER_DELAY, 0.7, places=3)
-        self.assertGreater(tts.FILLER_DELAY, 0)
-
     def test_synth_cued_is_the_public_entry_point(self):
         """Публичная точка синтеза одна: speak() зовёт synth_cued, прогрев — воркер."""
         engine = self.engine()
@@ -333,11 +364,11 @@ class TtsWarmupTests(KaraTestCase, unittest.TestCase):
             self.assertEqual(asyncio.run(engine.synth_cued("Проверка")), ("путь.mp3", []))
         self.assertEqual(seen, ["Проверка"])
 
-    def test_public_synth_sites_are_only_speak_and_warmup(self):
+    def test_public_synth_sites_are_only_speak(self):
         """Страж: синтез речи Кары зовут только из speak(); прогрев — не речь Кары.
 
         Проверяем по исходникам ядра: `.synth_cued(` встречается только в main.py
-        (внутри speak), а прогрев/заполняющая реакция идут через внутренний воркер.
+        (внутри speak), а прогрев идёт через внутренний воркер.
         """
         import re as _re
         from pathlib import Path
@@ -351,78 +382,23 @@ class TtsWarmupTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(sites, ["main.py"], "синтез речи зовут не только из speak(): %s" % sites)
 
 
-class FillerOverlapTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
-    """Заполняющая реакция не накладывается на первую фразу ответа."""
+class SpeakAudioTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
+    """Озвучка: один стоп на ход, метки этапов, отмена глушит звук."""
 
-    def make_kara(self):
-        kara = main_mod.Kara.__new__(main_mod.Kara)
-        kara.settings = {"tts_volume": 0.0}
-        kara.bridge = mock.Mock()
-        kara.bridge.send = mock.AsyncMock()
-        kara._details_shown = False
-        kara._told_about_fallback = True
-        kara._turn_timer = None
-        kara._filler_played = False
-
-        async def send(_payload):
-            return None
-
-        async def idle():
-            return None
-
-        kara._send = send
-        kara._idle = idle
-
-        class StubTts:
-            used_fallback = False
-            filler_path = "заполняющая.mp3"
-
-            async def synth_cued(self, _text):
-                return "ответ.mp3", []
-
-        kara.tts = StubTts()
-        return kara
-
-    async def test_play_filler_marks_that_it_played(self):
-        kara = self.make_kara()
-        with mock.patch.object(main_mod, "_play_file", mock.AsyncMock()) as play:
-            await kara.play_filler()
-        play.assert_awaited_once()
-        self.assertTrue(kara._filler_played)
-
-    async def test_missing_filler_is_quiet(self):
-        kara = self.make_kara()
-        kara.tts.filler_path = None
-        with mock.patch.object(main_mod, "_play_file", mock.AsyncMock()) as play:
-            await kara.play_filler()
-        play.assert_not_awaited()
-        self.assertFalse(kara._filler_played)
-
-    async def test_answer_silences_the_filler(self):
-        """Если «Секунду…» звучало, перед ответом его глушим (и только тогда)."""
-        kara = self.make_kara()
-        kara._filler_played = True
+    async def test_speak_stops_audio_once(self):
+        """Один audio.stop() на ход — инвариант, закреплённый проверками."""
+        kara = stub_kara()
         stops = []
         with mock.patch.object(main_mod.audio, "stop", lambda: stops.append(1)):
-            with mock.patch.object(main_mod, "_play_file", mock.AsyncMock()):
-                await kara.speak("Проверила — обновлений нет")
+            with mock.patch.object(main_mod.audio, "play", lambda *a, **k: None):
+                await kara.speak(SHORT_ANSWER)
 
-        self.assertEqual(len(stops), 2, "ожидался stop перед ответом и в finally")
-        self.assertFalse(kara._filler_played)
-
-    async def test_without_filler_no_extra_stop(self):
-        """Когда заполняющей реакции не было, лишний stop не нужен."""
-        kara = self.make_kara()
-        stops = []
-        with mock.patch.object(main_mod.audio, "stop", lambda: stops.append(1)):
-            with mock.patch.object(main_mod, "_play_file", mock.AsyncMock()):
-                await kara.speak("Проверила — обновлений нет")
-
-        self.assertEqual(len(stops), 1, "stop должен быть только в finally")
+        self.assertEqual(len(stops), 1, "стоп должен быть ровно один")
+        self.assertEqual(kara.said, [SHORT_ANSWER])
 
     async def test_speak_puts_timer_marks(self):
         """speak() ставит синтез, первый звук и конец воспроизведения."""
-        kara = self.make_kara()
+        kara = stub_kara()
         clock = FakeClock()
         timer = speech.TurnTimer(clock=clock).start("голос")
         kara._turn_timer = timer
@@ -431,14 +407,14 @@ class FillerOverlapTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
             clock.tick(0.90)  # синтез занял 0.90 с
             return "ответ.mp3", []
 
-        async def play(_path, _volume):
+        def play(_path, _volume):
             clock.tick(2.00)  # воспроизведение заняло 2.00 с
 
         kara.tts.synth_cued = synth
         clock.tick(0.10)
         timer.mark("llm_done")
         with mock.patch.object(main_mod.audio, "stop", lambda: None):
-            with mock.patch.object(main_mod, "_play_file", play):
+            with mock.patch.object(main_mod.audio, "play", play):
                 await kara.speak("Доброе утро")
 
         line = timer.line()
@@ -447,202 +423,117 @@ class FillerOverlapTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertIn("до первого звука 1.00 с", line)
         self.assertIn("(11 симв.)", line)
 
+    async def test_barge_in_silences_audio_and_cancels_turn(self):
+        """«Стоп!»/barge-in глушит звук немедленно и отменяет ход."""
+        kara = stub_kara()
+        started = asyncio.Event()
 
-#: Длинный ответ для этапа 2: шесть предложений, около девятисот символов.
-LONG_SENTENCES = (
-    "Проверила обновления системы — всё в порядке, новых версий не появилось, установка не требуется, и перезагружать компьютер тоже не нужно, можно продолжать работать.",
-    "Заодно посмотрела, сколько свободного места осталось на диске, и сравнила с прошлой неделей, чтобы понимать, растёт ли занятое место и не пора ли что-то почистить.",
-    "Свободно примерно сто двадцать гигабайт из пятисот, это чуть больше, чем было в прошлый раз, когда я проверяла то же самое и говорила тебе результат.",
-    "Крупнее всего место занимают фотографии и видео за прошлый год, а ещё архивы старых проектов и установочные файлы давно забытых программ.",
-    "Могу показать список самых больших папок, если тебе это сейчас интересно и полезно, — на это уйдёт всего пара секунд.",
-    "Ещё могу почистить временные файлы, но перед этим обязательно спрошу разрешение, как мы и договаривались в прошлый раз.",
-)
-LONG_ANSWER = " ".join(LONG_SENTENCES)
-SHORT_ANSWER = "Проверила — обновлений нет"
-#: Технический ответ: он важнее сокращения (вслух — шаблон, в окно — полный текст).
-TECH_LINE = '{"id": 1, "items": [1, 2, 3]}'
+        async def long_turn():
+            started.set()
+            await asyncio.sleep(30)
+
+        turn = asyncio.ensure_future(long_turn())
+        kara._turn = turn
+        await started.wait()
+
+        stopped = []
+        with mock.patch.object(main_mod.audio, "stop", lambda: stopped.append(1)):
+            await kara.barge_in()
+
+        self.assertTrue(turn.cancelled())
+        self.assertEqual(len(stopped), 1)
+        self.assertIsNone(kara._turn)
 
 
-class VoiceSummaryTests(KaraTestCase, unittest.TestCase):
-    """Страховка от длинного ответа: вслух — суть, полный текст — в окно."""
+class AnswerSpokenInFullTests(KaraTestCase, unittest.TestCase):
+    """Вслух идёт тот же ответ, что в окне: нарезки и «тихой» части нет."""
 
-    def test_long_answer_is_shortened(self):
+    def test_long_answer_is_spoken_in_full(self):
         self.assertGreater(len(LONG_ANSWER), 600, "ответ должен быть длинным")
-        self.assertEqual(len(speech.split_sentences(LONG_ANSWER)), 6)
 
         spoken, details = speech.speech_ready(LONG_ANSWER)
 
-        self.assertLess(len(spoken), len(LONG_ANSWER), "длинный ответ не сократился")
-        self.assertGreaterEqual(len(spoken), 1)
-        self.assertLessEqual(
-            len(speech.split_sentences(spoken)), speech.VOICE_MAX_SENTENCES
-        )
-        # Вслух — начало ответа, слово в слово, без перестановок.
-        self.assertTrue(LONG_ANSWER.startswith(spoken))
-        # Полный текст уходит в окно.
-        self.assertEqual(details, LONG_ANSWER)
+        self.assertEqual(spoken, LONG_ANSWER, "длинный ответ нарезан")
+        self.assertEqual(details, "", "для длинного ответа карточка не нужна")
 
-    def test_summary_keeps_whole_sentences(self):
-        spoken, _details = speech.speech_ready(LONG_ANSWER)
-        self.assertTrue(spoken.endswith((".", "!", "?", "…")), spoken)
-        for sentence in speech.split_sentences(spoken):
-            self.assertIn(sentence, LONG_ANSWER)
+    def test_short_answer_untouched(self):
+        self.assertEqual(speech.speech_ready(SHORT_ANSWER), (SHORT_ANSWER, ""))
 
-    def test_summary_fits_the_budget(self):
-        spoken, _details = speech.speech_ready(LONG_ANSWER)
-        self.assertLessEqual(len(spoken), speech.VOICE_MAX_CHARS)
+    def test_no_voice_budget_left(self):
+        """Бюджет голоса и нарезку откатили — их в модуле быть не должно."""
+        self.assertFalse(hasattr(speech, "VOICE_MAX_CHARS"))
+        self.assertFalse(hasattr(speech, "VOICE_MAX_SENTENCES"))
+        self.assertFalse(hasattr(speech, "shorten_for_voice"))
+        self.assertFalse(hasattr(speech, "split_sentences"))
 
-    def test_short_answer_is_untouched(self):
-        spoken, details = speech.speech_ready(SHORT_ANSWER)
-        self.assertEqual(spoken, SHORT_ANSWER)
-        self.assertEqual(details, "", "для короткого ответа карточка не нужна")
-
-    def test_short_answer_with_three_sentences_untouched(self):
-        text = "Проверила. Всё в порядке. Обновлений нет."
-        self.assertEqual(speech.speech_ready(text), (text, ""))
-
-    def test_single_long_sentence_is_not_cut_midway(self):
-        """Резать негде — лучше произнести целиком, чем оборвать на середине."""
-        text = "Слово " * 100  # одно предложение без точек
-        spoken, details = speech.speech_ready(text.strip())
-        self.assertEqual(spoken, text.strip())
-        self.assertEqual(details, "")
-
-    def test_technical_filter_still_wins(self):
-        """Длинный технический ответ по-прежнему глушится, а не пересказывается."""
-        raw = TECH_LINE + "\n" + "файл.txt 100\n" * 5
-        spoken, details = speech.speech_ready(raw)
+    def test_technical_answer_still_muted(self):
+        spoken, details = speech.speech_ready(TECH_LINE)
         self.assertTrue(speech.looks_like_template(spoken), spoken)
-        self.assertEqual(details, raw)
+        self.assertEqual(details, TECH_LINE)
 
-    def test_technical_part_dropped_and_human_part_shortened(self):
-        raw = TECH_LINE + "\n" + LONG_ANSWER
-        spoken, details = speech.speech_ready(raw)
-        self.assertFalse(speech.looks_like_template(spoken))
-        self.assertTrue(spoken.startswith(LONG_SENTENCES[0]), spoken)
-        self.assertLess(len(spoken), len(LONG_ANSWER))
-        self.assertNotIn('"id"', spoken)
-        self.assertEqual(details, raw)
+    def test_technical_dump_still_muted(self):
+        spoken, details = speech.speech_ready(TECH_DUMP)
+        self.assertTrue(speech.looks_like_template(spoken), spoken)
+        self.assertEqual(details, TECH_DUMP)
 
-    def test_service_label_and_now_line_untouched(self):
-        now_line = "Сейчас: суббота, 7 ноября 2026, 20:26 (UTC+03:00)."
-        self.assertEqual(speech.speech_ready(now_line), (now_line, ""))
+    def test_service_label_untouched(self):
         label_talk = "Вижу: двадцать три десять, метка работает как надо."
         self.assertEqual(speech.strip_label_remarks(label_talk), speech.LABEL_TEMPLATE)
-        # Прямой вопрос «когда это было?» время в ответе сохраняет.
-        self.assertEqual(speech.strip_label_remarks(label_talk, asked_when=True), label_talk)
-
-    def test_splitter_keeps_numbers_names_abbreviations(self):
-        cases = {
-            "Цена 4 560 руб. Второе предложение.": 2,
-            "т.е. это одно предложение. Второе предложение.": 2,
-            "г. Москва — большой город. Второе предложение.": 2,
-            "А. С. Пушкин писал стихи. Второе предложение.": 2,
-            "Это 4.5 рубля, не больше. Второе предложение.": 2,
-            "Привет! Как дела? Всё хорошо.": 3,
-        }
-        for text, expected in cases.items():
-            with self.subTest(text=text):
-                self.assertEqual(len(speech.split_sentences(text)), expected)
         self.assertEqual(
-            speech.split_sentences("Цена 4 560 руб. Второе.")[0], "Цена 4 560 руб."
+            speech.strip_label_remarks(label_talk, asked_when=True), label_talk
         )
 
+    def test_now_line_untouched(self):
+        now_line = "Сейчас: суббота, 7 ноября 2026, 20:26 (UTC+03:00)."
+        self.assertEqual(speech.speech_ready(now_line), (now_line, ""))
 
-class VoiceSummarySpeakTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
-    """Через speak(): вслух суть, полный текст в окно ровно один раз."""
 
-    def make_kara(self):
-        kara = main_mod.Kara.__new__(main_mod.Kara)
-        kara.settings = {"tts_volume": 0.0}
-        kara.bridge = mock.Mock()
-        kara.bridge.send = mock.AsyncMock()
-        kara._details_shown = False
-        kara._told_about_fallback = True
-        kara._turn_timer = None
-        kara._filler_played = False
-        kara.sent = []
-        kara.said = []
-
-        async def send(payload):
-            kara.sent.append(payload)
-
-        async def idle():
-            return None
-
-        class StubTts:
-            used_fallback = False
-            filler_path = None
-
-            async def synth_cued(self, text):
-                kara.said.append(text)
-                return "ответ.mp3", []
-
-        kara._send = send
-        kara._idle = idle
-        kara.tts = StubTts()
-        return kara
+class AnswerSpeakTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
+    """Через speak(): длинный ответ звучит целиком и карточки не шлёт."""
 
     async def speak(self, kara, text):
         with mock.patch.object(main_mod.audio, "stop", lambda: None):
-            with mock.patch.object(main_mod, "_play_file", mock.AsyncMock()):
+            with mock.patch.object(main_mod.audio, "play", lambda *a, **k: None):
                 await kara.speak(text)
 
     def shows(self, kara):
         return [item for item in kara.sent if item.get("type") == "chat_show"]
 
-    async def test_long_answer_speaks_summary_and_shows_full_text(self):
-        kara = self.make_kara()
+    async def test_long_answer_spoken_in_full_without_card(self):
+        kara = stub_kara()
         await self.speak(kara, LONG_ANSWER)
 
-        self.assertEqual(len(kara.said), 1)
-        spoken = kara.said[0]
-        self.assertLess(len(spoken), len(LONG_ANSWER))
-        self.assertTrue(LONG_ANSWER.startswith(spoken))
+        self.assertEqual(kara.said, [LONG_ANSWER])
+        self.assertEqual(self.shows(kara), [], "длинному ответу карточка не нужна")
 
+    async def test_technical_answer_gets_details_card(self):
+        kara = stub_kara()
+        await self.speak(kara, TECH_LINE)
+
+        self.assertTrue(speech.looks_like_template(kara.said[0]))
         shows = self.shows(kara)
-        self.assertEqual(len(shows), 1, "полный текст должен уйти в окно один раз")
+        self.assertEqual(len(shows), 1)
         self.assertEqual(shows[0]["title"], "Подробности")
-        self.assertEqual(shows[0]["text"], LONG_ANSWER)
-
-    async def test_long_answer_card_only_once_per_turn(self):
-        kara = self.make_kara()
-        await self.speak(kara, LONG_ANSWER)
-        await self.speak(kara, LONG_ANSWER)
-        self.assertEqual(len(self.shows(kara)), 1, "карточка продублировалась")
-
-    async def test_short_answer_unchanged_and_no_card(self):
-        kara = self.make_kara()
-        await self.speak(kara, SHORT_ANSWER)
-
-        self.assertEqual(kara.said, [SHORT_ANSWER])
-        self.assertEqual(self.shows(kara), [])
-
-    async def test_barge_in_still_silences_playback(self):
-        """«Стоп!»/barge-in глушит мгновенно: заполняющая и ответ — одним stop."""
-        kara = self.make_kara()
-        kara._filler_played = True
-        stopped = []
-        with mock.patch.object(main_mod.audio, "stop", lambda: stopped.append(1)):
-            with mock.patch.object(main_mod, "_play_file", mock.AsyncMock()):
-                await kara.speak(LONG_ANSWER)
-        self.assertTrue(stopped, "ответ должен глушить звук")
-        self.assertFalse(kara._filler_played)
+        self.assertEqual(shows[0]["text"], TECH_LINE)
 
 
-class SummaryNegativeControlTests(KaraTestCase, unittest.TestCase):
-    """Негативный контроль: без страховки длинный ответ читается целиком."""
+class TechnicalNegativeControlTests(KaraTestCase, unittest.TestCase):
+    """Негативный контроль: без технического фильтра мусор читается вслух."""
 
-    def test_without_safety_net_long_answer_is_spoken_whole(self):
-        with mock.patch.object(speech, "shorten_for_voice", lambda text: (text, False)):
-            spoken, details = speech.speech_ready(LONG_ANSWER)
+    def test_without_technical_filter_dump_is_spoken(self):
+        with mock.patch.object(speech, "_line_is_technical", lambda line: False), \
+                mock.patch.object(speech, "_whole_text_is_structured", lambda text: False), \
+                mock.patch.object(speech, "_listing_indexes", lambda lines: set()):
+            spoken, details = speech.speech_ready(TECH_DUMP)
 
-        self.assertEqual(spoken, LONG_ANSWER, "негативная проверка не сработала")
+        self.assertFalse(speech.looks_like_template(spoken), "негативная проверка не сработала")
+        self.assertIn('"id"', spoken)
+        self.assertIn("файл.txt 100", spoken)
         self.assertEqual(details, "")
         with self.assertRaises(AssertionError):
-            # Ровно то утверждение, которое проверяют основные тесты: без
-            # страховки оно падает — значит тесты не пустые.
-            self.assertLess(len(spoken), len(LONG_ANSWER))
+            # Ровно то утверждение, которое проверяют основные тесты: без фильтра
+            # оно падает — значит тесты не пустые.
+            self.assertNotIn('"id"', spoken)
 
 
 if __name__ == "__main__":

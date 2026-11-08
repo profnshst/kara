@@ -520,6 +520,54 @@ def confirm_beep() -> None:
         pass
 
 
+class ChatQueue:
+    """Очередь реплик из окна: ход идёт — не теряем, отвечаем сразу после.
+
+    Зачем: окно разблокирует ввод по `chat_assistant`, а ход в этот момент ещё
+    не закончен (синтез и воспроизведение ответа — секунды), поэтому владелец
+    успевает отправить следующую реплику. Раньше она молча отбрасывалась
+    (`if name != "chat" or busy: continue`) — живой дефект 1.8.1: вопрос без
+    ответа и без объяснения.
+
+    Заметка в окно показывается один раз на серию сообщений (пока очередь не
+    разобрана), чтобы не спамить: `push` возвращает True, когда заметку пора
+    показать, `take` начинает новую серию.
+    """
+
+    #: Что говорим в окне, когда реплика встала в очередь.
+    NOTICE = "Услышала — отвечу, как договорю."
+
+    def __init__(self):
+        self._items = []
+        self._noticed = False
+
+    def push(self, payload) -> bool:
+        """Ставит реплику в очередь. True — заметку про очередь ещё не показывали."""
+        self._items.append(payload)
+        first = not self._noticed
+        self._noticed = True
+        return first
+
+    def take(self):
+        """Следующая реплика; None, если очередь пуста. Начинает новую серию."""
+        if not self._items:
+            return None
+        payload = self._items.pop(0)
+        self._noticed = False
+        return payload
+
+    def clear(self) -> None:
+        """Забыть очередь (выход): отвечать уже некому."""
+        self._items = []
+        self._noticed = False
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
+
+
 class Kara:
     def __init__(self):
         self.bridge = Bridge(BRIDGE_HOST, BRIDGE_PORT)
@@ -964,6 +1012,23 @@ class Kara:
         _log.info("Barge-in: прерываю текущий ход")
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+    async def stop_speaking(self) -> None:
+        """Глушит текущую озвучку, НЕ прерывая ход (пришла новая реплика из окна).
+
+        Владелец уже написал дальше, слушать старый ответ незачем — но сам ход
+        (и ответ в окне) должны доиграть: их итог нужен. Через наш аудиомодуль,
+        как barge-in: `sd.stop()` из чужого потока запрещён (проект дважды падал
+        с 0xc0000005).
+        """
+        try:
+            audio.stop()
+        except Exception as e:  # noqa: BLE001 — тишина не важнее хода
+            _log.warning("Не удалось остановить озвучку: %s", e.__class__.__name__)
+
+    async def note_queued_chat(self) -> None:
+        """Заметка в окно: реплика принята, ответ будет после текущего хода."""
+        await self._send({"type": "chat_note", "text": ChatQueue.NOTICE})
 
     async def converse(self, text: str, ts: str = None) -> None:
         """Голосовой ход: вопрос → ответ → озвучка. Всегда возвращает покой.
@@ -3263,6 +3328,24 @@ async def hotkey_mode() -> None:
     busy = False
     press_at = 0.0
     current_turn = None
+    #: Реплики из окна, пришедшие во время хода (раньше терялись молча).
+    chats = ChatQueue()
+
+    def start_next_chat() -> bool:
+        """Запускает следующую реплику из очереди, если ход свободен.
+
+        Возвращает True, если ход действительно начался. Два хода разом не
+        запускаются: busy проверяется здесь же, а `spawn_turn` ещё раз.
+        """
+        nonlocal busy
+        if kara._closing or busy or not chats:
+            return False
+        payload = chats.take()
+        if payload is None:
+            return False
+        _log.info("Отвечаю на отложенную реплику из окна")
+        spawn_turn(kara.do_chat(payload))
+        return busy
 
     def on_turn_done(task: asyncio.Task) -> None:
         nonlocal busy, current_turn
@@ -3271,11 +3354,15 @@ async def hotkey_mode() -> None:
         current_turn = None
         busy = False
         if task.cancelled():
+            # Ход прервали (barge-in или выход): очередь подхватит вызывающий —
+            # сразу после barge-in идёт голосовой ход, и он важнее.
             return
         exc = task.exception()
         if exc is not None:
             _log.warning("Ход завершился ошибкой: %s", exc)
             asyncio.ensure_future(kara._idle())
+        # Ход доиграл: если в очереди ждут реплики — отвечаем на них по порядку.
+        start_next_chat()
 
     async def timed_turn(coro) -> None:
         """Ход целиком с таймаутом; barge-in отменяет его как задачу."""
@@ -3303,9 +3390,18 @@ async def hotkey_mode() -> None:
             kind = await events.get()
             if isinstance(kind, tuple):
                 name, payload = kind
-                if name != "chat" or busy:
+                if name != "chat":
                     continue
-                spawn_turn(kara.do_chat(payload))
+                if not busy:
+                    spawn_turn(kara.do_chat(payload))
+                    continue
+                # Ход идёт: реплику не теряем, а ставим в очередь и отвечаем
+                # сразу после. Старый ответ слушать уже незачем — глушим звук,
+                # а в окно один раз пишем, что реплика принята.
+                first = chats.push(payload)
+                await kara.stop_speaking()
+                if first:
+                    await kara.note_queued_chat()
                 continue
             if kind == "quit":
                 _log.info("Завершаю работу по сигналу")
@@ -3357,6 +3453,8 @@ async def hotkey_mode() -> None:
                     except Exception as e:
                         _log.warning("Ошибка микрофона: %s", e)
                         await kara.notify_user("Микрофон недоступен.", voice=False)
+                        # Голосового хода не будет — очередь из окна не забываем.
+                        start_next_chat()
                         continue
                     recording = True
                     press_at = time.monotonic()
@@ -3370,12 +3468,14 @@ async def hotkey_mode() -> None:
                     # Сбой звуковой карты не должен ронять ядро: сообщаем и в покой.
                     _log.warning("Не удалось остановить микрофон: %s", e)
                     await kara.notify_user("Микрофон недоступен — запись прервана.", voice=False)
+                    start_next_chat()
                     continue
                 if hold < PTT_DEBOUNCE:
                     # Дребезг клавиши: молча выбрасываем, это не попытка говорить.
                     _log.debug("Дребезг PTT (%.0f мс) — игнорирую", hold * 1000)
                     remove_wav(path)
                     await kara._idle()
+                    start_next_chat()
                     continue
                 if hold < MIN_HOLD:
                     _log.info("Слишком короткое нажатие (%.2f с)", hold)
@@ -3384,12 +3484,17 @@ async def hotkey_mode() -> None:
                         "Слишком короткое нажатие — удерживай %s, пока говоришь."
                         % kara.settings["ptt_key"].upper()
                     )
+                    start_next_chat()
                     continue
                 _log.debug("Запись: %.2f с (звук %.2f с)", hold, duration)
+                # Голосовой ход важнее отложенной реплики: она дождётся его конца
+                # и будет обработана в on_turn_done по порядку.
                 spawn_turn(kara.voice_turn(path))
     finally:
         welcome_task.cancel()
         drag_task.cancel()
+        # Выходим: отвечать на отложенные реплики уже некому.
+        chats.clear()
         if recording:
             try:
                 path, _ = kara.mic.stop()

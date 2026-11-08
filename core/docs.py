@@ -500,10 +500,18 @@ def _add_block(doc, block, index: int) -> None:
         raise DocError("Блок %d должен быть словарём" % (index + 1))
     kind = str(block.get("type", "")).strip().lower()
     if kind == "heading":
-        paragraph = doc.add_heading("", level=_block_level(block, index))
+        level = _block_level(block, index)
+        paragraph = doc.add_heading("", level=level)
         _add_runs(paragraph, _block_text(block, index))
+        if block.get("numbering"):
+            # Автонумерация: номер ставит Word, а не текст абзаца.
+            _number_paragraph(doc, paragraph, level)
     elif kind == "paragraph":
-        _add_runs(doc.add_paragraph(), _block_text(block, index))
+        paragraph = doc.add_paragraph()
+        _add_runs(paragraph, _block_text(block, index))
+        footnote = block.get("footnote")
+        if footnote is not None and str(footnote).strip():
+            add_footnote(doc, paragraph, str(footnote))
     elif kind == "list":
         items = block.get("items")
         if not isinstance(items, (list, tuple)):
@@ -512,22 +520,52 @@ def _add_block(doc, block, index: int) -> None:
             _add_runs(doc.add_paragraph(style="List Bullet"), str(item))
     elif kind == "table":
         _add_table(doc, _block_rows(block, index))
+    elif kind == "page_break":
+        doc.add_page_break()
+    elif kind == "image":
+        _add_image(doc, block, index)
+    elif kind == "toc":
+        depth = int(_as_number(block.get("depth", 3), "глубина содержания", 1, 9))
+        insert_toc(doc, depth=depth, title=str(block.get("title") or "Содержание"))
     else:
         raise DocError(
-            "Неизвестный тип блока: %r (позиция %d). Допустимо: heading, paragraph, list, table"
-            % (block.get("type"), index + 1)
+            "Неизвестный тип блока: %r (позиция %d). Допустимо: heading, paragraph, "
+            "list, table, page_break, image, toc" % (block.get("type"), index + 1)
         )
 
 
-def create_docx(path: str, title: str, blocks: list, overwrite: bool = False) -> str:
-    """Новый .docx: заголовок и блоки (heading/paragraph/list/table)."""
+def _open_template_document(template):
+    """Документ из шаблона: "gost" — ГОСТ-шаблон из каталога данных, иначе путь."""
+    docx = _require_module("docx", "DOCX")
+    if isinstance(template, str) and template.strip().lower() == "gost":
+        from . import gost_template
+
+        path = gost_template.ensure_template()
+    else:
+        path = _require_input(template, DOCX_EXTS, "шаблон DOCX")
+    try:
+        return docx.Document(str(path))
+    except Exception as e:
+        raise DocError("Не смогла открыть шаблон %s: %s" % (path, _short(e))) from e
+
+
+def create_docx(path: str, title: str, blocks: list, overwrite: bool = False,
+                format=None, template=None) -> str:
+    """Новый .docx: заголовок и блоки (heading/paragraph/list/table/image/toc/page_break).
+
+    template="gost" берёт ГОСТ-шаблон из каталога данных (A4, Times New Roman 14,
+    полуторный интервал, титульный лист), template="/путь/файл.docx" — свой файл.
+    format применяется при создании (см. FORMAT_SPEC).
+    """
     docx = _require_module("docx", "DOCX")
     target = _prepare_output(path, overwrite, ".docx")
-    doc = docx.Document()
+    doc = _open_template_document(template) if template else docx.Document()
     if title is not None and str(title).strip():
         doc.add_heading(_clean(title).strip(), level=0)
     for index, block in enumerate(_blocks_list(blocks)):
         _add_block(doc, block, index)
+    if format:
+        apply_docx_format(doc, format)
     _save_atomic(target, doc.save)
     _modernize_docx(target)
     _log.info("Создан DOCX %s (блоков: %d)", target, len(_blocks_list(blocks)))
@@ -634,10 +672,71 @@ def _apply_edit(doc, edit, index: int) -> None:
             setattr(doc.core_properties, name, "" if value is None else str(value))
         except Exception as e:
             raise DocError("Не смогла записать свойство %s: %s" % (name, _short(e))) from e
+    elif op == "format":
+        spec = edit.get("format", edit.get("spec"))
+        if spec is None:
+            raise DocError("В правке %d (format) нет поля format" % (index + 1))
+        apply_docx_format(doc, spec)
+    elif op == "page_break":
+        doc.add_page_break()
+    elif op == "image":
+        _add_image(doc, edit, index)
+    elif op == "toc":
+        depth = int(_as_number(edit.get("depth", 3), "глубина содержания", 1, 9))
+        insert_toc(doc, depth=depth, title=str(edit.get("title") or "Содержание"))
+    elif op == "set_font":
+        spec = {"style": edit.get("style", "Normal")}
+        for source, target in (("name", "font"), ("font", "font"), ("size", "size"), ("color", "color")):
+            if edit.get(source) is not None:
+                spec[target] = edit[source]
+        if len(spec) == 1:
+            raise DocError("В правке %d (set_font) нет ни шрифта, ни кегля, ни цвета" % (index + 1))
+        apply_docx_format(doc, spec)
+    elif op == "set_margins":
+        margins = {
+            side: edit[side] for side in ("top", "right", "bottom", "left") if edit.get(side) is not None
+        }
+        if not margins:
+            raise DocError("В правке %d (set_margins) нет полей" % (index + 1))
+        apply_docx_format(doc, {"margins": margins})
+    elif op == "set_page":
+        spec = {}
+        if edit.get("size") is not None:
+            spec["page_size"] = edit["size"]
+        if edit.get("orientation") is not None:
+            spec["orientation"] = edit["orientation"]
+        if not spec:
+            raise DocError("В правке %d (set_page) нет размера или ориентации" % (index + 1))
+        apply_docx_format(doc, spec)
+    elif op == "set_spacing":
+        spec = {}
+        if edit.get("line_spacing") is not None:
+            spec["line_spacing"] = edit["line_spacing"]
+        elif edit.get("spacing") is not None:
+            spec["line_spacing"] = edit["spacing"]
+        if edit.get("before") is not None:
+            spec["spacing_before"] = edit["before"]
+        if edit.get("after") is not None:
+            spec["spacing_after"] = edit["after"]
+        if not spec:
+            raise DocError("В правке %d (set_spacing) нет интервалов" % (index + 1))
+        spec["style"] = edit.get("style", "Normal")
+        apply_docx_format(doc, spec)
+    elif op == "set_alignment":
+        if edit.get("align") is None:
+            raise DocError("В правке %d (set_alignment) нет поля align" % (index + 1))
+        apply_docx_format(doc, {"align": edit["align"], "style": edit.get("style", "Normal")})
+    elif op == "set_indent":
+        value = edit.get("first_line", edit.get("indent"))
+        if value is None:
+            raise DocError("В правке %d (set_indent) нет отступа first_line" % (index + 1))
+        apply_docx_format(doc, {"first_line_indent": value, "style": edit.get("style", "Normal")})
     else:
         raise DocError(
             "Неизвестная правка: %r (позиция %d). Допустимо: replace, append_paragraph, "
-            "append_heading, append_table, set_core_property" % (edit.get("op"), index + 1)
+            "append_heading, append_table, set_core_property, format, page_break, image, "
+            "toc, set_font, set_margins, set_page, set_spacing, set_alignment, set_indent"
+            % (edit.get("op"), index + 1)
         )
 
 
@@ -777,8 +876,12 @@ def _cell_value(value, coordinate: str):
     )
 
 
-def xlsx_write(path: str, sheet: str, cells: dict) -> str:
+def xlsx_write(path: str, sheet: str, cells: dict, format=None) -> str:
     """Записывает ячейки в лист xlsx; файл создаётся, если его нет.
+
+    format оформляет лист: ячейки/диапазоны (шрифт, заливка, границы, формат
+    чисел, выравнивание), ширины колонок, высоты строк, объединение, заморозку
+    и автофильтр. См. XLSX_FORMAT_KEYS.
 
     Это ЕДИНСТВЕННАЯ операция модуля, которая меняет файл по месту: контракт
     требует «создать, если нет» и правку листа, то есть источник и результат —
@@ -823,6 +926,8 @@ def xlsx_write(path: str, sheet: str, cells: dict) -> str:
                 worksheet = book.create_sheet(sheet)
         for coordinate, value in prepared.items():
             worksheet[coordinate] = value
+        if format:
+            _apply_xlsx_format(worksheet, format)
         _save_atomic(p, book.save)
     finally:
         if created:
@@ -1221,3 +1326,958 @@ def docx_to_pdf(src: str, dst: str, browser=None, html_renderer=None,
     _verify_pdf(target)
     _log.info("DOCX %s → PDF %s (%d КБ)", source.name, target.name, target.stat().st_size // 1024)
     return str(target)
+
+# ===========================================================================
+# Форматирование DOCX и XLSX (task-56)
+# ===========================================================================
+#
+# Владелец: «не могу задать шрифт, кегль, поля, интервал, нумерацию,
+# содержание». Здесь слой библиотеки: описание формата (FORMAT_SPEC),
+# нормализация с понятными ошибками и применение через python-docx/oxml.
+#
+# Единицы: поля и отступы — сантиметры, кегль и интервалы — пункты.
+# Межстрочный интервал: число <= 10 — множитель (1.5 = полуторный), больше —
+# точное значение в pt (18 = «точно 18 пт»). Так одинаково понятно и модели,
+# и человеку.
+
+#: Что можно передать в format. Ключ -> объяснение (используется в ошибках).
+FORMAT_SPEC = {
+    "style": "имя стиля, который оформляем (по умолчанию Normal)",
+    "font": "шрифт, например Times New Roman",
+    "size": "кегль в pt (например 14)",
+    "color": "цвет текста RRGGBB (auto — как в Word по умолчанию)",
+    "align": "left | center | right | justify",
+    "line_spacing": "межстрочный: 1.5 — множитель, 18 — точно 18 pt",
+    "first_line_indent": "отступ первой строки в см (например 1.25)",
+    "spacing_before": "интервал до абзаца в pt",
+    "spacing_after": "интервал после абзаца в pt",
+    "margins": "поля {top, right, bottom, left} в см",
+    "page_size": "A4 | A3 | A5 | Letter | Legal",
+    "orientation": "portrait (книжная) | landscape (альбомная)",
+    "page_numbers": "true/false или {align: center, start: 1}",
+    "heading_numbering": "true/false или {levels: 3} — автонумерация заголовков",
+    "chapter_page_break": "true/false — каждая глава (Heading 1) с новой страницы",
+    "toc": "true/false или {depth: 3, title: Содержание} — поле оглавления",
+    "toc_depth": "глубина оглавления 1..9",
+}
+
+#: Допустимые ключи (для проверки и сообщений об ошибке).
+FORMAT_KEYS = frozenset(FORMAT_SPEC)
+
+ALIGN_ALIASES = {
+    "left": "left", "center": "center", "centre": "center", "right": "right",
+    "justify": "justify", "both": "justify",
+    "влево": "left", "по центру": "center", "вправо": "right", "по ширине": "justify",
+}
+
+PAGE_SIZES_CM = {
+    "a4": (21.0, 29.7),
+    "a3": (29.7, 42.0),
+    "a5": (14.8, 21.0),
+    "letter": (21.59, 27.94),
+    "legal": (21.59, 35.56),
+}
+
+ORIENTATION_ALIASES = {
+    "portrait": "portrait", "landscape": "landscape",
+    "книжная": "portrait", "альбомная": "landscape",
+}
+
+#: Стили, которым достаётся шрифт/кегль/цвет, чтобы документ выглядел едино.
+TEXT_STYLE_NAMES = ("Normal", "Title", "Heading 1", "Heading 2", "Heading 3")
+#: Глубина автонумерации заголовков по умолчанию.
+HEADING_NUMBERING_LEVELS = 3
+
+#: Значения border для ячеек Excel: стили линий openpyxl.
+XLSX_BORDER_STYLES = (
+    "thin", "medium", "thick", "dashed", "dotted", "double", "hair",
+    "mediumDashed", "dashDot", "mediumDashDot", "dashDotDot",
+    "mediumDashDotDot", "slantDashDot",
+)
+XLSX_CELL_KEYS = frozenset({
+    "bold", "italic", "size", "font", "color", "fill", "align", "wrap",
+    "number_format", "border",
+})
+XLSX_FORMAT_KEYS = frozenset({
+    "cells", "ranges", "widths", "heights", "merge", "freeze", "autofilter",
+})
+XLSX_ALIGNS = {"left": "left", "center": "center", "right": "right", "justify": "justify"}
+
+
+class _DocxApi:
+    """Всё, что нужно из python-docx, одним ленивым объектом (импорт по требованию)."""
+
+    def __init__(self):
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from docx.shared import Cm, Pt, RGBColor
+
+        self.WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH
+        self.OxmlElement = OxmlElement
+        self.qn = qn
+        self.Cm = Cm
+        self.Pt = Pt
+        self.RGBColor = RGBColor
+
+
+_API = None
+
+
+def _api():
+    global _API
+    if _API is None:
+        _require_module("docx", "DOCX")
+        _API = _DocxApi()
+    return _API
+
+
+def _as_number(value, name: str, minimum=None, maximum=None) -> float:
+    """Число из format: числа и числовые строки, с понятной ошибкой."""
+    if isinstance(value, bool) or value is None:
+        raise DocError("%s должен быть числом, а не %r" % (name, value))
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise DocError("%s должен быть числом, а не %r" % (name, value)) from None
+    if minimum is not None and number < minimum:
+        raise DocError("%s не может быть меньше %s" % (name, minimum))
+    if maximum is not None and number > maximum:
+        raise DocError("%s не может быть больше %s" % (name, maximum))
+    return number
+
+
+def _as_flag(value, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "да", "yes", "on", "1"):
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("false", "нет", "no", "off", "0", ""):
+        return False
+    raise DocError("%s должен быть true или false, а не %r" % (name, value))
+
+
+def _normalize_color(value) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip().lstrip("#").upper()
+    if not text or text in ("AUTO", "АВТО"):
+        return ""
+    if len(text) == 3:
+        text = "".join(ch * 2 for ch in text)
+    if not re.fullmatch(r"[0-9A-F]{6}", text):
+        raise DocError("Цвет должен быть вида RRGGBB, а не %r" % (value,))
+    return text
+
+
+def _normalize_align(value) -> str:
+    key = str(value or "").strip().lower()
+    if key not in ALIGN_ALIASES:
+        raise DocError("Выравнивание должно быть одно из: left, center, right, justify")
+    return ALIGN_ALIASES[key]
+
+
+def normalize_format(spec) -> dict:
+    """Проверяет format и возвращает нормализованный словарь.
+
+    Неизвестный ключ — DocError со списком допустимых; неверное значение —
+    DocError с понятным текстом. None и {} допустимы (ничего не меняем).
+    """
+    if spec is None:
+        return {}
+    if not isinstance(spec, dict):
+        raise DocError("format должен быть словарём, а не %s" % type(spec).__name__)
+    unknown = sorted(set(spec) - FORMAT_KEYS)
+    if unknown:
+        raise DocError(
+            "Неизвестные поля format: %s. Допустимо: %s"
+            % (", ".join(unknown), ", ".join(sorted(FORMAT_KEYS)))
+        )
+    result = {}
+    if "style" in spec:
+        style = str(spec["style"] or "").strip()
+        if not style:
+            raise DocError("format.style не может быть пустым")
+        result["style"] = style
+    if "font" in spec:
+        font = str(spec["font"] or "").strip()
+        if not font:
+            raise DocError("format.font не может быть пустым")
+        result["font"] = font
+    if "size" in spec:
+        result["size"] = _as_number(spec["size"], "format.size", 1, 200)
+    if "color" in spec:
+        result["color"] = _normalize_color(spec["color"])
+    if "align" in spec:
+        result["align"] = _normalize_align(spec["align"])
+    if "line_spacing" in spec:
+        result["line_spacing"] = _as_number(spec["line_spacing"], "format.line_spacing", 0.5, 100)
+    if "first_line_indent" in spec:
+        result["first_line_indent"] = _as_number(
+            spec["first_line_indent"], "format.first_line_indent", -10, 20
+        )
+    for key in ("spacing_before", "spacing_after"):
+        if key in spec:
+            result[key] = _as_number(spec[key], "format.%s" % key, 0, 500)
+    if "margins" in spec:
+        margins = spec["margins"]
+        if not isinstance(margins, dict) or not margins:
+            raise DocError("format.margins должен быть словарём {top, right, bottom, left} в см")
+        unknown_sides = sorted(set(margins) - {"top", "right", "bottom", "left"})
+        if unknown_sides:
+            raise DocError(
+                "Неизвестные поля margins: %s. Допустимо: top, right, bottom, left"
+                % ", ".join(unknown_sides)
+            )
+        result["margins"] = {
+            side: _as_number(value, "format.margins.%s" % side, 0, 15)
+            for side, value in margins.items()
+        }
+    if "page_size" in spec:
+        size = str(spec["page_size"] or "").strip().lower()
+        if size not in PAGE_SIZES_CM:
+            raise DocError(
+                "Размер бумаги должен быть один из: %s" % ", ".join(sorted(PAGE_SIZES_CM))
+            )
+        result["page_size"] = size
+    if "orientation" in spec:
+        orientation = str(spec["orientation"] or "").strip().lower()
+        if orientation not in ORIENTATION_ALIASES:
+            raise DocError("Ориентация должна быть portrait или landscape")
+        result["orientation"] = ORIENTATION_ALIASES[orientation]
+    if "page_numbers" in spec:
+        value = spec["page_numbers"]
+        if isinstance(value, dict):
+            align = str(value.get("align", "center") or "").strip().lower()
+            align = ALIGN_ALIASES.get(align, "")
+            if align not in ("left", "center", "right"):
+                raise DocError("Номера страниц выравниваются left, center или right")
+            entry = {"align": align}
+            if "start" in value:
+                entry["start"] = int(_as_number(value["start"], "format.page_numbers.start", 1, 100000))
+            result["page_numbers"] = entry
+        else:
+            result["page_numbers"] = _as_flag(value, "format.page_numbers")
+    if "heading_numbering" in spec:
+        value = spec["heading_numbering"]
+        if isinstance(value, dict):
+            levels = int(_as_number(value.get("levels", HEADING_NUMBERING_LEVELS),
+                                    "format.heading_numbering.levels", 1, 9))
+            result["heading_numbering"] = {"levels": levels}
+        else:
+            result["heading_numbering"] = _as_flag(value, "format.heading_numbering")
+    if "chapter_page_break" in spec:
+        result["chapter_page_break"] = _as_flag(spec["chapter_page_break"], "format.chapter_page_break")
+    if "toc" in spec:
+        value = spec["toc"]
+        if isinstance(value, dict):
+            depth = int(_as_number(value.get("depth", 3), "format.toc.depth", 1, 9))
+            title = str(value.get("title", "Содержание") or "Содержание").strip()
+            result["toc"] = {"depth": depth, "title": title}
+        else:
+            result["toc"] = {"depth": 3, "title": "Содержание"} if _as_flag(value, "format.toc") else False
+    if "toc_depth" in spec:
+        result["toc_depth"] = int(_as_number(spec["toc_depth"], "format.toc_depth", 1, 9))
+    return result
+
+
+# --- DOCX: стили и абзацы ---------------------------------------------------
+
+
+def _require_style(doc, name: str):
+    try:
+        return doc.styles[name]
+    except KeyError:
+        names = sorted({style.name for style in doc.styles if style.name})
+        examples = ", ".join(names[:12])
+        raise DocError("В документе нет стиля %r. Есть, например: %s" % (name, examples)) from None
+
+
+def _style_or_none(doc, name: str):
+    try:
+        return doc.styles[name]
+    except KeyError:
+        return None
+
+
+def _set_style_font(style, name: str, api) -> None:
+    """Шрифт стиля: ascii/hAnsi плюс eastAsia/cs, иначе Word берёт другой шрифт."""
+    qn = api.qn
+    style.font.name = name
+    rpr = style.element.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:  # страховка: font.name обычно уже создал
+        rfonts = api.OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    for attribute in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        rfonts.set(qn(attribute), name)
+
+
+def _apply_text_props(style, spec: dict, api) -> None:
+    if "font" in spec:
+        _set_style_font(style, spec["font"], api)
+    if "size" in spec:
+        style.font.size = api.Pt(spec["size"])
+    if "color" in spec:
+        color = spec["color"]
+        if color:
+            style.font.color.rgb = api.RGBColor.from_string(color)
+        else:
+            style.font.color.rgb = None
+
+
+def _apply_paragraph_props(style, spec: dict, api) -> None:
+    fmt = style.paragraph_format
+    if "align" in spec:
+        fmt.alignment = {
+            "left": api.WD_ALIGN_PARAGRAPH.LEFT,
+            "center": api.WD_ALIGN_PARAGRAPH.CENTER,
+            "right": api.WD_ALIGN_PARAGRAPH.RIGHT,
+            "justify": api.WD_ALIGN_PARAGRAPH.JUSTIFY,
+        }[spec["align"]]
+    if "line_spacing" in spec:
+        value = spec["line_spacing"]
+        # <= 10 — это «полтора/двойной», больше — «точно N пунктов».
+        fmt.line_spacing = value if value <= 10 else api.Pt(value)
+    if "first_line_indent" in spec:
+        fmt.first_line_indent = api.Cm(spec["first_line_indent"])
+    if "spacing_before" in spec:
+        fmt.space_before = api.Pt(spec["spacing_before"])
+    if "spacing_after" in spec:
+        fmt.space_after = api.Pt(spec["spacing_after"])
+
+
+def _apply_sections(doc, spec: dict, api) -> None:
+    """Поля, размер бумаги и ориентация — для всех разделов документа."""
+    margins = spec.get("margins")
+    size = spec.get("page_size")
+    orientation = spec.get("orientation")
+    if not margins and not size and not orientation:
+        return
+    for section in doc.sections:
+        if margins:
+            for side, value in margins.items():
+                setattr(section, "%s_margin" % side, api.Cm(value))
+        if size or orientation:
+            base = PAGE_SIZES_CM[size] if size else None
+            if base is None:
+                current_width = section.page_width.cm if section.page_width else 21.0
+                current_height = section.page_height.cm if section.page_height else 29.7
+                base = (current_width, current_height)
+            width, height = base
+            landscape = orientation == "landscape" if orientation else width > height
+            if landscape:
+                width, height = max(width, height), min(width, height)
+            else:
+                width, height = min(width, height), max(width, height)
+            section.page_width = api.Cm(width)
+            section.page_height = api.Cm(height)
+
+
+def _enable_update_fields(doc, api) -> None:
+    """Word пересчитает поля (PAGE/TOC) при открытии."""
+    settings = doc.settings.element
+    if settings.find(api.qn("w:updateFields")) is not None:
+        return
+    element = api.OxmlElement("w:updateFields")
+    element.set(api.qn("w:val"), "true")
+    compat = settings.find(api.qn("w:compat"))
+    if compat is not None:
+        compat.addprevious(element)  # по схеме updateFields идёт до compat
+    else:
+        settings.append(element)
+
+
+def _add_field(doc, paragraph, instruction: str, placeholder: str = "", api=None) -> None:
+    """Вставляет поле Word (PAGE, TOC…) в абзац; placeholder — текст до обновления."""
+    api = api or _api()
+    qn = api.qn
+    begin_run = paragraph.add_run()
+    begin = api.OxmlElement("w:fldChar")
+    begin.set(qn("w:fldCharType"), "begin")
+    begin_run._r.append(begin)
+    instr_run = paragraph.add_run()
+    instr = api.OxmlElement("w:instrText")
+    instr.set(qn("xml:space"), "preserve")
+    instr.text = " %s " % instruction
+    instr_run._r.append(instr)
+    sep_run = paragraph.add_run()
+    sep = api.OxmlElement("w:fldChar")
+    sep.set(qn("w:fldCharType"), "separate")
+    sep_run._r.append(sep)
+    if placeholder:
+        paragraph.add_run(placeholder)
+    end_run = paragraph.add_run()
+    end = api.OxmlElement("w:fldChar")
+    end.set(qn("w:fldCharType"), "end")
+    end_run._r.append(end)
+    _enable_update_fields(doc, api)
+
+
+def _clear_paragraph(paragraph) -> None:
+    for run in list(paragraph.runs):
+        run._r.getparent().remove(run._r)
+
+
+def _apply_page_numbers(doc, value, api) -> None:
+    enabled = value is not False
+    align = value.get("align", "center") if isinstance(value, dict) else "center"
+    start = value.get("start") if isinstance(value, dict) else None
+    for section in doc.sections:
+        if not enabled:
+            for paragraph in section.footer.paragraphs:
+                _clear_paragraph(paragraph)
+            continue
+        footer = section.footer
+        paragraph = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
+        _clear_paragraph(paragraph)
+        paragraph.alignment = {
+            "left": api.WD_ALIGN_PARAGRAPH.LEFT,
+            "center": api.WD_ALIGN_PARAGRAPH.CENTER,
+            "right": api.WD_ALIGN_PARAGRAPH.RIGHT,
+        }[align]
+        _add_field(doc, paragraph, "PAGE", "1", api=api)
+        if start:
+            _set_page_number_start(section, start, api)
+
+
+def _set_page_number_start(section, start: int, api) -> None:
+    sect_pr = section._sectPr
+    pg_num = sect_pr.find(api.qn("w:pgNumType"))
+    if pg_num is None:
+        pg_num = api.OxmlElement("w:pgNumType")
+        sect_pr.append(pg_num)
+    pg_num.set(api.qn("w:start"), str(int(start)))
+
+
+# --- DOCX: автонумерация заголовков ----------------------------------------
+
+
+def _numbering_root(doc, api):
+    try:
+        part = doc.part.numbering_part
+    except Exception as e:  # документ без numbering.xml (редкий случай)
+        raise DocError("В документе нет части нумерации — нумерацию не включить") from e
+    return part.element
+
+
+def _next_numbering_ids(numbering, api) -> tuple:
+    abstract_ids = [
+        int(element.get(api.qn("w:abstractNumId")) or 0)
+        for element in numbering.findall(api.qn("w:abstractNum"))
+    ]
+    num_ids = [
+        int(element.get(api.qn("w:numId")) or 0)
+        for element in numbering.findall(api.qn("w:num"))
+    ]
+    abstract_id = (max(abstract_ids) + 1) if abstract_ids else 0
+    num_id = (max(num_ids) + 1) if num_ids else 1
+    return abstract_id, num_id
+
+
+def _multilevel_abstract(api, abstract_id: int, levels: int):
+    qn = api.qn
+    abstract = api.OxmlElement("w:abstractNum")
+    abstract.set(qn("w:abstractNumId"), str(abstract_id))
+    multi = api.OxmlElement("w:multiLevelType")
+    multi.set(qn("w:val"), "multilevel")
+    abstract.append(multi)
+    for level in range(levels):
+        lvl = api.OxmlElement("w:lvl")
+        lvl.set(qn("w:ilvl"), str(level))
+        start = api.OxmlElement("w:start")
+        start.set(qn("w:val"), "1")
+        fmt = api.OxmlElement("w:numFmt")
+        fmt.set(qn("w:val"), "decimal")
+        text = api.OxmlElement("w:lvlText")
+        text.set(qn("w:val"), ".".join("%%%d" % (index + 1) for index in range(level + 1)) + ".")
+        justify = api.OxmlElement("w:lvlJc")
+        justify.set(qn("w:val"), "left")
+        ppr = api.OxmlElement("w:pPr")
+        ind = api.OxmlElement("w:ind")
+        ind.set(qn("w:left"), "0")
+        ind.set(qn("w:firstLine"), "0")
+        ppr.append(ind)
+        for element in (start, fmt, text, justify, ppr):
+            lvl.append(element)
+        abstract.append(lvl)
+    return abstract
+
+
+def _heading_num_id(doc, api):
+    """Уже включённая нумерация заголовков (numId) или None."""
+    style = _style_or_none(doc, "Heading 1")
+    if style is None or style.element.pPr is None:
+        return None
+    numpr = style.element.pPr.find(api.qn("w:numPr"))
+    if numpr is None:
+        return None
+    num_id = numpr.find(api.qn("w:numId"))
+    return num_id.get(api.qn("w:val")) if num_id is not None else None
+
+
+def _set_style_num_pr(style, num_id: str, ilvl: int, api) -> None:
+    ppr = style.element.get_or_add_pPr()
+    for existing in ppr.findall(api.qn("w:numPr")):
+        ppr.remove(existing)
+    numpr = api.OxmlElement("w:numPr")
+    level = api.OxmlElement("w:ilvl")
+    level.set(api.qn("w:val"), str(ilvl))
+    ident = api.OxmlElement("w:numId")
+    ident.set(api.qn("w:val"), str(num_id))
+    numpr.append(level)
+    numpr.append(ident)
+    ppr.append(numpr)
+
+
+def ensure_heading_numbering(doc, levels: int = HEADING_NUMBERING_LEVELS) -> str:
+    """Включает автоматическую нумерацию заголовков (1..levels) и возвращает numId."""
+    api = _api()
+    levels = max(1, min(int(levels), 9))
+    existing = _heading_num_id(doc, api)
+    if existing:
+        return str(existing)
+    numbering = _numbering_root(doc, api)
+    abstract_id, num_id = _next_numbering_ids(numbering, api)
+    abstract = _multilevel_abstract(api, abstract_id, levels)
+    first_num = numbering.find(api.qn("w:num"))
+    if first_num is not None:
+        first_num.addprevious(abstract)  # abstractNum идут до num
+    else:
+        numbering.append(abstract)
+    num = api.OxmlElement("w:num")
+    num.set(api.qn("w:numId"), str(num_id))
+    link = api.OxmlElement("w:abstractNumId")
+    link.set(api.qn("w:val"), str(abstract_id))
+    num.append(link)
+    numbering.append(num)
+    for level in range(1, levels + 1):
+        style = _style_or_none(doc, "Heading %d" % level)
+        if style is not None:
+            _set_style_num_pr(style, str(num_id), level - 1, api)
+    _log.info("Включена автонумерация заголовков (уровней: %d)", levels)
+    return str(num_id)
+
+
+def _number_paragraph(doc, paragraph, level: int) -> None:
+    """Нумерует один заголовок (нумерация включается при необходимости)."""
+    api = _api()
+    num_id = ensure_heading_numbering(doc, max(level, HEADING_NUMBERING_LEVELS))
+    ppr = paragraph._p.get_or_add_pPr()
+    for existing in ppr.findall(api.qn("w:numPr")):
+        ppr.remove(existing)
+    numpr = api.OxmlElement("w:numPr")
+    ilvl = api.OxmlElement("w:ilvl")
+    ilvl.set(api.qn("w:val"), str(max(0, level - 1)))
+    numid = api.OxmlElement("w:numId")
+    numid.set(api.qn("w:val"), str(num_id))
+    numpr.append(ilvl)
+    numpr.append(numid)
+    ppr.append(numpr)
+
+
+# --- DOCX: содержание (поле TOC) -------------------------------------------
+
+
+def _paragraph_heading_level(paragraph) -> int:
+    kind, level = _classify_paragraph(paragraph)
+    return level if kind == "heading" else 0
+
+
+def insert_toc(doc, depth: int = 3, title: str = "Содержание") -> None:
+    """Вставляет поле оглавления (Word соберёт его сам по F9/при открытии).
+
+    Место — перед первым заголовком документа (после титульного листа), а если
+    заголовков нет — в начало текста.
+    """
+    api = _api()
+    anchor = None
+    for paragraph in doc.paragraphs:
+        if _paragraph_heading_level(paragraph) > 0:
+            anchor = paragraph._p
+            break
+    if anchor is None:
+        body = doc.element.body
+        anchor = body[0] if len(body) else None
+    title_text = str(title or "").strip()
+    title_paragraph = None
+    if title_text:
+        title_paragraph = doc.add_paragraph(title_text)
+        title_paragraph.alignment = api.WD_ALIGN_PARAGRAPH.CENTER
+        style = _style_or_none(doc, "TOC Heading")
+        if style is not None:
+            try:
+                title_paragraph.style = style
+            except Exception:
+                pass
+    toc_paragraph = doc.add_paragraph()
+    _add_field(
+        doc, toc_paragraph, 'TOC \\o "1-%d" \\h \\z \\u' % int(depth),
+        "Содержание появится после обновления поля (F9).", api=api,
+    )
+    for paragraph in (title_paragraph, toc_paragraph):
+        if paragraph is None:
+            continue
+        if anchor is not None:
+            anchor.addprevious(paragraph._p)
+    _log.info("Добавлено поле содержания (глубина: %d)", depth)
+
+
+# --- DOCX: сноски -----------------------------------------------------------
+
+
+FOOTNOTES_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
+)
+
+
+def _make_xml_part(doc, partname: str, element):
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import XmlPart
+
+    return XmlPart(PackURI(partname), FOOTNOTES_CONTENT_TYPE, element, doc.part.package)
+
+
+def _empty_footnotes(api):
+    """Пустая часть сносок с обязательными разделителями Word (-1 и 0)."""
+    root = api.OxmlElement("w:footnotes")
+    for note_type, note_id, separator in (
+        ("separator", "-1", "w:separator"),
+        ("continuationSeparator", "0", "w:continuationSeparator"),
+    ):
+        note = api.OxmlElement("w:footnote")
+        note.set(api.qn("w:type"), note_type)
+        note.set(api.qn("w:id"), note_id)
+        paragraph = api.OxmlElement("w:p")
+        run = api.OxmlElement("w:r")
+        run.append(api.OxmlElement(separator))
+        paragraph.append(run)
+        note.append(paragraph)
+        root.append(note)
+    return root
+
+
+def _footnotes_element(doc, api):
+    """Элемент части сносок: существующий (в т.ч. «чужой») или новый."""
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+
+    part = None
+    try:
+        part = doc.part.part_related_by(RT.FOOTNOTES)
+    except Exception:
+        part = None
+    if part is None:
+        element = _empty_footnotes(api)
+        new_part = _make_xml_part(doc, "/word/footnotes.xml", element)
+        doc.part.relate_to(new_part, RT.FOOTNOTES)
+        return element
+    element = getattr(part, "element", None)
+    if element is not None:
+        return element
+    # Часть пришла «чёрным ящиком» (python-docx не знает этот тип): разбираем
+    # XML и заменяем часть разобранной, иначе сноски не расширить.
+    from lxml import etree
+
+    parsed = etree.fromstring(part.blob)
+    new_part = _make_xml_part(doc, str(part.partname), parsed)
+    for rel_id, relationship in list(doc.part.rels.items()):
+        if relationship.reltype == RT.FOOTNOTES:
+            doc.part.drop_rel(rel_id)
+            break
+    doc.part.relate_to(new_part, RT.FOOTNOTES)
+    return parsed
+
+
+def _next_footnote_id(element, api) -> int:
+    used = []
+    for note in element.findall(api.qn("w:footnote")):
+        try:
+            used.append(int(note.get(api.qn("w:id"))))
+        except (TypeError, ValueError):
+            continue
+    return max([value for value in used if value >= 1] or [0]) + 1
+
+
+def _footnote_element(api, footnote_id: int, text: str):
+    note = api.OxmlElement("w:footnote")
+    note.set(api.qn("w:id"), str(footnote_id))
+    paragraph = api.OxmlElement("w:p")
+    ppr = api.OxmlElement("w:pPr")
+    pstyle = api.OxmlElement("w:pStyle")
+    pstyle.set(api.qn("w:val"), "FootnoteText")
+    ppr.append(pstyle)
+    paragraph.append(ppr)
+    marker_run = api.OxmlElement("w:r")
+    rpr = api.OxmlElement("w:rPr")
+    rstyle = api.OxmlElement("w:rStyle")
+    rstyle.set(api.qn("w:val"), "FootnoteReference")
+    rpr.append(rstyle)
+    marker_run.append(rpr)
+    marker_run.append(api.OxmlElement("w:footnoteRef"))
+    paragraph.append(marker_run)
+    text_run = api.OxmlElement("w:r")
+    text_element = api.OxmlElement("w:t")
+    text_element.set(api.qn("xml:space"), "preserve")
+    text_element.text = " " + _clean(text)
+    text_run.append(text_element)
+    paragraph.append(text_run)
+    note.append(paragraph)
+    return note
+
+
+def add_footnote(doc, paragraph, text: str) -> int:
+    """Настоящая сноска Word: надстрочный номер в абзаце + текст в footnotes.xml."""
+    api = _api()
+    value = str(text or "").strip()
+    if not value:
+        raise DocError("Пустой текст сноски")
+    element = _footnotes_element(doc, api)
+    footnote_id = _next_footnote_id(element, api)
+    element.append(_footnote_element(api, footnote_id, value))
+    run = paragraph.add_run()
+    run.font.superscript = True
+    reference = api.OxmlElement("w:footnoteReference")
+    reference.set(api.qn("w:id"), str(footnote_id))
+    run._r.append(reference)
+    return footnote_id
+
+
+# --- DOCX: картинки ---------------------------------------------------------
+
+
+def _add_image(doc, block, index: int) -> None:
+    api = _api()
+    raw_path = block.get("path")
+    if not raw_path:
+        raise DocError("В блоке %d (image) нет поля path" % (index + 1))
+    image = _require_input(raw_path, None, "картинку")
+    options = {}
+    if block.get("width") is not None:
+        width_cm = _as_number(block["width"], "ширина картинки", 0.5, 30)
+        options["width"] = api.Cm(width_cm)
+    try:
+        doc.add_picture(str(image), **options)
+    except Exception as e:
+        raise DocError("Не смогла вставить картинку %s: %s" % (image.name, _short(e))) from e
+    caption = block.get("caption")
+    if caption is not None and str(caption).strip():
+        paragraph = doc.add_paragraph(_clean(str(caption).strip()))
+        caption_style = _style_or_none(doc, "Caption")
+        if caption_style is not None:
+            try:
+                paragraph.style = caption_style
+            except Exception:
+                pass
+        paragraph.alignment = api.WD_ALIGN_PARAGRAPH.CENTER
+
+
+# --- DOCX: применение формата ----------------------------------------------
+
+
+def apply_docx_format(doc, spec):
+    """Применяет оформление к объекту Document (шрифт, поля, нумерацию, TOC)."""
+    api = _api()
+    spec = normalize_format(spec)
+    if not spec:
+        return doc
+    style_name = spec.get("style", "Normal")
+    style = _require_style(doc, style_name)
+    text_styles = [style]
+    if style_name == "Normal":
+        # Шрифт/кегль/цвет — и заголовкам, иначе документ выглядит разнобойно.
+        for name in TEXT_STYLE_NAMES:
+            if name == "Normal":
+                continue
+            extra = _style_or_none(doc, name)
+            if extra is not None:
+                text_styles.append(extra)
+    for item in text_styles:
+        _apply_text_props(item, spec, api)
+    _apply_paragraph_props(style, spec, api)
+    _apply_sections(doc, spec, api)
+    if "page_numbers" in spec:
+        _apply_page_numbers(doc, spec["page_numbers"], api)
+    if "heading_numbering" in spec:
+        value = spec["heading_numbering"]
+        if value:
+            levels = value["levels"] if isinstance(value, dict) else HEADING_NUMBERING_LEVELS
+            ensure_heading_numbering(doc, levels)
+    if "chapter_page_break" in spec:
+        heading = _style_or_none(doc, "Heading 1")
+        if heading is not None:
+            heading.paragraph_format.page_break_before = spec["chapter_page_break"]
+    toc = spec.get("toc")
+    if toc:
+        depth = toc["depth"] if isinstance(toc, dict) else 3
+        title = toc["title"] if isinstance(toc, dict) else "Содержание"
+        if spec.get("toc_depth"):
+            depth = spec["toc_depth"]
+        insert_toc(doc, depth=depth, title=title)
+    return doc
+
+
+def format_docx(path: str, spec) -> str:
+    """Применяет оформление к готовому .docx на месте; возвращает путь."""
+    p = _require_input(path, DOCX_EXTS, "документ DOCX")
+    doc = _open_docx(p)
+    apply_docx_format(doc, spec)
+    _save_atomic(p, doc.save)
+    _modernize_docx(p)
+    _log.info("Оформление DOCX %s применено", p.name)
+    return str(p)
+
+
+# --- XLSX: оформление -------------------------------------------------------
+
+
+def _xlsx_imports():
+    openpyxl = _require_module("openpyxl", "XLSX")
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    return openpyxl, Alignment, Border, Font, PatternFill, Side
+
+
+def _xlsx_border_side(Side, style: str, color: str):
+    if style not in XLSX_BORDER_STYLES:
+        raise DocError(
+            "Стиль границы %r неизвестен. Допустимо: %s" % (style, ", ".join(XLSX_BORDER_STYLES))
+        )
+    return Side(style=style, color=color or "000000")
+
+
+def _xlsx_border(value, Side):
+    if value is True:
+        side = Side(style="thin", color="000000")
+        return side, side, side, side
+    if isinstance(value, str) and value.strip():
+        side = _xlsx_border_side(Side, value.strip(), "")
+        return side, side, side, side
+    if isinstance(value, dict):
+        style = str(value.get("style", "thin")).strip()
+        color = _normalize_color(value.get("color", ""))
+        default_side = _xlsx_border_side(Side, style, color)
+        sides = []
+        for name in ("top", "bottom", "left", "right"):
+            raw = value.get(name)
+            if raw is None:
+                sides.append(default_side)
+            elif isinstance(raw, str):
+                sides.append(_xlsx_border_side(Side, raw.strip(), color))
+            elif isinstance(raw, dict):
+                sides.append(_xlsx_border_side(
+                    Side, str(raw.get("style", style)).strip(),
+                    _normalize_color(raw.get("color", color)),
+                ))
+            else:
+                raise DocError("Граница %s должна быть строкой или словарём" % name)
+        return tuple(sides)
+    raise DocError("format.border: ожидаю true, стиль линии или словарь сторон")
+
+
+def _apply_cell_style(cell, props, styles) -> None:
+    _, Alignment, Border, Font, PatternFill, Side = styles
+    if not isinstance(props, dict) or not props:
+        raise DocError("Оформление ячейки %s должно быть непустым словарём" % cell.coordinate)
+    unknown = sorted(set(props) - XLSX_CELL_KEYS)
+    if unknown:
+        raise DocError(
+            "Неизвестные свойства ячейки %s: %s. Допустимо: %s"
+            % (cell.coordinate, ", ".join(unknown), ", ".join(sorted(XLSX_CELL_KEYS)))
+        )
+    font_kwargs = {}
+    for key, attribute in (("bold", "bold"), ("italic", "italic")):
+        if key in props:
+            font_kwargs[attribute] = _as_flag(props[key], "format.%s" % key)
+    if "size" in props:
+        font_kwargs["size"] = _as_number(props["size"], "format.size", 1, 200)
+    if "font" in props:
+        name = str(props["font"] or "").strip()
+        if not name:
+            raise DocError("format.font для ячейки не может быть пустым")
+        font_kwargs["name"] = name
+    if "color" in props:
+        color = _normalize_color(props["color"])
+        font_kwargs["color"] = color or "000000"
+    if font_kwargs:
+        cell.font = Font(**font_kwargs)
+    if "fill" in props:
+        fill = _normalize_color(props["fill"])
+        if not fill:
+            raise DocError("format.fill: нужен цвет вида RRGGBB")
+        cell.fill = PatternFill(fill_type="solid", start_color=fill, end_color=fill)
+    alignment_kwargs = {}
+    if "align" in props:
+        align = str(props["align"] or "").strip().lower()
+        if align not in XLSX_ALIGNS:
+            raise DocError("Выравнивание ячейки должно быть: left, center, right, justify")
+        alignment_kwargs["horizontal"] = XLSX_ALIGNS[align]
+    if "wrap" in props:
+        alignment_kwargs["wrap_text"] = _as_flag(props["wrap"], "format.wrap")
+    if alignment_kwargs:
+        cell.alignment = Alignment(**alignment_kwargs)
+    if "number_format" in props:
+        number_format = str(props["number_format"] or "").strip()
+        if not number_format:
+            raise DocError("format.number_format не может быть пустым")
+        cell.number_format = number_format
+    if "border" in props:
+        top, bottom, left, right = _xlsx_border(props["border"], Side)
+        cell.border = Border(top=top, bottom=bottom, left=left, right=right)
+
+
+def _xlsx_target_cells(worksheet, reference: str):
+    try:
+        cells = worksheet[reference]
+    except Exception as e:
+        raise DocError("Не поняла адрес %r в таблице: %s" % (reference, _short(e))) from e
+    if not isinstance(cells, tuple):
+        return [cells]
+    result = []
+    for row in cells:
+        if isinstance(row, tuple):
+            result.extend(row)
+        else:
+            result.append(row)
+    return result
+
+
+def _apply_xlsx_format(worksheet, spec) -> None:
+    """Оформление листа: ячейки, диапазоны, ширины, высоты, объединение, фильтры."""
+    openpyxl, Alignment, Border, Font, PatternFill, Side = _xlsx_imports()
+    styles = (openpyxl, Alignment, Border, Font, PatternFill, Side)
+    if not isinstance(spec, dict):
+        raise DocError("format таблицы должен быть словарём")
+    unknown = sorted(set(spec) - XLSX_FORMAT_KEYS)
+    if unknown:
+        raise DocError(
+            "Неизвестные поля format таблицы: %s. Допустимо: %s"
+            % (", ".join(unknown), ", ".join(sorted(XLSX_FORMAT_KEYS)))
+        )
+    for reference, props in (spec.get("cells") or {}).items():
+        for cell in _xlsx_target_cells(worksheet, str(reference).strip().upper()):
+            _apply_cell_style(cell, props, styles)
+    for reference, props in (spec.get("ranges") or {}).items():
+        for cell in _xlsx_target_cells(worksheet, str(reference).strip().upper()):
+            _apply_cell_style(cell, props, styles)
+    for column, width in (spec.get("widths") or {}).items():
+        value = _as_number(width, "ширина колонки", 0.5, 255)
+        worksheet.column_dimensions[str(column).strip().upper()].width = value
+    for row, height in (spec.get("heights") or {}).items():
+        value = _as_number(height, "высота строки", 1, 500)
+        try:
+            number = int(str(row).strip())
+        except ValueError:
+            raise DocError("Высота строки: нужен номер строки, а не %r" % (row,)) from None
+        worksheet.row_dimensions[number].height = value
+    for reference in spec.get("merge") or []:
+        try:
+            worksheet.merge_cells(str(reference).strip().upper())
+        except Exception as e:
+            raise DocError("Не смогла объединить %r: %s" % (reference, _short(e))) from e
+    freeze = spec.get("freeze")
+    if freeze:
+        worksheet.freeze_panes = str(freeze).strip().upper()
+    autofilter = spec.get("autofilter")
+    if autofilter:
+        worksheet.auto_filter.ref = str(autofilter).strip().upper()
+

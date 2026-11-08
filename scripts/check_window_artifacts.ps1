@@ -11,9 +11,19 @@
 # равный мадженте, — это оставшийся мусор.
 #
 #   pwsh -File scripts\check_window_artifacts.ps1
+#
+# Пробник запускается с ЗАВЕДОМО ПУСТЫМ портом моста (по умолчанию 19999): иначе
+# окно подключается к живому ядру владельца, ядро шлёт ему команды и состояние —
+# и «скрытая» фаза перестаёт быть скрытой (ложные провалы проверки артефактов).
 param(
   [string]$ProjectRoot = 'F:\Кара',
-  [string]$Godot = 'D:\Tools\Godot\godot.exe'
+  [string]$Godot = 'D:\Tools\Godot\godot.exe',
+  #: Порт моста для пробника. Он обязан быть ПУСТЫМ: если окно пробника
+  #: подключится к живому ядру владельца, ядро начнёт слать ему состояние и
+  #: команды — «скрытая» фаза перестанет быть скрытой и проверка артефактов
+  #: даст ложные провалы (проверено 08.11.2026: те же 3 провала и с правками,
+  #: и без них). Если порт занят — берём следующий свободный.
+  [int]$ProbeBridgePort = 19999
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -102,6 +112,41 @@ function Count-Foreign([string]$path) {
 }
 
 $outFile = Join-Path $ackDir 'out.txt'
+
+# Свободен ли порт (занят = к нему можно подключиться).
+function Test-PortBusy([int]$port) {
+  $client = New-Object System.Net.Sockets.TcpClient
+  try {
+    $task = $client.ConnectAsync('127.0.0.1', $port)
+    if (-not $task.Wait(250)) { return $false }
+    return $client.Connected
+  } catch {
+    return $false   # соединение отвергнуто — порт свободен
+  } finally {
+    $client.Close()
+  }
+}
+
+function Get-FreePort([int]$start, [int]$tries = 20) {
+  for ($port = $start; $port -lt ($start + $tries); $port++) {
+    if (-not (Test-PortBusy $port)) { return $port }
+  }
+  return 0
+}
+
+$bridgePort = Get-FreePort $ProbeBridgePort
+if ($bridgePort -le 0) {
+  Write-Error ("нет свободного порта для моста пробника, начиная с {0}" -f $ProbeBridgePort)
+  exit 3
+}
+if ($bridgePort -ne $ProbeBridgePort) {
+  Write-Host ("порт {0} занят — беру {1}" -f $ProbeBridgePort, $bridgePort)
+}
+# Порт передаём через окружение: Start-Process наследует его дочернему процессу.
+$env:KARA_BRIDGE_HOST = '127.0.0.1'
+$env:KARA_BRIDGE_PORT = "$bridgePort"
+Write-Host ("мост пробника: 127.0.0.1:{0} — порт пустой, живое ядро владельца не трогаем" -f $bridgePort)
+
 $proc = Start-Process -FilePath $Godot -ArgumentList '--path', $ProjectRoot, '--script', 'preview/test_visibility_probe.gd' -PassThru -RedirectStandardOutput $outFile -RedirectStandardError (Join-Path $ackDir 'err.txt')
 
 function Wait-Line([string]$pattern, [int]$timeoutSec = 60) {
@@ -129,6 +174,17 @@ try {
   $w = [int]$Matches[3]; $h = [int]$Matches[4]
   $rect = @([int]$Matches[1], [int]$Matches[2], $w, $h)
   Write-Host ("область окна Кары: {0},{1} {2}x{3}" -f $rect[0], $rect[1], $rect[2], $rect[3])
+
+  # Пробник обязан остаться без моста: если он всё-таки подключился (порт оказался
+  # чьим-то живым), «скрытая» фаза недостоверна — говорим об этом прямо.
+  $bridgeLine = Get-Content $outFile -ErrorAction SilentlyContinue |
+    Where-Object { $_ -like '*[bridge] OPEN*' } | Select-Object -First 1
+  if ($bridgeLine) {
+    Write-Host ("[ПРОВАЛ] пробник подключился к мосту ({0}) — скрытая фаза недостоверна" -f $bridgeLine.Trim())
+    $fail++
+  } else {
+    Write-Host ("[OK] пробник без моста (порт {0} пуст)" -f $bridgePort)
+  }
 
   # Подкладка: сплошная маджента там, где стоит окно Кары.
   $form = New-Object System.Windows.Forms.Form

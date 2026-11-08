@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import edge_tts
+import numpy
 
 from . import log, paths
 
@@ -99,6 +100,40 @@ def remove(path) -> None:
         pass
 
 
+def _mp3_decoder():
+    """Инкрементальный декодер MP3.
+
+    PyAV уже в поставке (78 МБ), поэтому новый вес не появляется. Важно, что он
+    умеет `parse()` — то есть принимает ЧАСТЬ файла и отдаёт готовые кадры:
+    именно так куски сети превращаются в звук по мере прихода.
+    """
+    import av  # noqa: PLC0415 — тяжёлый импорт, нужен только на потоковом пути
+
+    return av.CodecContext.create("mp3", "r")
+
+
+def _frame_to_pcm(frame):
+    """Кадр PyAV -> mono float32 (в диапазоне [-1, 1]).
+
+    `to_ndarray()` в этой версии PyAV не принимает format=, поэтому приводим тип
+    сами: edge-tts отдаёт mp3, который декодируется в int16 (s16p).
+    """
+    data = frame.to_ndarray()
+    if data.dtype == numpy.int16:
+        data = data.astype("float32") / 32768.0
+    elif data.dtype == numpy.int32:
+        data = data.astype("float32") / 2147483648.0
+    elif data.dtype == numpy.uint8:
+        data = (data.astype("float32") - 128.0) / 128.0
+    else:
+        data = data.astype("float32")
+    if data.ndim == 2 and data.shape[0] > 1:
+        data = data.mean(axis=0)
+    else:
+        data = data.reshape(-1)
+    return numpy.ascontiguousarray(data, dtype="float32")
+
+
 class Tts:
     def __init__(self, voice: str):
         self._voice = voice
@@ -106,6 +141,11 @@ class Tts:
         self.used_fallback = False
         #: Прогревали ли синтез в этой сессии (повторный прогрев не нужен).
         self._warmed = False
+        #: Слова (WordBoundary) последнего ПОТОКОВОГО синтеза — для липсинка.
+        self.last_stream_words = []
+        #: Оборвался ли последний поток ПОСЛЕ того, как уже пошёл звук: тогда
+        #: вызывающий дополняет остаток фразы из файла.
+        self.last_stream_broken = False
 
     async def warmup(self) -> bool:
         """Готовит синтез заранее: поднимает сеанс связи холостой фразой.
@@ -228,3 +268,78 @@ class Tts:
             remove(out)
             remove(wav)
             raise
+
+    async def _stream_once(self, text: str):
+        """Один проход потока edge-tts: отдаёт (PCM mono, частота) и копит слова.
+
+        Тот же голос и та же интонация, что у файлового пути: это тот же поток
+        сервиса, просто мы не ждём конца файла. Пустой чанк аудио (у edge-tts
+        бывает) пропускаем; если аудио не пришло вовсе — это ошибка, наверх.
+        """
+        self.last_stream_words = []
+        codec = _mp3_decoder()
+        communicate = edge_tts.Communicate(text, self._voice, boundary="WordBoundary")
+        got_audio = False
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                data = chunk["data"]
+                if not data:
+                    continue
+                for packet in codec.parse(data):
+                    for frame in codec.decode(packet):
+                        pcm = _frame_to_pcm(frame)
+                        if pcm.size:
+                            got_audio = True
+                            yield pcm, int(frame.sample_rate)
+            elif chunk["type"] == "WordBoundary":
+                self.last_stream_words.append(
+                    {
+                        "t": round(chunk["offset"] / 1e7, 3),
+                        "d": round(chunk["duration"] / 1e7, 3),
+                        "w": chunk["text"],
+                    }
+                )
+        if not got_audio:
+            raise RuntimeError("сервис вернул поток без аудио")
+
+    async def synth_stream(self, text: str):
+        """Отдаёт речь КУСКАМИ по мере прихода: (PCM mono float32, частота).
+
+        Зачем: файловый путь ждёт весь mp3 и только потом начинает говорить —
+        отсюда секунды тишины. Здесь первый кусок играется сразу.
+
+        Сбои не выходят наружу исключением: генератор просто заканчивается.
+        Если не пришло НИ ОДНОГО куска — speak() откатится на файловый путь
+        (а тот, при отказе сервиса, — на встроенный голос Windows). Если часть
+        уже сыграна и поток оборвался, вызывающий дополняет остаток из файла.
+        """
+        if not text or not text.strip():
+            raise ValueError("нечего синтезировать: пустой текст")
+        self.last_stream_broken = False
+        for attempt in range(1, ATTEMPTS + 1):
+            produced = False
+            try:
+                async for pcm, rate in self._stream_once(text):
+                    produced = True
+                    yield pcm, rate
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 — облако шумит, повторяем
+                _log.warning(
+                    "Поток синтеза оборвался (попытка %d/%d): %s",
+                    attempt,
+                    ATTEMPTS,
+                    e.__class__.__name__,
+                )
+                if produced:
+                    # Часть уже звучит: повторять нельзя (будет дубль), поэтому
+                    # помечаем обрыв — вызывающий дополнит остаток из файла.
+                    self.last_stream_broken = True
+                    return
+            else:
+                if produced:
+                    return
+                _log.warning("Поток синтеза без аудио (попытка %d/%d)", attempt, ATTEMPTS)
+            if attempt < ATTEMPTS:
+                await asyncio.sleep(RETRY_PAUSE * attempt)
+        return

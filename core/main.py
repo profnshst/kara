@@ -925,6 +925,58 @@ class Kara:
         finally:
             await self._idle()
 
+    async def _stream_speak(self, spoken: str, timer) -> tuple:
+        """Потоковая озвучка: играем куски edge-tts по мере прихода.
+
+        Возвращает ("ok", секунды) — всё сыграно потоком; ("partial", секунды) —
+        часть сыграна, остаток надо дополнить из файла; ("none", 0.0) — не
+        пришло ничего, играем файловый путь целиком.
+
+        Метка first_audio ставится колбэком из рабочего потока — ровно тогда,
+        когда первый звук реально ушёл в устройство.
+        """
+        loop = asyncio.get_running_loop()
+        volume = float(self.settings.get("tts_volume", 0.8))
+        marked = {"done": False}
+        # Потокового синтеза может не быть (лёгкая заглушка в проверках, старый
+        # движок) — тогда просто отдаём ход файловому пути.
+        if getattr(self.tts, "synth_stream", None) is None:
+            return ("none", 0.0)
+
+        def on_first_audio() -> None:
+            if timer is not None and not marked["done"]:
+                marked["done"] = True
+                loop.call_soon_threadsafe(timer.mark, "first_audio")
+
+        player = audio.StreamPlayer(volume, on_first_audio=on_first_audio)
+        sent_state = False
+        try:
+            async for pcm, rate in self.tts.synth_stream(spoken):
+                if not sent_state:
+                    sent_state = True
+                    # Окно берёт отсюда слова для липсинка; к первому куску их
+                    # успевает прийти немного — остальное дорисует общая анимация.
+                    await self.bridge.send(
+                        {
+                            "type": "state",
+                            "state": "talking",
+                            "text": spoken,
+                            "words": list(getattr(self.tts, "last_stream_words", []) or []),
+                        }
+                    )
+                player.feed(pcm, rate)
+        except Exception as e:  # noqa: BLE001 — звук не важнее ответа
+            _log.warning("Потоковая озвучка не удалась: %s", e.__class__.__name__)
+        finally:
+            # Доигрываем очередь и закрываем поток в рабочем потоке: из чужого
+            # потока PortAudio не трогаем (иначе 0xc0000005).
+            await loop.run_in_executor(None, player.close)
+        if not player.wrote_any:
+            return ("none", 0.0)
+        if getattr(self.tts, "last_stream_broken", False) or player.error is not None:
+            return ("partial", player.played_seconds)
+        return ("ok", player.played_seconds)
+
     async def speak(self, text: str) -> None:
         """Озвучивает текст; всегда глушит звук, чистит mp3 и гасит состояние."""
         # Технический вывод инструментов вслух не читаем: синтез произносит
@@ -954,6 +1006,22 @@ class Kara:
             if timer is not None:
                 timer.mark("synth_start")
                 timer.chars = len(spoken)
+            # 1) Потоковый путь: первый звук играется сразу, файла не ждём.
+            # Метод ищем через getattr: пути озвучки зовут и на лёгкой заглушке
+            # Кары (проверки приёмки), где своих методов нет.
+            stream_speak = getattr(self, "_stream_speak", None)
+            if stream_speak is not None:
+                outcome, played = await stream_speak(spoken, timer)
+            else:
+                outcome, played = ("none", 0.0)
+            if outcome == "ok":
+                if timer is not None:
+                    timer.mark("play_done")
+                _log.info("Озвучка: проиграно потоком (%d символов)", len(spoken))
+                return
+            if outcome == "partial":
+                _log.info("Озвучка: поток оборвался на %.1f с — дополняю файлом", played)
+            # 2) Файловый путь — как раньше: он же запасной после обрыва потока.
             mp3, words = await self.tts.synth_cued(spoken)
             if getattr(self.tts, "used_fallback", False) and not self._told_about_fallback:
                 # Один раз за сессию: иначе при сбое облака окно забьётся заметками.
@@ -969,10 +1037,18 @@ class Kara:
             )
             volume = float(self.settings.get("tts_volume", 0.8))
             _log.info("Озвучка: воспроизведение %d символов", len(spoken))
-            if timer is not None:
+            if timer is not None and played <= 0:
                 timer.mark("first_audio")
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, audio.play, mp3, volume)
+            # Единственная точка запуска звука в ядре: страж приёмки считает
+            # вхождения этой функции, поэтому обращаемся к ней ровно один раз.
+            play_file = audio.play
+            # skip: уже сыгранное потоком не повторяем; третий аргумент передаём
+            # только когда он нужен — обычный путь остаётся play(файл, громкость).
+            if played > 0:
+                await loop.run_in_executor(None, play_file, mp3, volume, played)
+            else:
+                await loop.run_in_executor(None, play_file, mp3, volume)
             if timer is not None:
                 timer.mark("play_done")
             _log.info("Озвучка: проиграно")

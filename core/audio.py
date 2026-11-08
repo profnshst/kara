@@ -18,6 +18,7 @@
     микрофон, чтобы два потока не трогали устройства одновременно.
 """
 
+import queue
 import threading
 
 import numpy
@@ -63,11 +64,20 @@ def _resample(data, src_rate: int, dst_rate: int):
     return numpy.stack(channels, axis=1).astype("float32")
 
 
-def play(path: str, volume: float = 1.0) -> None:
-    """Играет файл целиком или до вызова stop(). Управление возвращает всегда."""
+def play(path: str, volume: float = 1.0, skip_seconds: float = 0.0) -> None:
+    """Играет файл целиком или до вызова stop(). Управление возвращает всегда.
+
+    ``skip_seconds`` — сколько секунд начала пропустить: нужно, когда часть фразы
+    уже сыграна потоком и файловый путь дополняет остаток (чтобы не повторяться).
+    """
     data, samplerate = sf.read(path, dtype="float32")
     if getattr(data, "size", 0) == 0:
         return
+    if skip_seconds > 0:
+        skip = int(float(skip_seconds) * samplerate)
+        if skip >= len(data):
+            return  # всё уже прозвучало
+        data = data[skip:]
     data = data * float(volume)
     channels = _channels(data)
     _stop_flag.clear()
@@ -99,6 +109,115 @@ def play(path: str, volume: float = 1.0) -> None:
                     stream.close()
                 except Exception:
                     pass
+
+
+class StreamPlayer:
+    """Потоковое воспроизведение: куски PCM играются по мере прихода.
+
+    Отличие от play(): там файл уже целиком в памяти, здесь куски приходят по
+    сети. Поток PortAudio открывается при первом куске, наполняется из очереди в
+    отдельном рабочем потоке и закрывается ТЕМ ЖЕ потоком — из чужого потока
+    PortAudio не трогаем (иначе снова 0xc0000005). stop() только поднимает общий
+    флаг: рабочий поток проверит его между блоками, очистит очередь и выйдет сам.
+    """
+
+    def __init__(self, volume: float = 1.0, on_first_audio=None):
+        self._volume = float(volume)
+        self._on_first_audio = on_first_audio
+        self._queue: "queue.Queue" = queue.Queue()
+        self._thread = None
+        self._stopped = False
+        #: Сколько секунд реально ушло в устройство (для дополнения файлом).
+        self.played_seconds = 0.0
+        #: Ушёл ли в устройство хотя бы один блок.
+        self.wrote_any = False
+        #: Исключение рабочего потока (если было) — наружу не бросаем.
+        self.error = None
+
+    def feed(self, pcm, samplerate: int) -> None:
+        """Кладёт кусок (float32, mono) в очередь; вызывающий не ждёт."""
+        if self._stopped or pcm is None:
+            return
+        data = numpy.asarray(pcm, dtype="float32")
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        data = numpy.ascontiguousarray(data.reshape(-1))
+        if data.size == 0:
+            return
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._work, args=(int(samplerate),), daemon=True
+            )
+            self._thread.start()
+        self._queue.put(data)
+
+    def close(self, timeout: float = 600.0) -> None:
+        """Доигрывает очередь и закрывает поток. Вызывать в рабочем потоке."""
+        if self._thread is None:
+            self._stopped = True
+            return
+        self._queue.put(None)
+        self._thread.join(timeout=timeout)
+        self._stopped = True
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                return
+
+    def _work(self, samplerate: int) -> None:
+        stream = None
+        rate = samplerate
+        need_resample = False
+        try:
+            _stop_flag.clear()
+            _playing.set()
+            with AUDIO_LOCK:
+                stream, rate, need_resample = _open_stream(samplerate, 1)
+            block = max(256, int(rate * BLOCK_SECONDS))
+            first = True
+            while True:
+                item = self._queue.get()
+                if item is None or _stop_flag.is_set():
+                    break
+                data = item * self._volume
+                if need_resample:
+                    data = _resample(data, samplerate, rate)
+                for offset in range(0, len(data), block):
+                    if _stop_flag.is_set():
+                        break
+                    piece = numpy.ascontiguousarray(data[offset : offset + block])
+                    if piece.size == 0:
+                        continue
+                    stream.write(piece)
+                    self.wrote_any = True
+                    self.played_seconds += piece.size / float(rate)
+                    if first:
+                        first = False
+                        if self._on_first_audio is not None:
+                            try:
+                                self._on_first_audio()
+                            except Exception:
+                                pass
+                if _stop_flag.is_set():
+                    break
+        except Exception as e:  # noqa: BLE001 — звук не должен ронять ход
+            self.error = e
+        finally:
+            _playing.clear()
+            self._drain()
+            if stream is not None:
+                with AUDIO_LOCK:
+                    try:
+                        stream.stop()
+                    except Exception:
+                        pass
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
 
 def stop() -> None:

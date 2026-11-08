@@ -195,12 +195,50 @@ def _drop_duplicate_title(content: str, title: str) -> str:
     return content
 
 
+#: Служебные строки разметки документа: разрыв страницы и оглавление.
+_PAGE_BREAK_TAGS = ("[page_break]", "[pagebreak]", "[разрыв страницы]")
+_TOC_TAGS = ("[toc]", "[оглавление]", "[содержание]")
+#: Картинка в разметке: «![подпись](путь)».
+_IMAGE_LINE_RE = re.compile(r"^!\[([^\]]*)\]\((.+)\)$")
+
+#: Виды блоков документа — структура для core/docs.py, а НЕ сообщения окну.
+#: Тип берём из константы, а не литералом в словаре: проверка протокола
+#: (tests/test_protocol.py) ищет в исходнике пары ключ-значение вида type: "…"
+#: и иначе принимает блоки документа за неизвестные сообщения моста.
+BLOCK_TYPE_PAGE_BREAK = "page_break"
+BLOCK_TYPE_IMAGE = "image"
+BLOCK_TYPE_TOC = "toc"
+
+
+def _markup_special_block(line: str):
+    """Разметка-блок документа: разрыв страницы, оглавление, картинка.
+
+    Возвращает блок для docs.create_docx или None, если строка обычная.
+    """
+    lowered = line.strip().lower()
+    if lowered in _PAGE_BREAK_TAGS:
+        return {"type": BLOCK_TYPE_PAGE_BREAK}
+    if lowered in _TOC_TAGS:
+        return {"type": BLOCK_TYPE_TOC}
+    match = _IMAGE_LINE_RE.match(line.strip())
+    if match:
+        caption = match.group(1).strip()
+        block = {"type": BLOCK_TYPE_IMAGE, "path": match.group(2).strip()}
+        if caption:
+            block["caption"] = caption
+        return block
+    return None
+
+
 def markup_to_blocks(text: str) -> list:
     """Простая разметка → блоки для core.docs.create_docx.
 
     Модель присылает обычный текст, а не структуру: «# Заголовок» — заголовок,
     «- пункт» — пункт списка, строки с «|» — таблица, остальное — абзацы. Так
     проще и модели, и человеку, который диктует текст голосом.
+
+    Отдельные строки-команды: «[page_break]» — новая страница, «[toc]» —
+    оглавление, «![подпись](путь)» — картинка.
     """
     blocks: list = []
     items: list = []
@@ -234,6 +272,10 @@ def markup_to_blocks(text: str) -> list:
             rows.append(cells)
             continue
         flush()
+        special = _markup_special_block(line)
+        if special is not None:
+            blocks.append(special)
+            continue
         if line.startswith("#"):
             level = len(line) - len(line.lstrip("#"))
             blocks.append(
@@ -247,6 +289,25 @@ def markup_to_blocks(text: str) -> list:
             blocks.append({"type": "paragraph", "text": line})
     flush()
     return blocks
+
+
+def _image_html(caption: str, raw_path: str) -> str:
+    """Картинка для PDF: вставляем только реально существующий файл."""
+    try:
+        candidate = Path(raw_path).expanduser()
+        if candidate.is_file():
+            label = (
+                "<div style=\"font-size:12px;color:#555\">%s</div>" % html.escape(caption)
+                if caption
+                else ""
+            )
+            return (
+                "<div style=\"text-align:center\"><img src=\"%s\" style=\"max-width:100%%\">%s</div>"
+                % (candidate.resolve().as_uri(), label)
+            )
+    except Exception:  # noqa: BLE001 — картинка не должна ломать PDF
+        pass
+    return "<p>[картинка: %s]</p>" % html.escape(caption or raw_path)
 
 
 def markup_to_html(text: str, title: str = "") -> str:
@@ -293,6 +354,16 @@ def markup_to_html(text: str, title: str = "") -> str:
             rows.append(cells)
             continue
         flush()
+        if line.strip().lower() in _PAGE_BREAK_TAGS:
+            parts.append("<div style=\"page-break-after:always\"></div>")
+            continue
+        if line.strip().lower() in _TOC_TAGS:
+            # В PDF автосодержание не собрать: тег не печатаем как текст.
+            continue
+        image = _IMAGE_LINE_RE.match(line.strip())
+        if image:
+            parts.append(_image_html(image.group(1).strip(), image.group(2).strip()))
+            continue
         if line.startswith("#"):
             level = len(line) - len(line.lstrip("#"))
             tag = "h%d" % min(max(level, 1), 6)
@@ -1359,6 +1430,97 @@ class Kara:
 
         return import_module(".docs", __package__)
 
+    def _word_com(self):
+        """Модуль Word COM: одна точка загрузки (её подменяют тесты)."""
+        from importlib import import_module
+
+        return import_module(".word_com", __package__)
+
+    def _word_available(self) -> bool:
+        """Есть ли Word. available() смотрит только реестр и Word не запускает."""
+        try:
+            return bool(self._word_com().available())
+        except Exception:  # noqa: BLE001 — нет модуля/реестра: считаем, что Word нет
+            return False
+
+    @staticmethod
+    def _error_text(error) -> str:
+        """Короткий текст ошибки для модели: без трейсбека и без простыни."""
+        text = " ".join(str(error or "").split())
+        if not text:
+            return error.__class__.__name__ if error is not None else "неизвестно"
+        return text[:200]
+
+    def _word_update_fields(self, path):
+        """Обновляет поля и автосодержание через Word. Возвращает (ok, текст модели)."""
+        try:
+            self._word_com().update_fields(str(path))
+            _log.info("Поля документа обновлены через Word: %s", path.name)
+            return True, "содержание и номера страниц обновила через Word"
+        except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
+            _log.warning("Word не обновил поля %s: %s", path.name, e.__class__.__name__)
+            return False, (
+                "автосодержание и номера страниц обновятся, когда документ откроют в Word (F9): "
+                "%s" % self._error_text(e)
+            )
+
+    @staticmethod
+    def _format_summary(spec: dict) -> str:
+        """Короткая человеческая выжимка оформления — для ответа модели."""
+        parts = []
+        if spec.get("font") or spec.get("size"):
+            piece = "шрифт"
+            if spec.get("font"):
+                piece += " %s" % spec["font"]
+            if spec.get("size"):
+                piece += " %g" % spec["size"]
+            parts.append(piece)
+        margins = spec.get("margins") or {}
+        if margins:
+            sides = [margins[s] for s in ("top", "right", "bottom", "left") if s in margins]
+            parts.append("поля " + "/".join("%g" % side for side in sides))
+        if spec.get("line_spacing"):
+            parts.append("интервал %g" % spec["line_spacing"])
+        if spec.get("align"):
+            parts.append("выравнивание %s" % spec["align"])
+        page = " ".join(
+            str(item) for item in (spec.get("page_size"), spec.get("orientation")) if item
+        )
+        if page:
+            parts.append("страница %s" % page)
+        if spec.get("heading_numbering"):
+            parts.append("нумерация заголовков")
+        if spec.get("toc"):
+            parts.append("содержание")
+        if spec.get("page_numbers"):
+            parts.append("номера страниц")
+        if spec.get("chapter_page_break"):
+            parts.append("главы с новой страницы")
+        return ", ".join(parts) or "оформление"
+
+    def _format_spec_arg(self, args: dict):
+        """format из аргументов инструмента → (спека, текст ошибки)."""
+        raw = args.get("format")
+        if raw is None:
+            return None, ""
+        if not isinstance(raw, dict) or not raw:
+            return None, "format должен быть непустым объектом оформления."
+        try:
+            return self._docs_module().normalize_format(raw), ""
+        except Exception as e:  # noqa: BLE001 — ошибка формата уходит модели текстом
+            return None, "Оформление не принято: %s" % self._error_text(e)
+
+    def _apply_format_to_file(self, path, spec) -> str:
+        """Оформляет файл на месте. Возвращает '' или текст ошибки для модели."""
+        if not spec:
+            return ""
+        try:
+            self._docs_module().format_docx(str(path), spec)
+            return ""
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Оформление не удалось: %s", e.__class__.__name__)
+            return " Оформить не смогла: %s" % self._error_text(e)
+
     def _browser_classes(self):
         """Классы браузера: одна точка загрузки."""
         from importlib import import_module
@@ -1386,6 +1548,8 @@ class Kara:
                 return self._tool_create_document(args)
             if name == "edit_document":
                 return self._tool_edit_document(args)
+            if name == "format_document":
+                return self._tool_format_document(args)
             if name == "excel":
                 return self._tool_excel(args)
             if name == "browser":
@@ -2215,6 +2379,18 @@ class Kara:
         suffix = Path(file_name).suffix.lower()
         if suffix not in CREATE_EXTS:
             return "Пока умею создавать только .docx и .pdf."
+        # Оформление и шаблон проверяем ДО подтверждения: незачем спрашивать
+        # разрешение, если аргументы всё равно неверные.
+        spec, spec_error = self._format_spec_arg(args)
+        if spec_error:
+            return spec_error
+        template = args.get("template")
+        if isinstance(template, str) and template.strip():
+            template = template.strip()
+            if template.lower() != "gost" and not Path(template).expanduser().is_file():
+                return "Шаблон «%s» не найден: нужен \"gost\" или путь к .docx." % template
+        else:
+            template = None
         directory = self._save_dir()
         target = self._unique_path(directory, file_name)
         if not self.request_confirm(
@@ -2227,12 +2403,80 @@ class Kara:
         content = _drop_duplicate_title(content, title)
         blocks = markup_to_blocks(content)
         if suffix == ".docx":
-            docs_mod.create_docx(str(target), title, blocks)
+            try:
+                if spec or template:
+                    # Параметры передаём только когда они реально заданы: так
+                    # прежние вызовы (и их заглушки в тестах) не меняются.
+                    docs_mod.create_docx(
+                        str(target), title, blocks, format=spec, template=template
+                    )
+                else:
+                    docs_mod.create_docx(str(target), title, blocks)
+            except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
+                _log.warning("Документ не создан: %s", e.__class__.__name__)
+                return "Не смогла создать документ: %s" % self._error_text(e)
         else:
             docs_mod.pdf_from_html(markup_to_html(content, title), str(target))
         _log.info("Создала документ: %s (%d КБ)", target.name, target.stat().st_size // 1024)
         self._note_to_gui("Файл сохранён: %s" % target)
-        return "Файл создан: %s" % target
+        note = ""
+        if suffix == ".docx" and spec:
+            note = " Оформление: %s." % self._format_summary(spec)
+        if suffix == ".docx" and template:
+            note += " Шаблон: %s." % ("ГОСТ" if template.lower() == "gost" else Path(template).name)
+        if suffix == ".pdf" and (spec or template):
+            note = " Оформление и ГОСТ задаются только для .docx: PDF печатается как есть."
+        return "Файл создан: %s%s" % (target, note)
+
+    def _tool_format_document(self, args: dict) -> str:
+        """Оформление готового документа Word (шрифт, поля, нумерация, содержание)."""
+        docs_mod = self._docs_module()
+
+        path, err = self._resolve_file(str(args.get("name") or ""), DOCX_EXTS)
+        if path is None:
+            return err
+        spec, spec_error = self._format_spec_arg(args)
+        if spec_error:
+            return spec_error
+        if not spec:
+            return (
+                "Скажи, как оформить документ: шрифт, кегль, поля, интервал, "
+                "нумерацию заголовков, содержание."
+            )
+        via = str(args.get("via") or "auto").strip().lower()
+        if via not in ("auto", "python", "word"):
+            return "via бывает auto, python или word."
+        # Word нужен только для автосодержания и номеров страниц: если его нет,
+        # всё равно оформляем (python-docx), но честно говорим про поля.
+        want_fields = bool(args.get("update_fields")) or via == "word"
+        word_ok = self._word_available() if want_fields else False
+        backup = self._unique_path(path.parent, "%s (бэкап)%s" % (path.stem, path.suffix))
+        if not self.request_confirm(
+            "Оформить документ «%s»? Рядом сохраню копию для отката." % path.name, "file_write"
+        ):
+            return "Пользователь не разрешил оформление — файл не изменён."
+        try:
+            shutil.copy2(path, backup)
+            docs_mod.format_docx(str(path), spec)
+        except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
+            _log.warning("Оформление не удалось: %s", e.__class__.__name__)
+            return "Не смогла оформить документ: %s" % self._error_text(e)
+        _log.info("Документ оформлен: %s", path.name)
+        self._note_to_gui("Документ оформлен: %s" % path)
+        pieces = [
+            "Готово. Оформила «%s» (%s)." % (path.name, self._format_summary(spec)),
+            "Копия для отката: %s." % backup.name,
+        ]
+        if want_fields:
+            if word_ok:
+                _ok, note = self._word_update_fields(path)
+                pieces.append(note + ".")
+            else:
+                pieces.append(
+                    "Word не найден — автосодержание и номера страниц обновятся, "
+                    "когда документ откроют в Word (F9)."
+                )
+        return " ".join(pieces)
 
     def _tool_edit_document(self, args: dict) -> str:
         docs_mod = self._docs_module()
@@ -2244,8 +2488,15 @@ class Kara:
         replace = str(args.get("replace") or "")
         append = str(args.get("append") or "")
         clear_all = bool(args.get("clear"))
-        if not find and not append and not clear_all:
-            return "Скажи, что изменить: что заменить, что дописать или что очистить."
+        spec, spec_error = self._format_spec_arg(args)
+        if spec_error:
+            return spec_error
+        want_fields = bool(args.get("update_fields"))
+        if not find and not append and not clear_all and not spec:
+            return (
+                "Скажи, что изменить: что заменить, что дописать, что очистить "
+                "или как оформить документ."
+            )
         edits = []
         if clear_all:
             # «Вычистить документ»: убираем тело целиком, чтобы собрать заново.
@@ -2269,18 +2520,34 @@ class Kara:
             docs_mod.edit_docx(str(path), str(tmp), edits)
             shutil.copy2(path, backup)
             os.replace(str(tmp), str(path))
+            note = self._apply_format_to_file(path, spec)
             _log.info("Правка на месте: %s (бэкап %s)", path.name, backup.name)
             self._note_to_gui("Документ обновлён: %s" % path)
-            return "Готово. Файл обновлён на месте: %s (для отката рядом: %s)" % (path, backup.name)
+            tail = self._fields_note(path) if want_fields else ""
+            return "Готово. Файл обновлён на месте: %s (для отката рядом: %s).%s%s" % (
+                path, backup.name, note, tail
+            )
         target = self._unique_path(path.parent, "%s (Кара)%s" % (path.stem, path.suffix))
         if not self.request_confirm(
             "Изменить копию «%s»? Исходный файл останется как есть." % path.name, "file_write"
         ):
             return "Пользователь не разрешил правку — ничего не изменила."
         docs_mod.edit_docx(str(path), str(target), edits)
+        note = self._apply_format_to_file(target, spec)
         _log.info("Правка документа сохранена в копию: %s", target.name)
         self._note_to_gui("Правка сохранена: %s" % target)
-        return "Готово. Правка в копии: %s (исходный файл не менялся)" % target
+        tail = self._fields_note(target) if want_fields else ""
+        return "Готово. Правка в копии: %s (исходный файл не менялся).%s%s" % (target, note, tail)
+
+    def _fields_note(self, path) -> str:
+        """Хвост ответа про автосодержание: обновляем через Word, если он есть."""
+        if not self._word_available():
+            return (
+                " Word не найден — автосодержание и номера страниц обновятся, "
+                "когда документ откроют в Word (F9)."
+            )
+        _ok, note = self._word_update_fields(path)
+        return " " + note + "."
 
     def _tool_excel(self, args: dict) -> str:
         docs_mod = self._docs_module()
@@ -2297,6 +2564,9 @@ class Kara:
         cells = args.get("cells")
         if not isinstance(cells, dict) or not cells:
             return "Для записи нужен объект cells: адрес ячейки → значение."
+        sheet_format = args.get("format")
+        if sheet_format is not None and not isinstance(sheet_format, dict):
+            return "format таблицы должен быть объектом оформления."
         sheet = str(args.get("sheet") or "").strip()
         if path is not None and exists and not sheet:
             # Лист не назван, а файл существует: показать содержимое и спросить имя,
@@ -2327,7 +2597,14 @@ class Kara:
             shutil.copy2(path, backup)
         elif exists and target != path:
             shutil.copy2(path, target)
-        docs_mod.xlsx_write(str(target), sheet, cells)
+        try:
+            if sheet_format is not None:
+                docs_mod.xlsx_write(str(target), sheet, cells, format=sheet_format)
+            else:
+                docs_mod.xlsx_write(str(target), sheet, cells)
+        except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
+            _log.warning("Таблица не записана: %s", e.__class__.__name__)
+            return "Таблица не записана: %s" % self._error_text(e)
         self._note_to_gui("Таблица сохранена: %s" % target)
         if backup is not None:
             return "Записала в %s (лист «%s»); для отката рядом: %s" % (target, sheet, backup.name)

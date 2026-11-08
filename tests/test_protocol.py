@@ -65,7 +65,12 @@ class ProtocolContractTests(unittest.TestCase):
         # «type» есть и у блоков документа (markup_to_blocks): это структура для
         # core/docs.py, по мосту такие словари не ходят — держим их отдельно,
         # чтобы проверка не ловила их как неизвестные сообщения окну.
-        doc_blocks = {"heading", "paragraph", "list", "table"}
+        # page_break/image/toc добавлены в 1.8.0: разметка научилась разрыву
+        # страницы, картинке и автосодержанию.
+        doc_blocks = {
+            "heading", "paragraph", "list", "table",
+            "page_break", "image", "toc",
+        }
         allowed = CORE_TO_GUI | {"pong", "save_settings"} | doc_blocks
         self.assertEqual(sent - allowed, set())
         # save_settings по мосту не ходит: это внутренний вызов окна настроек

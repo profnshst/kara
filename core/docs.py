@@ -1342,7 +1342,7 @@ def docx_to_pdf(src: str, dst: str, browser=None, html_renderer=None,
 
 #: Что можно передать в format. Ключ -> объяснение (используется в ошибках).
 FORMAT_SPEC = {
-    "style": "имя стиля, который оформляем (по умолчанию Normal)",
+    "style": "имя стиля Word (по умолчанию Normal) или \"gost\" — оформить по ГОСТ",
     "font": "шрифт, например Times New Roman",
     "size": "кегль в pt (например 14)",
     "color": "цвет текста RRGGBB (auto — как в Word по умолчанию)",
@@ -1387,6 +1387,25 @@ ORIENTATION_ALIASES = {
 TEXT_STYLE_NAMES = ("Normal", "Title", "Heading 1", "Heading 2", "Heading 3")
 #: Глубина автонумерации заголовков по умолчанию.
 HEADING_NUMBERING_LEVELS = 3
+
+#: «Оформить по ГОСТ» одним словом: style="gost" разворачивается в этот набор.
+#: Явно переданные поля format перекрывают пресет.
+GOST_STYLE_ALIASES = frozenset({"gost", "гост"})
+GOST_PRESET = {
+    "font": "Times New Roman",
+    "size": 14.0,
+    "align": "justify",
+    "line_spacing": 1.5,
+    "first_line_indent": 1.25,
+    "spacing_before": 0.0,
+    "spacing_after": 0.0,
+    "margins": {"top": 3.0, "right": 1.5, "bottom": 2.0, "left": 2.0},
+    "page_size": "a4",
+    "orientation": "portrait",
+    "page_numbers": True,
+    "heading_numbering": True,
+    "chapter_page_break": True,
+}
 
 #: Значения border для ячеек Excel: стили линий openpyxl.
 XLSX_BORDER_STYLES = (
@@ -2074,12 +2093,33 @@ def _add_image(doc, block, index: int) -> None:
 # --- DOCX: применение формата ----------------------------------------------
 
 
+def _gost_preset(spec: dict):
+    """style="gost" → полный набор ГОСТ; явные поля format перекрывают пресет."""
+    style = str(spec.get("style") or "").strip().lower()
+    if style not in GOST_STYLE_ALIASES:
+        return None
+    merged = {key: value for key, value in GOST_PRESET.items()}
+    for key, value in spec.items():
+        if key in ("style", "margins"):
+            continue
+        merged[key] = value
+    if "margins" in spec:
+        margins = dict(GOST_PRESET["margins"])
+        margins.update(spec["margins"])
+        merged["margins"] = margins
+    merged["style"] = "Normal"
+    return merged
+
+
 def apply_docx_format(doc, spec):
     """Применяет оформление к объекту Document (шрифт, поля, нумерацию, TOC)."""
     api = _api()
     spec = normalize_format(spec)
     if not spec:
         return doc
+    preset = _gost_preset(spec)
+    if preset:
+        spec = preset
     style_name = spec.get("style", "Normal")
     style = _require_style(doc, style_name)
     text_styles = [style]

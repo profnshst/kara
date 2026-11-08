@@ -612,5 +612,82 @@ class EditOperationsTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(source.read_bytes(), before)
 
 
+class GostPresetTests(KaraTestCase, unittest.TestCase):
+    """style="gost" разворачивается в ГОСТ-набор (1.8.0).
+
+    Раньше «оформить по ГОСТ» для готового документа было недоступно: style
+    понимался только как имя стиля Word, и Кара получала «нет стиля 'gost'».
+    """
+
+    def make_doc(self):
+        doc = Document()
+        doc.add_paragraph("Просто текст")
+        doc.add_heading("Заголовок", level=1)
+        return doc
+
+    def test_style_gost_survives_normalization(self):
+        self.assertEqual(docs.normalize_format({"style": "gost"})["style"], "gost")
+
+    def test_preset_is_used_only_for_gost(self):
+        self.assertIsNone(docs._gost_preset({"style": "Normal"}))
+        self.assertIsNone(docs._gost_preset({}))
+
+    def test_preset_expands_to_gost_values(self):
+        preset = docs._gost_preset({"style": "gost"})
+        self.assertEqual(preset["style"], "Normal")
+        self.assertEqual(preset["font"], "Times New Roman")
+        self.assertEqual(preset["size"], 14.0)
+        self.assertEqual(preset["align"], "justify")
+        self.assertEqual(preset["line_spacing"], 1.5)
+        self.assertEqual(preset["first_line_indent"], 1.25)
+        self.assertEqual(preset["margins"],
+                         {"top": 3.0, "right": 1.5, "bottom": 2.0, "left": 2.0})
+        self.assertEqual(preset["page_size"], "a4")
+        self.assertTrue(preset["page_numbers"])
+        self.assertTrue(preset["heading_numbering"])
+        self.assertTrue(preset["chapter_page_break"])
+
+    def test_explicit_fields_override_preset(self):
+        preset = docs._gost_preset({"style": "gost", "font": "Georgia", "size": 12})
+        self.assertEqual(preset["font"], "Georgia")
+        self.assertEqual(preset["size"], 12)
+
+    def test_margins_merge_side_by_side(self):
+        preset = docs._gost_preset({"style": "gost", "margins": {"top": 2}})
+        self.assertEqual(preset["margins"],
+                         {"top": 2.0, "right": 1.5, "bottom": 2.0, "left": 2.0})
+
+    def test_russian_alias(self):
+        preset = docs._gost_preset({"style": "ГОСТ"})
+        self.assertEqual(preset["font"], "Times New Roman")
+
+    def test_apply_gost_to_existing_document(self):
+        doc = docs.apply_docx_format(self.make_doc(), {"style": "gost"})
+        normal = doc.styles["Normal"]
+        self.assertEqual(normal.font.name, "Times New Roman")
+        self.assertEqual(normal.font.size.pt, 14)
+        section = doc.sections[0]
+        self.assertAlmostEqual(section.top_margin.cm, 3.0, places=1)
+        self.assertAlmostEqual(section.right_margin.cm, 1.5, places=1)
+        self.assertAlmostEqual(section.bottom_margin.cm, 2.0, places=1)
+        self.assertAlmostEqual(section.left_margin.cm, 2.0, places=1)
+        self.assertAlmostEqual(section.page_width.cm, 21.0, places=1)
+        self.assertIn("numPr", doc.styles["Heading 1"].element.xml)
+        self.assertIn("PAGE", section.footer._element.xml)
+
+    def test_format_docx_in_place_with_gost(self):
+        path = Path(self.tmp) / "gost.docx"
+        docs.create_docx(str(path), "Документ", [{"type": "paragraph", "text": "Текст"}])
+        docs.format_docx(str(path), {"style": "gost"})
+        doc = Document(str(path))
+        self.assertEqual(doc.styles["Normal"].font.name, "Times New Roman")
+        self.assertAlmostEqual(doc.sections[0].top_margin.cm, 3.0, places=1)
+
+    def test_without_gost_no_gost_properties(self):
+        doc = docs.apply_docx_format(self.make_doc(), {"font": "Arial"})
+        self.assertEqual(doc.styles["Normal"].font.name, "Arial")
+        self.assertNotAlmostEqual(doc.sections[0].top_margin.cm, 3.0, places=1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -421,7 +421,112 @@ def speech_ready(text) -> tuple:
         return _template(body), details_text
 
     spoken = " ".join(" ".join(kept).split())
+    # Страховка от длинного ответа: вслух — короткая суть, полный текст — в окно.
+    # Стоит здесь, в единственной точке чистки ответа, поэтому «слышно» и
+    # «видно» не разъезжаются: что вырезали из речи, то и показали.
+    short, dropped = shorten_for_voice(spoken)
+    if dropped:
+        return short, details_text
     return spoken, (details_text if cut else "")
+
+
+# --- короткая суть для голоса ---------------------------------------------
+
+#: Сколько символов вслух — это ещё «суть». Ориентир из замера: 283 символа
+#: звучат примерно 20 секунд, значит 300 символов — верхняя граница того, что
+#: человек слушает, не теряя нить. Порог сам по себе ничего не режет: он задаёт
+#: бюджет при наборе предложений (см. shorten_for_voice).
+VOICE_MAX_CHARS = 300
+#: Больше трёх предложений в голос не уходит: промпт просит 1–3, а код
+#: подстраховывает на случай, если модель не послушалась.
+VOICE_MAX_SENTENCES = 3
+
+#: Сокращения: точка после них предложение НЕ заканчивает.
+_ABBREVIATIONS = frozenset(
+    (
+        "т.е.", "т.д.", "т.п.", "т.к.", "г.", "гг.", "ул.", "д.", "кв.", "им.",
+        "др.", "пр.", "см.", "рис.", "стр.", "руб.", "коп.", "млн.", "млрд.",
+        "тыс.", "напр.", "ок.", "св.", "н.э.", "в.", "вв.", "п.", "пп.", "т.ч.",
+    )
+)
+_SENTENCE_END_RE = re.compile(r"[.!?…]+(?=\s|$)")
+_WORD_BEFORE_RE = re.compile(r"([^\s]+)$")
+
+
+def _is_sentence_boundary(text: str, start: int, end: int) -> bool:
+    """Можно ли резать предложение после знаков text[start:end]."""
+    mark = text[start:end]
+    following = text[end:].lstrip()[:1]
+    if mark[-1] != ".":
+        # «!», «?», многоточие — обычный конец предложения.
+        return True
+    word = _WORD_BEFORE_RE.search(text[:start])
+    token = word.group(1) if word else ""
+    if token.lower() in _ABBREVIATIONS:
+        return False  # «т.е.», «г. Москва», «им. Гоголя»
+    if len(token) == 1 and token.isalpha():
+        return False  # инициалы: «А. С. Пушкин»
+    if token and token[-1:].isdigit() and following.isdigit():
+        return False  # число: «4.5»
+    if following and following.islower():
+        return False  # предложение продолжается: «и т.д. и т.п.»
+    return True
+
+
+def split_sentences(text) -> list:
+    """Делит текст на предложения, не разрывая числа, имена и сокращения.
+
+    Нужно и для короткой сути вслух, и для фразового синтеза: резать по границам
+    предложений, а не по абзацам и не по длине.
+    """
+    if not text:
+        return []
+    source = str(text)
+    sentences = []
+    start = 0
+    for match in _SENTENCE_END_RE.finditer(source):
+        if not _is_sentence_boundary(source, match.start(), match.end()):
+            continue
+        chunk = source[start:match.end()].strip()
+        if chunk:
+            sentences.append(chunk)
+        start = match.end()
+    tail = source[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def shorten_for_voice(text) -> tuple:
+    """(что произносить, вырезали ли что-то) — страховка от длинного ответа.
+
+    Ускорение не должно зависеть от послушания модели: если ответ всё-таки
+    длинный, вслух идёт только суть, а полный текст уходит в окно.
+
+    Короткий ответ не трогаем совсем — цельная фраза звучит лучше нарезанной.
+    Длинный режем по ГРАНИЦАМ предложений: набираем первые в пределах бюджета
+    VOICE_MAX_CHARS, но не больше VOICE_MAX_SENTENCES и всегда хотя бы одно.
+    Если границ нет вовсе (одно длинное предложение), произносим целиком: лучше
+    длинно, чем оборвать на середине.
+    """
+    if not text:
+        return text, False
+    source = str(text).strip()
+    sentences = split_sentences(source)
+    if len(source) <= VOICE_MAX_CHARS and len(sentences) <= VOICE_MAX_SENTENCES:
+        return text, False
+
+    chosen = []
+    total = 0
+    for sentence in sentences[:VOICE_MAX_SENTENCES]:
+        if chosen and total + len(sentence) + 1 > VOICE_MAX_CHARS:
+            break
+        chosen.append(sentence)
+        total += len(sentence) + 1
+    short = " ".join(chosen).strip()
+    if not short or short == source:
+        return text, False
+    return short, True
 
 
 # --- замер скорости голосового хода ---------------------------------------

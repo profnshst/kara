@@ -567,28 +567,23 @@ class Llm:
             return "Готово: %s" % spoken
         return "Готово."
 
-    #: Модель иногда присылает разметку вызова инструмента ПРЯМО В ТЕКСТ ответа
-    #: («<|DSML|invoke name="browser">…»). Пользователю это показывать нельзя: это не
-    #: ответ, а сломанный вызов. Живая проверка 04.11.2026: Кара «ответила» ровно
-    #: такой разметкой, и письмо агента осталось без ответа.
-    TOOL_MARKUP_RE = re.compile(
-        r"<\|?\s*/?\s*DSML|</?DSML|<\s*/?\s*(?:invoke|parameter|function_calls)\b|antml:",
-        re.IGNORECASE,
-    )
+    #: Разметку вызова инструмента модель иногда присылает ПРЯМО В ТЕКСТ ответа
+    #: («<|DSML|invoke name="browser">…»). Пользователю это показывать нельзя: это
+    #: не ответ, а сломанный вызов (живая проверка 04.11.2026: Кара «ответила»
+    #: ровно такой разметкой, и письмо агента осталось без ответа).
+    #:
+    #: Шаблон и снятие разметки держим в ОДНОМ месте — core/speech.py. Там он уже
+    #: знает и ASCII-разделители, и полноширинные «｜» (U+FF5C) с «▁» (U+2581):
+    #: 09.11.2026 разметка пришла именно в такой форме и ушла в голос, потому что
+    #: здешняя копия шаблона пускала после «<» только ASCII-черту.
 
     def looks_like_tool_markup(self, text: str) -> bool:
         """Похож ли текст ответа на разметку вызова инструмента."""
-        return bool(text) and bool(self.TOOL_MARKUP_RE.search(text))
+        return bool(text) and speech.has_tool_markup(text)
 
     def strip_tool_markup(self, text: str) -> str:
         """Убирает разметку вызова из текста, оставляя обычные слова."""
-        if not text:
-            return ""
-        cleaned = self.TOOL_MARKUP_RE.sub(" ", text)
-        cleaned = re.sub(
-            r"</?(?:invoke|parameter|function_calls)[^>]*>", " ", cleaned, flags=re.I
-        )
-        return re.sub(r"\s{2,}", " ", cleaned).strip()
+        return speech.strip_tool_markup(text)
 
     def _request_message(self, item: dict) -> dict:
         """Сообщение для запроса: метка времени у реплик пользователя.

@@ -418,13 +418,19 @@ def startup_maintenance() -> None:
 URL_IN_TEXT_RE = speech.URL_RE
 
 
-async def send_talking(bridge, spoken: str, words: list, append: bool) -> None:
+async def send_talking(bridge, spoken: str, words: list, append: bool,
+                       at: float = None) -> None:
     """Отправляет окну состояние речи и слова для липсинка.
 
     ``append`` — дописать слова к уже идущей речи, не перезапуская её: окно в
     этом случае не трогает точку отсчёта и курсор слова, только дополняет список
     (контракт с preview.gd, версия 1.7.22). Первое сообщение и файловый путь идут
     без флага — прежнее поведение «заменить и заякорить».
+
+    ``at`` — что слышно в колонках СЕЙЧАС, в секундах от начала фразы (может быть
+    отрицательным: звук ещё в пути к устройству). Окно выравнивает по нему часы
+    речи, поэтому губы не уходят вперёд на задержку буфера (жалоба владельца
+    09.11.2026). Без метки окно работает как раньше — якорит по приходу сообщения.
 
     Функция модульная, а не метод: её зовёт speak(), который в проверках
     вызывается и на лёгкой заглушке Кары (там своих методов нет), а всё, что
@@ -433,7 +439,16 @@ async def send_talking(bridge, spoken: str, words: list, append: bool) -> None:
     payload = {"type": "state", "state": "talking", "text": spoken, "words": words}
     if append:
         payload["append"] = True
+    if at is not None:
+        payload["at"] = round(float(at), 3)
     await bridge.send(payload)
+
+
+def audio_position(player) -> float:
+    """Что реально слышно: отдано в поток минус задержка буфера устройства."""
+    played = float(getattr(player, "played_seconds", 0.0) or 0.0)
+    latency = float(getattr(player, "latency", 0.0) or 0.0)
+    return played - latency
 
 
 def speech_text(text: str) -> str:
@@ -1129,10 +1144,16 @@ class Kara:
                 words = self._stream_words()
                 if not sent_state:
                     sent_state = True
-                    # Первое сообщение: окно якорит речь на первом звуке.
+                    # Первое сообщение: окно якорит речь на первом звуке. Метка
+                    # «at» говорит, что слышно СЕЙЧАС: звук ещё идёт к колонкам,
+                    # поэтому она обычно отрицательная — окно честно ждёт начала
+                    # и не двигает губы вперёд (жалоба 09.11.2026).
                     sent_words = len(words)
                     last_send_audio = fed_seconds
-                    await send_talking(self.bridge, spoken, words, append=False)
+                    await send_talking(
+                        self.bridge, spoken, words, append=False,
+                        at=audio_position(player),
+                    )
                 else:
                     new_words = len(words) - sent_words
                     due = new_words >= STREAM_WORDS_PER_MESSAGE or (
@@ -1142,13 +1163,17 @@ class Kara:
                         sent_words = len(words)
                         last_send_audio = fed_seconds
                         await send_talking(
-                            self.bridge, spoken, words[sent_words - new_words :], append=True
+                            self.bridge, spoken, words[sent_words - new_words :],
+                            append=True, at=audio_position(player),
                         )
                 player.feed(pcm, rate)
             # Поток кончился: остаток слов — одной порцией.
             words = self._stream_words()
             if sent_state and len(words) > sent_words:
-                await send_talking(self.bridge, spoken, words[sent_words:], append=True)
+                await send_talking(
+                    self.bridge, spoken, words[sent_words:], append=True,
+                    at=audio_position(player),
+                )
         except Exception as e:  # noqa: BLE001 — звук не важнее ответа
             _log.warning("Потоковая озвучка не удалась: %s", e.__class__.__name__)
         finally:

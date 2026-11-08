@@ -97,20 +97,105 @@ _JSON_INLINE_RE = re.compile(r"[\{\[][^\{\}\[\]]*\"[^\"\n]{1,40}\"\s*:")
 #: теги «<tool_calls>» не ловились вовсе. Здесь шаблон съедает тег ЦЕЛИКОМ,
 #: до «>», иначе в тексте остался бы мусор вида «="read_file">».
 _TOOL_TAG_RE = re.compile(
-    r"<\|?\s*/?\s*(?:tool_calls?|function_calls?|tool_use|tool_result|"
-    r"invoke\w*|parameter\w*|dsml\w*)[^>]{0,300}>?"
+    r"<[|｜▁\s]*/?[|｜▁\s]*"
+    r"(?:tool[▁_]?calls?|function[▁_]?calls?|tool[▁_]?use|tool[▁_]?result|"
+    r"tool[▁_]?name|tool[▁_]?input|invoke\w*|parameter\w*|dsml\w*)[^>]{0,300}>?"
     r"|antml\s*:[a-z_]{0,40}(?:\s+[a-z_]{1,30}\s*=\s*[\"'][^\"']{0,80}[\"'])*",
     re.IGNORECASE,
 )
 #: Имя инструмента внутри такой разметки — только для предупреждения в журнале.
+#: Разделители те же, что в шаблоне выше: «｜» (U+FF5C) и «▁» (U+2581) вместо
+#: ASCII «|» и «_» — иначе имя из полноширинной формы не находилось.
 _TOOL_NAME_RE = re.compile(
-    r"(?:invoke|tool|function)_?name\s*=\s*[\"']([^\"'\s>]{1,60})[\"']",
+    r"(?:invoke|tool|function)[\s▁_|｜]*name\s*=\s*[\"']([^\"'\s>]{1,60})[\"']",
     re.IGNORECASE,
 )
+#: Буквы кириллицы: настоящий ответ Кары всегда по-русски, а «хвост» из одной
+#: разметки — латиница («text» — значение параметра). Нужна, чтобы ответ из
+#: одной разметки превращался в короткую фразу, а не в «text» вслух.
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 
 #: Имя инструмента, оставшееся от вырезанной разметки: «read_file», «list_dir».
 #: Одиночный токен со подчёркиванием — это не фраза, а имя функции.
 _TOOL_NAME_ONLY_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+
+# --- техника ВНУТРИ человеческой фразы (страница с кодом) -------------------
+# Живая жалоба владельца 09.11.2026: «опять читает код с сайта». Правила ниже
+# проверяли только «вся строка — это код?», а со страницы код приходит инлайн:
+# «Нажмите кнопку с onclick="openMenu()"», «Запрос GET /api/v1/users», CSS в одну
+# строку, теги вокруг обычного слова. Такое не образует листинг и уходило в
+# голос целиком. Поэтому технические фрагменты вырезаем ИЗ предложения, а
+# человеческие слова вокруг оставляем.
+
+#: HTML/XML-теги: «<h2>», «</div>», «<button type="button">».
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^<>\n]{0,200}>")
+#: ОБОРВАННЫЙ тег: страница читается первыми 600 КБ, и последний тег может
+#: прийти без «>» — «<div class="serp-item" data-cid="124». Именно такой обрывок
+#: владелец услышал голосом 09.11.2026 («<DCML=»).
+_BROKEN_TAG_RE = re.compile(r"</?[A-Za-z][\w:-]{0,40}")
+#: Оборванное значение атрибута: «data-cid="124» без закрывающей кавычки.
+_BROKEN_ATTR_RE = re.compile(r"\b[\w:-]{1,40}\s*=\s*(?:\"[^\"\n]*$|'[^'\n]*$)")
+#: Атрибуты разметки: onclick="…", class='…', data-id=42, href=/page.
+_ATTR_VALUE_RE = re.compile(
+    r"\b(?:on[a-z]{2,20}|class|className|id|style|href|src|alt|title|type|name|"
+    r"value|aria-[\w-]{1,20}|data-[\w-]{1,20})\s*=\s*"
+    r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[^\s\"'<>]{1,80})"
+)
+#: Фрагмент в фигурных скобках вместе с селектором: «body { margin: 0; }».
+_BRACE_FRAGMENT_RE = re.compile(r"(?:[A-Za-z_#.][\w#.\-]{0,40}\s*)?\{[^{}\n]{0,200}\}")
+#: Присваивание в коде: style.display = "none";, total = 0.
+_ASSIGNMENT_RE = re.compile(
+    r"\b[A-Za-z_$][\w$.]{0,60}\s*=\s*(?:\"[^\"\n]{0,80}\"|'[^'\n]{0,80}'|[\w.$]{1,60});?"
+)
+#: Вызов функции (скобка вплотную): openMenu(), res.json([]), getElementById("m").
+_INLINE_CALL_RE = re.compile(r"[A-Za-z_$][\w$.]{1,60}\((?:[^()\n]{0,120})\)")
+#: HTTP-метод с адресом: «GET /api/v1/users».
+_HTTP_CALL_RE = re.compile(r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/\S*")
+#: Путь в адресе: «/api/v1/users» (в русской речи косой черты почти нет, а в
+#: дробях «1/2» перед чертой стоит цифра — их правило не трогает).
+_URL_PATH_RE = re.compile(r"(?<![\w.,])/[A-Za-z][\w./-]{1,80}")
+#: Команда оболочки: «npm install», «pip install requests», «git status».
+_SHELL_CALL_RE = re.compile(
+    r"\b(?:npm|npx|yarn|pnpm|pip3?|python3?|git|curl|wget|docker|kubectl|apt|brew|"
+    r"choco|powershell)\s+[a-z][\w./-]{1,60}(?:\s+[a-z][\w./-]{1,60})*"
+)
+#: Есть ли в строке хоть одна буква или цифра: строка из одних знаков — это
+#: разметка или пунктуация кода, а не фраза.
+_WORD_CHAR_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]")
+
+
+def strip_inline_code(text: str) -> str:
+    """Вырезает технические фрагменты ИЗ предложения, оставляя человеческие слова.
+
+    «Нажмите на кнопку с атрибутом onclick="openMenu()" и выберите пункт» →
+    «Нажмите на кнопку с атрибутом и выберите пункт». Так страница с кодом
+    перестаёт читаться вслух, но смысл фразы сохраняется.
+    """
+    if not text:
+        return text
+    cleaned = text
+    # Оборванные обрывки убираем в цикле: после снятия одного может обнажиться
+    # другой («<div class=")" → «<div» → «»). Дешёвый цикл, зато без дыр.
+    while True:
+        before = cleaned
+        for pattern in (
+            _HTML_TAG_RE,
+            _BROKEN_TAG_RE,
+            _BROKEN_ATTR_RE,
+            _ATTR_VALUE_RE,
+            _BRACE_FRAGMENT_RE,
+            _INLINE_CALL_RE,
+            _ASSIGNMENT_RE,
+            _HTTP_CALL_RE,
+            _URL_PATH_RE,
+            _SHELL_CALL_RE,
+        ):
+            cleaned = pattern.sub(" ", cleaned)
+        if cleaned == before:
+            break
+    if cleaned == text:
+        return text
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 #: Признаки настоящего сбоя. Одиночное русское «ошибка» сюда НЕ входит: оно
 #: встречается и в нейтральном тексте сообщения («общая ошибка команды»), а
@@ -160,6 +245,8 @@ def _line_is_technical(line: str) -> bool:
     stripped = line.strip()
     if not stripped:
         return False
+    if not _WORD_CHAR_RE.search(stripped):
+        return True  # одни знаки — разметка или пунктуация кода, а не фраза
     if len(line) - len(line.lstrip()) >= 4:
         return True  # отступ — это вывод программы, а не фраза
     if "|" in stripped:
@@ -394,16 +481,24 @@ def speech_ready(text) -> tuple:
     # Блок кода вырезаем целиком — и закрытый, и оборванный (модель часто не
     # дописывает закрывающие кавычки). Оборванный иначе утёк бы в речь.
     without_fences, fences = _FENCE_RE.subn(" ", body)
-    lines = without_fences.splitlines()
-    flags = _classify(lines)
+    raw_lines = without_fences.splitlines()
+    # Технику вырезаем ИЗ строки, а не только отбрасываем целиком технические
+    # строки: со страницы код приходит инлайн, внутри обычных предложений.
+    # Решаем по ИСХОДНОЙ строке (как раньше), а чистим только те, что остаются
+    # в речи: иначе строка, которую старые правила справедливо выбрасывали
+    # целиком (например, «Напоминание: {"task": …}»), превратилась бы в обрывок
+    # «Напоминание:».
+    lines = [strip_inline_code(line) for line in raw_lines]
+    inline_cut = lines != raw_lines
+    flags = _classify(raw_lines)
     # Дампом считаем только текст, который ЦЕЛИКОМ является данными (JSON, INI,
     # файл настроек). Просто «много технических строк» — не повод выбросить
     # человеческую фразу рядом с ними: её пользователь как раз и должен услышать.
     dump = _whole_text_is_structured(body)
 
     kept = []
-    cut = fences > 0 or markup_hits > 0
-    for index, line in enumerate(lines):
+    cut = fences > 0 or markup_hits > 0 or inline_cut
+    for index, line in enumerate(raw_lines):
         if not line.strip():
             continue
         if _is_human_line(line):
@@ -412,7 +507,13 @@ def speech_ready(text) -> tuple:
         if dump or flags[index]:
             cut = True
             continue
-        kept.append(line.strip())
+        cleaned = lines[index].strip()
+        if not cleaned or not _WORD_CHAR_RE.search(cleaned):
+            # После вырезания техники не осталось человеческих слов — говорим
+            # шаблон, а не обрывок вроде «В стилях укажите».
+            cut = True
+            continue
+        kept.append(cleaned)
 
     # В окно уходит текст без разметки; если от неё ничего не осталось — пусто.
     details_text = strip_tool_markup(original) if markup_hits else original
@@ -421,6 +522,12 @@ def speech_ready(text) -> tuple:
         return _template(body), details_text
 
     spoken = " ".join(" ".join(kept).split())
+    # Ответ, состоящий ТОЛЬКО из разметки вызова: после её снятия остаются
+    # короткие латинские обрывки — значения параметров («text»). Настоящий ответ
+    # Кары всегда по-русски, поэтому такой остаток — не ответ, а сломанный
+    # вызов; говорим короткую фразу, а не «text» вслух (жалоба 09.11.2026).
+    if markup_hits and not _CYRILLIC_RE.search(spoken):
+        return _template(body), details_text
     # Вслух идёт ТОТ ЖЕ ответ, что показан в окне: «тихих» ответов нет. Режем
     # только мусор (технический вывод, разметку) — он и в окно уходит отдельно.
     return spoken, (details_text if cut else "")

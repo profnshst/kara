@@ -129,6 +129,10 @@ class StreamPlayer:
         self._stopped = False
         #: Сколько секунд реально ушло в устройство (для дополнения файлом).
         self.played_seconds = 0.0
+        #: Задержка устройства: сколько звука ещё «в пути» к колонкам. Нужна
+        #: липсинку: окно двигает губы по тому, что СЛЫШНО, а не по тому, что
+        #: отдано в поток (жалоба владельца 09.11.2026 — губы уходили вперёд).
+        self.latency = 0.0
         #: Ушёл ли в устройство хотя бы один блок.
         self.wrote_any = False
         #: Исключение рабочего потока (если было) — наружу не бросаем.
@@ -176,6 +180,13 @@ class StreamPlayer:
             _playing.set()
             with AUDIO_LOCK:
                 stream, rate, need_resample = _open_stream(samplerate, 1)
+            try:
+                # Задержка буфера устройства: её вычитаем при расчёте метки
+                # липсинка («что сейчас слышно»). Если драйвер не сообщает —
+                # считаем нулевой и работаем как раньше.
+                self.latency = float(getattr(stream, "latency", 0.0) or 0.0)
+            except Exception:
+                self.latency = 0.0
             block = max(256, int(rate * BLOCK_SECONDS))
             first = True
             while True:

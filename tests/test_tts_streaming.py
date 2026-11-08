@@ -428,10 +428,10 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         self.stub_tts(kara, word_batches=(3, 3, 3))
         original = main_mod.send_talking
 
-        async def only_first(bridge, spoken, words, append):
+        async def only_first(bridge, spoken, words, append, at=None):
             if append:
                 return
-            await original(bridge, spoken, words, append)
+            await original(bridge, spoken, words, append, at=at)
 
         with mock.patch.object(main_mod, "send_talking", only_first):
             await self.speak_stream(kara)

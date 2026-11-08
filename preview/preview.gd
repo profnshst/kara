@@ -30,6 +30,11 @@ const CONFIRM_UI_TIMEOUT := 65.0
 const BRIDGE_TIMEOUT_S := 25.0
 const SLEEP_POLL_S := 0.25
 const QUIT_CONFIRM_MS := 3000
+#: Как часто страховочно проверять, что окно всё ещё в верхней полосе Z-порядка.
+const TOPMOST_CHECK_S := 2.0
+#: С какого расхождения часы речи выравниваются по метке ядра «at» (порции
+#: досылки слов): ниже порога — это дрожь моста, а не уход липсинка.
+const LIPSYNC_RESYNC_S := 0.12
 #: Быстрый двойной Esc — аварийный стоп (глушит выполнение инструментов, не выход).
 const STOP_CONFIRM_MS := 600
 const BACKOFF_STEPS: Array[float] = [1.0, 2.0, 4.0, 8.0, 30.0]
@@ -160,6 +165,10 @@ var visibility_state := ""
 # Тестовый шов: оконная сцена подменяет отправку, чтобы видеть сообщения.
 # В обычной работе пусто → сообщение уходит в сокет.
 var visibility_send_callable := Callable()
+#: Сколько раз окно возвращали в верхнюю полосу Z-порядка (для проверок и лога).
+var topmost_reasserts := 0
+#: Пауза до следующей страховочной проверки «поверх всех», с.
+var topmost_wait := TOPMOST_CHECK_S
 var fade_seconds := 1.0
 var autohide_delay := 4.0
 var autohide_wait := -1.0
@@ -203,6 +212,10 @@ var speech_t0 := 0
 var speech_total := 0.0
 var speech_active := false
 var word_cur := 0
+#: Сколько раз часы речи выравнивали по метке ядра «at» (проверки и диагностика).
+var lipsync_resyncs := 0
+#: Последний сдвиг часов речи, с (плюс — губы были впереди звука).
+var lipsync_shift_s := 0.0
 var model_index := 2
 var cam_min := 1.0
 var cam_max := 5.5
@@ -411,6 +424,15 @@ func _process(delta: float) -> void:
 			_report_visibility()
 		else:
 			_undo_stray_minimize()
+	# Страховка «поверх всех»: Windows умеет вынести окно из верхней полосы
+	# Z-порядка, оставив бит WS_EX_TOPMOST в exstyle (Win+D, смена формы окна,
+	# чужие окна поверх). Раз в TOPMOST_CHECK_S подтверждаем флаг, пока Кара
+	# должна быть видна.
+	topmost_wait -= delta
+	if topmost_wait <= 0.0:
+		topmost_wait = TOPMOST_CHECK_S
+		if _want_shown():
+			_ensure_on_top()
 	if win_alpha <= 0.001:
 		# «Спящий» режим: окно скрыто. Анимации и лицо не считаем, но мост
 		# всё равно опрашиваем редко — иначе напоминания от ядра не дойдут.
@@ -674,6 +696,26 @@ func _window_shown_now() -> bool:
 func _want_shown() -> bool:
 	return win_visible or pinned or drag_mode
 
+func _ensure_on_top(force: bool = false) -> void:
+	# Жалоба владельца 09.11: «Кара прячется за окна». Windows умеет оставить
+	# окну стиль WS_EX_TOPMOST (в exstyle бит 0x8 стоит), но ВЫНЕСТИ его из
+	# верхней полосы Z-порядка — после показа/скрытия, смены формы окна
+	# (SetWindowRgn у passthrough), перерисовки со сдвигом и Win+D. Тогда окно
+	# визуально уходит под чужие окна, хотя флаг «поверх всех» установлен.
+	# Вернуть его наверх может только новый SetWindowPos(HWND_TOPMOST), а в Godot
+	# это повторная установка флага ALWAYS_ON_TOP: у Window её set_flag глушит
+	# повторы («значение не изменилось»), поэтому идём в DisplayServer напрямую —
+	# там вызова нет раннего возврата, и каждый вызов переставляет окно наверх.
+	if not force and chat_win != null and chat_win.visible and DisplayServer.window_is_focused(chat_win.get_window_id()):
+		# Повторный SetWindowPos у Godot идёт без SWP_NOACTIVATE (в исходнике
+		# движка флаг добавляется только для NO_FOCUS/POPUP-окон): пока владелец
+		# печатает в окне чата, отбирать у него фокус нельзя — отложим до
+		# следующей проверки.
+		return
+	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_ALWAYS_ON_TOP, true)
+	topmost_reasserts += 1
+	topmost_wait = TOPMOST_CHECK_S
+
 func _restore_os_window() -> void:
 	# Главное окно Godot нельзя ни спрятать, ни показать средствами Window
 	# («Can't change visibility of main window» — окно без родителя; в
@@ -683,6 +725,9 @@ func _restore_os_window() -> void:
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
 		passthrough_dirty = true
 		_schedule_content_measure()
+	# Разворачивание — это ShowWindow со своей сменой Z-порядка: без свежего
+	# SetWindowPos окно может остаться вне верхней полосы.
+	_ensure_on_top(true)
 
 func _undo_stray_minimize() -> void:
 	# Пока Кара скрыта, сворачивание (Win+D, кнопка в панели задач) не должно
@@ -824,6 +869,8 @@ func _force_repaint() -> void:
 	var pos := DisplayServer.window_get_position()
 	DisplayServer.window_set_position(pos + Vector2i(1, 0))
 	DisplayServer.window_set_position(pos)
+	# Передвижение окна — ещё один повод потерять верхнюю полосу Z-порядка.
+	_ensure_on_top()
 
 
 func _schedule_content_measure(invalidate: bool = false) -> void:
@@ -1142,6 +1189,43 @@ func _letter_viseme(ch: String) -> int:
 	if LETTER_VISEME.has(ch):
 		return int(LETTER_VISEME[ch])
 	return 0
+
+func _word_index_at(pos: float) -> int:
+	# Номер слова, которое звучит в позиции pos (список отсортирован по t).
+	if speech_words.is_empty():
+		return 0
+	var idx := 0
+	for i in speech_words.size():
+		if float(speech_words[i]["t"]) <= pos:
+			idx = i
+	return idx
+
+func _sync_speech_clock(at: float, snap: bool) -> void:
+	# Часы речи должны идти по РЕАЛЬНОМУ звуку. Ядро может сообщить положение в
+	# аудио («at», секунды от начала фразы) на момент отправки сообщения; поле
+	# необязательное, без него поведение прежнее.
+	#
+	# Почему это нужно: окно якорило речь на момент ПРИХОДА сообщения, а звук
+	# начинается позже — рабочий поток PortAudio открывает поток, пишет первый
+	# блок (0,1 с) и только потом звук доходит до колонок через буфер устройства.
+	# Живой замер на этой машине: открытие+старт 0,012 с, первая запись блока
+	# 0,127 с, буфер PortAudio 0,182 с — итого губы уходили вперёд на ~0,3 с на
+	# ВСЕЙ фразе (жалоба владельца «мимика не совпадает с озвучкой»).
+	#
+	# snap = true (первое сообщение фразы): ставим часы ровно по метке.
+	# snap = false (порция досылки слов): правим только заметный уход — иначе
+	# дрожь моста двигала бы губы на каждом сообщении.
+	var now := Time.get_ticks_usec()
+	var current := float(now - speech_t0) / 1000000.0
+	var delta := at - current
+	if not snap and absf(delta) < LIPSYNC_RESYNC_S:
+		return
+	speech_t0 = now - int(at * 1000000.0)
+	# Курсор подтягиваем к новому положению: при сдвиге назад он иначе остался бы
+	# на слове, до которого звук ещё не дошёл.
+	word_cur = _word_index_at(at)
+	lipsync_shift_s = delta
+	lipsync_resyncs += 1
 
 func _animate_mouth(delta: float) -> void:
 	if face_mesh == null or viseme_shapes.is_empty():
@@ -1540,15 +1624,22 @@ func _poll_bridge(delta: float) -> void:
 			if msg is Dictionary and not ((msg as Dictionary).get("type", "") is String):
 				(msg as Dictionary)["type"] = str((msg as Dictionary).get("type", ""))
 			if msg is Dictionary and msg.get("type") == "state":
-				var st := str((msg as Dictionary).get("state", "idle"))
+				var dict := msg as Dictionary
+				var st := str(dict.get("state", "idle"))
+				# append: true — «дополни текущую речь»: при потоковом голосе ядро
+				# досылает слова порциями, и перезапускать речь нельзя.
+				# Без поля или false — прежний путь: заменить и заякорить заново.
+				var append := bool(dict.get("append", false))
 				_apply_state(st)
-				var raw: Variant = (msg as Dictionary).get("words")
+				var raw: Variant = dict.get("words")
 				if st == "talking" and raw is Array and (raw as Array).size() > 0:
-					# append: true — «дополни текущую речь»: при потоковом голосе
-					# ядро досылает слова порциями, и перезапускать речь нельзя.
-					# Без поля или false — прежний путь: заменить и заякорить заново.
-					var append := bool((msg as Dictionary).get("append", false))
 					_arm_speech(raw as Array, append)
+				# «at» — положение в аудио (секунды от начала фразы) на момент
+				# отправки сообщения; необязательное поле. Может быть отрицательным:
+				# звук ещё не начался, и окно честно ждёт (губы не двигаются).
+				# Без поля часы речи ставятся по-прежнему — от прихода сообщения.
+				if st == "talking" and dict.has("at"):
+					_sync_speech_clock(float(dict.get("at", 0.0)), not append)
 			elif msg is Dictionary and msg.get("type") == "command":
 				_handle_command(msg as Dictionary)
 			elif msg is Dictionary and msg.get("type") == "settings":

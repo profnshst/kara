@@ -317,7 +317,10 @@ class MarkupNegativeControlTests(KaraTestCase, unittest.TestCase):
     NEVER = re.compile(r"(?!x)x")
 
     def test_without_rule_markup_would_be_spoken(self):
-        with mock.patch.object(speech, "_TOOL_TAG_RE", self.NEVER):
+        # Защиты теперь два слоя: правило разметки вызова И вырезание инлайновой
+        # разметки (теги). «Снять защиту» = снять оба, иначе проверка пустая.
+        with mock.patch.object(speech, "_TOOL_TAG_RE", self.NEVER), \
+                mock.patch.object(speech, "strip_inline_code", lambda text: text):
             spoken, _details = speech.speech_ready(OWNER_TOOL_MARKUP)
 
         self.assertIn("<tool_calls", spoken, "негативная проверка не сработала")

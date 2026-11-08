@@ -521,9 +521,12 @@ class TechnicalNegativeControlTests(KaraTestCase, unittest.TestCase):
     """Негативный контроль: без технического фильтра мусор читается вслух."""
 
     def test_without_technical_filter_dump_is_spoken(self):
+        # Технику теперь режут два слоя: классификатор строк И вырезание
+        # инлайнового кода/разметки. Негативный контроль снимает оба.
         with mock.patch.object(speech, "_line_is_technical", lambda line: False), \
                 mock.patch.object(speech, "_whole_text_is_structured", lambda text: False), \
-                mock.patch.object(speech, "_listing_indexes", lambda lines: set()):
+                mock.patch.object(speech, "_listing_indexes", lambda lines: set()), \
+                mock.patch.object(speech, "strip_inline_code", lambda text: text):
             spoken, details = speech.speech_ready(TECH_DUMP)
 
         self.assertFalse(speech.looks_like_template(spoken), "негативная проверка не сработала")

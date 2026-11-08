@@ -27,6 +27,7 @@
 
 import json
 import re
+import time
 
 #: Готовые короткие фразы вместо технического вывода.
 TEMPLATE_GENERIC = "Готово. Подробности в окне."
@@ -421,3 +422,128 @@ def speech_ready(text) -> tuple:
 
     spoken = " ".join(" ".join(kept).split())
     return spoken, (details_text if cut else "")
+
+
+# --- замер скорости голосового хода ---------------------------------------
+
+#: Этапы хода: (ключ, подпись для лога, от какого этапа считать время).
+#: Порядок — как идёт ход. В строку попадают только случившиеся этапы: ход мог
+#: прерваться (barge-in, «Стоп!», ошибка), и это не должно ломать замер.
+TURN_STAGES = (
+    ("record_end", "запись", None),
+    ("stt_done", "STT", "record_end"),
+    ("llm_start", "запрос", "stt_done"),
+    ("llm_first", "первый кусок", "llm_start"),
+    ("llm_done", "полный текст", "llm_first"),
+    ("synth_start", "синтез", "llm_done"),
+    ("first_audio", "первый звук", "synth_start"),
+    ("play_done", "воспроизведение", "first_audio"),
+)
+
+#: Ключи этапов — для проверки опечаток в вызывающем коде.
+STAGE_KEYS = tuple(key for key, _title, _after in TURN_STAGES)
+
+#: Подпись строки замера: одна строка на ход, её удобно искать в журнале.
+LATENCY_PREFIX = "Замер хода"
+
+
+class TurnTimer:
+    """Метки этапов одного голосового хода и одна строка в журнал.
+
+    Зачем: спор «что тормозит — модель или голос» решается цифрами, а не
+    догадками. Вызывающий код ставит метки по ходу (:data:`TURN_STAGES`), а
+    строку собирает этот класс — формат один на все ходы, поэтому замеры
+    сравнимы между собой.
+
+    Часы подменяются (``clock=``), поэтому и метки, и формат проверяются тестами
+    без реального ожидания. Замер ничего не ломает: неизвестный этап
+    игнорируется, а недостающие просто не попадают в строку.
+    """
+
+    def __init__(self, clock=None, label: str = "голос"):
+        self._clock = clock if clock is not None else time.monotonic
+        self._label = label
+        self._start = None
+        self._marks = {}
+        #: Сколько символов ушло в синтез — чтобы понимать длительность речи.
+        self.chars = 0
+
+    def start(self, label: str = "") -> "TurnTimer":
+        """Начало хода: точка отсчёта (конец записи)."""
+        if label:
+            self._label = label
+        self._start = self._clock()
+        self._marks = {"record_end": self._start}
+        self.chars = 0
+        return self
+
+    def mark(self, stage: str) -> float:
+        """Ставит метку этапа и возвращает момент по часам замера."""
+        if self._start is None:
+            self.start()
+        now = self._clock()
+        if stage in STAGE_KEYS:
+            self._marks[stage] = now
+        return now
+
+    def at(self, stage: str):
+        """Момент этапа или None, если его не было."""
+        return self._marks.get(stage)
+
+    def _delta(self, first: str, second: str):
+        start = self._marks.get(first)
+        stop = self._marks.get(second)
+        if start is None or stop is None:
+            return None
+        return stop - start
+
+    def _last(self):
+        if not self._marks:
+            return None
+        return max(self._marks.values())
+
+    def line(self) -> str:
+        """Одна строка замера: «Замер хода [голос]: STT 0.42 с | модель …»."""
+        parts = []
+        stt = self._delta("record_end", "stt_done")
+        if stt is not None:
+            parts.append("STT %.2f с" % stt)
+
+        model = self._delta("llm_start", "llm_done")
+        if model is not None:
+            first = self._delta("llm_start", "llm_first")
+            if first is not None and abs(first - model) > 0.005:
+                parts.append("модель %.2f с (первый кусок %.2f с)" % (model, first))
+            else:
+                # Клиент модели пока не отдаёт текст по кускам: первый кусок и
+                # полный текст приходят одновременно, отдельная цифра не врёт,
+                # но и не добавляет смысла.
+                parts.append("модель %.2f с" % model)
+
+        synth = self._delta("synth_start", "first_audio")
+        if synth is not None:
+            parts.append("синтез %.2f с" % synth)
+        play = self._delta("first_audio", "play_done")
+        if play is not None:
+            parts.append("воспроизведение %.2f с" % play)
+
+        first_sound = self._delta("record_end", "first_audio")
+        if first_sound is not None:
+            parts.append("до первого звука %.2f с" % first_sound)
+
+        last = self._last()
+        if last is not None and self._start is not None:
+            total = "всего %.2f с" % (last - self._start)
+            if self.chars:
+                total += " (%d симв.)" % self.chars
+            parts.append(total)
+        if not parts:
+            parts.append("меток нет")
+        return "%s [%s]: %s" % (LATENCY_PREFIX, self._label, " | ".join(parts))
+
+    def log(self, logger) -> str:
+        """Пишет строку замера в журнал одной записью и возвращает её."""
+        line = self.line()
+        if logger is not None:
+            logger.info("%s", line)
+        return line

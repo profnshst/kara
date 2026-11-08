@@ -52,7 +52,7 @@ from .mic import Mic, remove as remove_wav
 from .mousehook import MousePtt
 from .stt import Stt
 from .tray import start_tray
-from .tts import Tts, remove as remove_mp3
+from .tts import FILLER_DELAY, Tts, remove as remove_mp3
 from .vision import capture, clipboard_files, clipboard_text, grab_clipboard
 from .webread import fetch_text, find_urls
 
@@ -341,6 +341,17 @@ def startup_maintenance() -> None:
 URL_IN_TEXT_RE = speech.URL_RE
 
 
+async def _play_file(path: str, volume: float) -> None:
+    """Единственная точка запуска звука: и ответ, и заполняющая реакция.
+
+    Функция модульная, а не метод: её зовёт speak(), который в проверках
+    вызывается и на лёгкой заглушке Кары (там лишних атрибутов нет). Держим одну
+    точку, чтобы не расползались пути воспроизведения.
+    """
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, audio.play, path, volume)
+
+
 def speech_text(text: str) -> str:
     """Текст для озвучки: адреса и технический вывод инструментов убираются.
 
@@ -462,6 +473,13 @@ class Kara:
         self._told_about_fallback = False
         #: Отправлены ли уже подробности в окно в этом ходе (один раз за ход).
         self._details_shown = False
+        #: Замер текущего хода (speech.TurnTimer) или None: ставится только для
+        #: голосового хода и чата, поэтому уведомления и напоминания его не засоряют.
+        self._turn_timer = None
+        #: Фоновая задача прогрева синтеза — держим ссылку, чтобы не потерялась.
+        self._warmup_task = None
+        #: Звучала ли в этом ходу заполняющая реакция (её глушим перед ответом).
+        self._filler_played = False
         #: Видно ли окно Кары: его выставляет окно сообщением visibility
         #: (shown / hidden / minimized). None — окно ещё не отчиталось, тогда
         #: трей опирается на своё последнее известное состояние.
@@ -633,6 +651,9 @@ class Kara:
 
     async def start(self) -> None:
         self._serve = asyncio.create_task(self.bridge.start())
+        # Прогрев синтеза — фоном: он поднимает сеанс связи и заранее рендерит
+        # заполняющую реакцию («Секунду…»), но запуск Кары задерживать не должен.
+        self._warmup_task = asyncio.create_task(self._warm_tts())
         await asyncio.sleep(0.3)
         if self._serve.done():
             error = self._serve.exception()
@@ -647,6 +668,20 @@ class Kara:
             if error is not None:
                 raise error
         await self._idle()
+
+    async def _warm_tts(self) -> None:
+        """Прогрев синтеза: поднимает сеанс связи и готовит «Секунду…».
+
+        Отдельным методом и с проверкой наличия: у заглушек в тестах синтеза может
+        не быть вовсе, а прогрев — не повод не запуститься. Никогда не бросает.
+        """
+        warmup = getattr(self.tts, "warmup", None)
+        if not callable(warmup):
+            return
+        try:
+            await warmup()
+        except Exception as e:  # noqa: BLE001 — прогрев не важнее работы Кары
+            _log.debug("Прогрев синтеза не удался: %s", e.__class__.__name__)
 
     async def stop(self) -> None:
         """Закрывает мост: сервер websockets и все подключённые окна."""
@@ -704,6 +739,11 @@ class Kara:
         if notify_gui:
             await self._send({"type": "command", "command": "quit"})
         await self.stop()
+        # Заполняющая реакция — наш временный файл: убираем при выходе.
+        try:
+            self.tts.drop_filler()
+        except Exception:
+            pass
         _log.info("Кара остановлена")
 
     def _stop_browser(self) -> None:
@@ -767,6 +807,11 @@ class Kara:
                 subagents.cancel_all()
             except Exception:  # noqa: BLE001
                 pass
+        # Заполняющая реакция — наш временный файл: убираем при аварийном выходе.
+        try:
+            self.tts.drop_filler()
+        except Exception:  # noqa: BLE001
+            pass
 
     def ensure_stt(self) -> Stt:
         if self.stt is None:
@@ -856,6 +901,8 @@ class Kara:
         """
         # Новый ход: подробности в окно показываем заново, но один раз.
         self._details_shown = False
+        #: Заполняющая реакция в этом ходу ещё не звучала.
+        self._filler_played = False
         shot = self.pending_shot
         self.pending_shot = None
         self.note_known_urls(text)
@@ -867,9 +914,28 @@ class Kara:
             if shot is not None:
                 _log.info("Прикладываю скриншот: %s", shot.title or "экран")
             await self.bridge.send({"type": "state", "state": "thinking"})
-            answer = await self.ask_llm(
-                text, shot.b64 if shot is not None else None, ts=ts or clock.now_iso()
+            timer = getattr(self, "_turn_timer", None)
+            if timer is not None:
+                timer.mark("llm_start")
+            # Ответ модели и заполняющая реакция. Если модель думает дольше
+            # FILLER_DELAY, вслух уходит заранее синтезированное «Секунду…» —
+            # ожидание перестаёт быть тишиной. Это НЕ часть ответа, поэтому речь
+            # не меняется ни на слово. Ждём задачу через asyncio.wait, а не
+            # wait_for: отмена хода (barge-in, «Стоп!») должна отменять и запрос.
+            llm_task = asyncio.ensure_future(
+                self.ask_llm(
+                    text, shot.b64 if shot is not None else None, ts=ts or clock.now_iso()
+                )
             )
+            done, _pending = await asyncio.wait({llm_task}, timeout=FILLER_DELAY)
+            if not done:
+                await self.play_filler()
+            answer = await llm_task
+            if timer is not None:
+                # Клиент модели не стримит: первый кусок приходит вместе с полным
+                # текстом. Ставим обе метки — таймер не выдумывает разницу.
+                timer.mark("llm_first")
+                timer.mark("llm_done")
             answer = self._clean_answer(answer, question=text)
             _log.info("Ответ получен: %s", log.content(answer))
             self._auto_show_answer_links(answer)
@@ -892,9 +958,29 @@ class Kara:
         finally:
             await self._idle()
 
+    async def play_filler(self) -> None:
+        """Короткая заранее синтезированная реакция, пока модель думает.
+
+        Играется МИМО speak(): файл общий на все ходы, а speak() чистит mp3 после
+        воспроизведения. Это не часть ответа — просто ожидание перестаёт быть
+        тишиной, поэтому качество речи не меняется. Прерывается общим
+        audio.stop(), как любое воспроизведение.
+        """
+        path = getattr(self.tts, "filler_path", None)
+        if not path:
+            return
+        volume = float(self.settings.get("tts_volume", 0.8))
+        #: Запоминаем, что в этом ходу звучала заполняющая реакция: перед ответом
+        #: её надо заглушить, чтобы «Секунду…» не наложилось на первую фразу.
+        self._filler_played = True
+        try:
+            await _play_file(path, volume)
+        except Exception as e:  # noqa: BLE001 — реакция не важнее ответа
+            self._filler_played = False
+            _log.debug("Заполняющая реакция не сыграла: %s", e.__class__.__name__)
+
     async def speak(self, text: str) -> None:
         """Озвучивает текст; всегда глушит звук, чистит mp3 и гасит состояние."""
-        loop = asyncio.get_running_loop()
         # Технический вывод инструментов вслух не читаем: синтез произносит
         # «h t t p s двоеточие слэш», а нужен короткий итог простыми словами.
         # Подробности при этом не теряются — уходят в окно (один раз за ход).
@@ -913,11 +999,15 @@ class Kara:
             # Озвучивать нечего (пустой текст) — молча возвращаем покой.
             await self._idle()
             return
+        timer = getattr(self, "_turn_timer", None)
         mp3 = None
         try:
             # Метки вокруг озвучки: если процесс убьёт нативный крах, по логу будет
             # видно, на каком именно шаге это случилось.
             _log.debug("Озвучка: синтез %d символов", len(spoken))
+            if timer is not None:
+                timer.mark("synth_start")
+                timer.chars = len(spoken)
             mp3, words = await self.tts.synth_cued(spoken)
             if getattr(self.tts, "used_fallback", False) and not self._told_about_fallback:
                 # Один раз за сессию: иначе при сбое облака окно забьётся заметками.
@@ -933,7 +1023,17 @@ class Kara:
             )
             volume = float(self.settings.get("tts_volume", 0.8))
             _log.info("Озвучка: воспроизведение %d символов", len(spoken))
-            await loop.run_in_executor(None, audio.play, mp3, volume)
+            # Глушим заполняющую реакцию, если она звучала в этом ходу: иначе
+            # «Секунду…» наложится на первую фразу ответа. Когда её не было,
+            # лишний stop() не нужен — он бы глушил чужое воспроизведение.
+            if getattr(self, "_filler_played", False):
+                self._filler_played = False
+                audio.stop()
+            if timer is not None:
+                timer.mark("first_audio")
+            await _play_file(mp3, volume)
+            if timer is not None:
+                timer.mark("play_done")
             _log.info("Озвучка: проиграно")
         finally:
             audio.stop()
@@ -947,6 +1047,11 @@ class Kara:
         # говорить. Распознавание и проверка голоса занимают время, и метка
         # должна быть от приёма, а не от отправки запроса (task-47).
         received = clock.now_iso()
+        # Замер хода: точка отсчёта — конец записи (voice_turn зовут сразу после
+        # mic.stop). Метки ставятся только для настоящих ходов, поэтому
+        # напоминания, уведомления и приветствие замер не засоряют.
+        self._turn_timer = speech.TurnTimer().start("голос")
+        timer = self._turn_timer
         try:
             if self._enroll_active():
                 # Идёт запись профиля: это образец голоса, а не команда.
@@ -969,6 +1074,7 @@ class Kara:
                 return
             finally:
                 remove_wav(path)
+            timer.mark("stt_done")
             _log.info("Распознано: %s", log.content(text or "(тишина)"))
             if not text:
                 return
@@ -989,6 +1095,10 @@ class Kara:
                     _log.warning("Ошибка скриншота: %s", e)
             await self.converse(text, ts=received)
         finally:
+            # Одна строка замера на ход — и сразу отпускаем таймер, чтобы
+            # последующие speak() из уведомлений в него не писали.
+            self._turn_timer = None
+            timer.log(_log)
             await self._idle()
 
     async def handle_gui(self, payload: dict) -> None:
@@ -2335,6 +2445,9 @@ class Kara:
         loop = asyncio.get_running_loop()
         # Новый ход: подробности в окно показываем заново, но один раз.
         self._details_shown = False
+        # Замер хода: у чата те же этапы, кроме записи и распознавания.
+        self._turn_timer = speech.TurnTimer().start("чат")
+        timer = self._turn_timer
         # Текст из окна — не голос: проверять говорящего нечего, блок в промпте
         # «Кто обращается» не должен тянуться с прошлого голосового хода.
         self._speaker = None
@@ -2447,6 +2560,8 @@ class Kara:
                 {"type": "chat_assistant", "text": chat_error_text(e)}
             )
         finally:
+            self._turn_timer = None
+            timer.log(_log)
             await self._idle()
 
     async def explain_clipboard(self) -> None:

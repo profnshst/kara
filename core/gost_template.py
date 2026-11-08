@@ -51,32 +51,117 @@ HEADING_SIZE_PT = 14
 #: Где лежит кэш шаблона (в каталоге данных пользователя).
 TEMPLATE_DIR_NAME = "templates"
 TEMPLATE_FILE_NAME = "gost.docx"
+#: Отдельные файлы кэша для вариантов без заглушек: gost.docx владельца не
+#: трогаем никогда.
+TEMPLATE_EMPTY_FILE_NAME = "gost-empty.docx"
+TEMPLATE_NO_TITLE_FILE_NAME = "gost-no-title.docx"
+TEMPLATE_FILLED_PREFIX = "gost-"
 
-#: Титульный лист: (текст, выравнивание, полужирный). Пустой текст — отступ.
-TITLE_PAGE_LINES = (
-    ("", "center", False),
-    ("НАИМЕНОВАНИЕ ОРГАНИЗАЦИИ", "center", True),
-    ("", "center", False),
-    ("", "center", False),
-    ("", "center", False),
-    ("ОТЧЁТ", "center", True),
-    ("", "center", False),
-    ("на тему: «ТЕМА ДОКУМЕНТА»", "center", False),
-    ("", "center", False),
-    ("", "center", False),
-    ("", "center", False),
-    ("Выполнил: Фамилия И.О.", "right", False),
-    ("", "center", False),
-    ("", "center", False),
-    ("", "center", False),
-    ("Москва", "center", False),
-    ("2026", "center", False),
-)
+#: Поля титульного листа и их значения-заглушки (только для режима
+#: "placeholders"; в остальных режимах незаданные поля остаются пустыми).
+TITLE_FIELDS = ("organization", "kind", "topic", "author", "city", "year")
+TITLE_PLACEHOLDERS = {
+    "organization": "НАИМЕНОВАНИЕ ОРГАНИЗАЦИИ",
+    "kind": "ОТЧЁТ",
+    "topic": "ТЕМА ДОКУМЕНТА",
+    "author": "Фамилия И.О.",
+    "city": "Москва",
+    "year": "2026",
+}
+
+#: Режимы титульного листа.
+TITLE_PAGE_PLACEHOLDERS = "placeholders"
+TITLE_PAGE_EMPTY = "empty"
+TITLE_PAGE_NONE = "none"
+TITLE_PAGE_MODES = (TITLE_PAGE_PLACEHOLDERS, TITLE_PAGE_EMPTY, TITLE_PAGE_NONE)
 
 
-def template_path() -> Path:
-    """Путь к файлу ГОСТ-шаблона в каталоге данных (может ещё не существовать)."""
-    return Path(paths.DATA_DIR) / TEMPLATE_DIR_NAME / TEMPLATE_FILE_NAME
+def title_lines(fields=None, placeholders: bool = False) -> list:
+    """Строки титульного листа по полям: [(текст, выравнивание, полужирный)].
+
+    Незаданные поля остаются пустыми строками — никакого выдуманного текста.
+    ``placeholders=True`` подставляет значения-заглушки (старое поведение).
+    """
+    data = dict(TITLE_PLACEHOLDERS if placeholders else {})
+    for key, value in (fields or {}).items():
+        if key not in TITLE_FIELDS:
+            continue
+        text = " ".join(str(value or "").split())
+        if text:
+            data[key] = text
+    organization = data.get("organization", "")
+    kind = data.get("kind", "")
+    topic = data.get("topic", "")
+    author = data.get("author", "")
+    city = data.get("city", "")
+    year = data.get("year", "")
+    blank = ("", "center", False)
+    lines = [blank]
+    lines.append((organization, "center", True))
+    lines.extend([blank, blank, blank])
+    lines.append((kind, "center", True))
+    lines.append(blank)
+    lines.append(("на тему: «%s»" % topic if topic else "", "center", False))
+    lines.extend([blank, blank, blank])
+    lines.append(("Выполнил: %s" % author if author else "", "right", False))
+    lines.extend([blank, blank, blank])
+    lines.append((city, "center", False))
+    lines.append((year, "center", False))
+    return lines
+
+
+#: Титульный лист с заглушками (прежнее поведение; по нему же строятся тесты).
+TITLE_PAGE_LINES = tuple(title_lines(placeholders=True))
+
+
+def template_path(title_page: str = TITLE_PAGE_PLACEHOLDERS, fields=None) -> Path:
+    """Путь к файлу шаблона нужного варианта (может ещё не существовать).
+
+    * ``placeholders`` — `gost.docx` (его может заменить владелец);
+    * ``empty`` — `gost-empty.docx` (титул есть, текста нет);
+    * ``none`` — `gost-no-title.docx` (без титульного листа);
+    * заполненный титул — `gost-<хеш полей>.docx`, чтобы не пересобирать зря.
+    """
+    base = Path(paths.DATA_DIR) / TEMPLATE_DIR_NAME
+    mode = _title_mode(title_page, fields)
+    if mode == TITLE_PAGE_NONE:
+        return base / TEMPLATE_NO_TITLE_FILE_NAME
+    if mode == TITLE_PAGE_EMPTY:
+        return base / TEMPLATE_EMPTY_FILE_NAME
+    if mode == "filled":
+        import hashlib
+        import json
+
+        payload = json.dumps(
+            {key: fields[key] for key in sorted(fields or {})}, ensure_ascii=False, sort_keys=True
+        )
+        digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:10]
+        return base / ("%s%s.docx" % (TEMPLATE_FILLED_PREFIX, digest))
+    return base / TEMPLATE_FILE_NAME
+
+
+def _title_mode(title_page, fields=None) -> str:
+    """Режим титула: placeholders | empty | none | filled (когда есть поля)."""
+    if fields and {key: value for key, value in fields.items() if str(value or "").strip()}:
+        return "filled"
+    value = title_page
+    if value is None or value is True:
+        return TITLE_PAGE_PLACEHOLDERS
+    if value is False:
+        return TITLE_PAGE_NONE
+    text = str(value).strip().lower()
+    if text in TITLE_PAGE_MODES:
+        return text
+    if text in ("нет", "без", "без титула", "без титульного листа"):
+        return TITLE_PAGE_NONE
+    if text in ("пустой", "пустым", "пусто"):
+        return TITLE_PAGE_EMPTY
+    if text in ("заглушки", "примерный"):
+        return TITLE_PAGE_PLACEHOLDERS
+    raise docs.DocError(
+        "Титульный лист бывает placeholders (заглушки), empty (пустой) или none (без него), "
+        "а не %r" % (title_page,)
+    )
 
 
 def _add_title_paragraph(doc, text: str, align: str, bold: bool) -> None:
@@ -157,14 +242,23 @@ def _setup_footer(doc) -> None:
         docs._add_field(doc, paragraph, "PAGE", "1", api=api)
 
 
-def _add_title_page(doc) -> None:
-    for text, align, bold in TITLE_PAGE_LINES:
+def _add_title_page(doc, lines) -> None:
+    for text, align, bold in lines:
         _add_title_paragraph(doc, text, align, bold)
     doc.add_page_break()
 
 
-def build_gost_template():
-    """Собирает ГОСТ-шаблон и возвращает объект Document (не сохраняет)."""
+def build_gost_template(title_page: str = TITLE_PAGE_PLACEHOLDERS, fields=None):
+    """Собирает ГОСТ-шаблон и возвращает объект Document (не сохраняет).
+
+    ``title_page``:
+    * ``placeholders`` — титул с заглушками (прежнее поведение, тесты его ждут);
+    * ``empty`` — титульный лист есть, но без текста (владелец впишет сам);
+    * ``none`` — документа без титульного листа (и без разрыва после него).
+    ``fields`` — данные титула (organization, kind, topic, author, city, year);
+    незаданные поля остаются пустыми — выдуманного текста не бывает.
+    """
+    mode = _title_mode(title_page, fields)
     docx = docs._require_module("docx", "DOCX")
     doc = docx.Document()
     _setup_page(doc)
@@ -172,24 +266,35 @@ def build_gost_template():
     _setup_headings(doc)
     docs.ensure_heading_numbering(doc, HEADING_LEVELS)
     _setup_footer(doc)
-    _add_title_page(doc)
-    docs._log.info("ГОСТ-шаблон собран (A4, %s %d pt)", BODY_FONT, BODY_SIZE_PT)
+    if mode != TITLE_PAGE_NONE:
+        if mode == "filled":
+            lines = title_lines(fields, placeholders=False)
+        elif mode == TITLE_PAGE_EMPTY:
+            lines = [("", "center", False)] * len(TITLE_PAGE_LINES)
+        else:
+            lines = TITLE_PAGE_LINES
+        _add_title_page(doc, lines)
+    docs._log.info(
+        "ГОСТ-шаблон собран (A4, %s %d pt, титул: %s)", BODY_FONT, BODY_SIZE_PT, mode
+    )
     return doc
 
 
-def ensure_template() -> Path:
+def ensure_template(title_page: str = TITLE_PAGE_PLACEHOLDERS, fields=None) -> Path:
     """Путь к ГОСТ-шаблону; при отсутствии файла — собирает и сохраняет его.
 
-    Если владелец заменил `gost.docx` своим файлом в Word, он используется как
-    есть: перестраиваем только отсутствующий файл.
+    Кэш раздельный: `gost.docx` (заглушки; файл владельца используется как есть
+    и НИКОГДА не перезаписывается), `gost-empty.docx`, `gost-no-title.docx` и
+    `gost-<хеш полей>.docx` для заполненного титула.
     """
-    target = template_path()
+    mode = _title_mode(title_page, fields)
+    target = template_path(title_page, fields)
     try:
         if target.exists() and target.stat().st_size > 0:
             return target
     except OSError:
         pass
-    doc = build_gost_template()
+    doc = build_gost_template(title_page, fields)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
@@ -208,5 +313,5 @@ def ensure_template() -> Path:
             pass
         raise docs.DocError("Не смогла сохранить ГОСТ-шаблон: %s" % docs._short(e)) from e
     docs._modernize_docx(target)
-    _log.info("ГОСТ-шаблон создан: %s", target)
+    _log.info("ГОСТ-шаблон создан: %s (титул: %s)", target, mode)
     return target

@@ -197,5 +197,175 @@ class TemplateCacheTests(KaraTestCase, unittest.TestCase):
         self.assertNotIsInstance(ctx.exception, AssertionError)
 
 
+class TitlePageLinesTests(KaraTestCase, unittest.TestCase):
+    def non_empty(self, lines):
+        return [text for text, _align, _bold in lines if text]
+
+    def test_placeholders_match_constant(self):
+        self.assertEqual(
+            tuple(gost_template.title_lines(placeholders=True)), gost_template.TITLE_PAGE_LINES
+        )
+
+    def test_no_fields_means_no_text(self):
+        self.assertEqual(self.non_empty(gost_template.title_lines()), [])
+
+    def test_fields_are_inserted(self):
+        lines = gost_template.title_lines({
+            "organization": "ООО Ромашка",
+            "kind": "ОТЧЁТ",
+            "topic": "Итоги года",
+            "author": "Иванов И.И.",
+            "city": "Тверь",
+            "year": "2027",
+        })
+        texts = self.non_empty(lines)
+        for expected in ("ООО Ромашка", "ОТЧЁТ", "на тему: «Итоги года»",
+                         "Выполнил: Иванов И.И.", "Тверь", "2027"):
+            self.assertIn(expected, texts)
+
+    def test_unset_fields_stay_empty(self):
+        texts = self.non_empty(gost_template.title_lines({"organization": "ООО Ромашка"}))
+        self.assertEqual(texts, ["ООО Ромашка"])
+
+    def test_unknown_and_blank_fields_ignored(self):
+        lines = gost_template.title_lines({"organization": "   ", "hacked": "x", "topic": "Тема"})
+        self.assertEqual(self.non_empty(lines), ["на тему: «Тема»"])
+
+    def test_placeholder_text_never_leaks_into_filled(self):
+        texts = self.non_empty(gost_template.title_lines({"topic": "Моя тема"}))
+        self.assertNotIn("ТЕМА ДОКУМЕНТА", texts)
+        self.assertNotIn("НАИМЕНОВАНИЕ ОРГАНИЗАЦИИ", texts)
+
+
+class TitlePageVariantTests(KaraTestCase, unittest.TestCase):
+    def texts(self, doc):
+        return [paragraph.text for paragraph in doc.paragraphs if paragraph.text.strip()]
+
+    def test_placeholders_variant_is_default(self):
+        doc = gost_template.build_gost_template()
+        self.assertIn("НАИМЕНОВАНИЕ ОРГАНИЗАЦИИ", self.texts(doc))
+
+    def test_empty_variant_has_no_text(self):
+        doc = gost_template.build_gost_template(title_page="empty")
+        self.assertEqual(self.texts(doc), [])
+        # Титул есть (страница и разрыв), но пустой — владелец впишет сам.
+        self.assertIn('w:type="page"', doc.element.body.xml)
+        self.assertGreaterEqual(len(doc.paragraphs), 10)
+
+    def test_empty_variant_has_no_placeholders(self):
+        doc = gost_template.build_gost_template(title_page="empty")
+        all_text = "\n".join(paragraph.text for paragraph in doc.paragraphs)
+        for placeholder in gost_template.TITLE_PLACEHOLDERS.values():
+            self.assertNotIn(placeholder, all_text)
+
+    def test_none_variant_has_no_title_page(self):
+        doc = gost_template.build_gost_template(title_page="none")
+        self.assertEqual(len(doc.paragraphs), 0)
+        self.assertNotIn('w:type="page"', doc.element.body.xml)
+        self.assertEqual(self.texts(doc), [])
+
+    def test_filled_variant(self):
+        doc = gost_template.build_gost_template(fields={
+            "organization": "ООО Ромашка",
+            "topic": "Годовой отчёт",
+            "author": "Иванов И.И.",
+            "city": "Тверь",
+            "year": "2027",
+        })
+        texts = self.texts(doc)
+        for expected in ("ООО Ромашка", "на тему: «Годовой отчёт»",
+                         "Выполнил: Иванов И.И.", "Тверь", "2027"):
+            self.assertIn(expected, texts)
+        self.assertNotIn("НАИМЕНОВАНИЕ ОРГАНИЗАЦИИ", texts)
+        self.assertNotIn("ТЕМА ДОКУМЕНТА", texts)
+
+    def test_filled_variant_keeps_unset_fields_empty(self):
+        texts = self.texts(gost_template.build_gost_template(fields={"topic": "Тема"}))
+        self.assertEqual(texts, ["на тему: «Тема»"])
+
+    def test_unknown_mode_is_doc_error(self):
+        with self.assertRaises(docs.DocError) as ctx:
+            gost_template.build_gost_template(title_page="как получится")
+        self.assertIn("empty", str(ctx.exception))
+
+    def test_false_means_no_title(self):
+        doc = gost_template.build_gost_template(title_page=False)
+        self.assertEqual(len(doc.paragraphs), 0)
+
+
+class TitlePageCacheTests(KaraTestCase, unittest.TestCase):
+    def test_template_path_variants(self):
+        base = Path(self.data) / "templates"
+        self.assertEqual(gost_template.template_path(), base / "gost.docx")
+        self.assertEqual(gost_template.template_path("empty"), base / "gost-empty.docx")
+        self.assertEqual(gost_template.template_path("none"), base / "gost-no-title.docx")
+        filled = gost_template.template_path(fields={"organization": "X"})
+        self.assertTrue(filled.name.startswith("gost-"))
+        self.assertEqual(filled, gost_template.template_path(fields={"organization": "X"}))
+
+    def test_ensure_variants_are_separate_files(self):
+        paths = {
+            gost_template.ensure_template(),
+            gost_template.ensure_template("empty"),
+            gost_template.ensure_template("none"),
+            gost_template.ensure_template(fields={"organization": "ООО Ромашка"}),
+        }
+        self.assertEqual(len(paths), 4, "варианты не должны делить один файл")
+        for path in paths:
+            self.assertTrue(path.exists(), path)
+            self.assertGreater(path.stat().st_size, 1000)
+
+    def test_different_fields_give_different_cache(self):
+        first = gost_template.ensure_template(fields={"organization": "A"})
+        second = gost_template.ensure_template(fields={"organization": "B"})
+        self.assertNotEqual(first, second)
+
+    def test_filled_cache_is_reused(self):
+        first = gost_template.ensure_template(fields={"organization": "X"})
+        with mock.patch.object(gost_template, "build_gost_template") as builder:
+            second = gost_template.ensure_template(fields={"organization": "X"})
+        builder.assert_not_called()
+        self.assertEqual(first, second)
+
+    def test_owner_file_not_overwritten_by_variants(self):
+        owner = gost_template.template_path()
+        owner.parent.mkdir(parents=True, exist_ok=True)
+        custom = Document()
+        custom.add_paragraph("Мой собственный ГОСТ")
+        custom.save(str(owner))
+        before = owner.read_bytes()
+        gost_template.ensure_template("empty")
+        gost_template.ensure_template("none")
+        gost_template.ensure_template(fields={"organization": "X"})
+        self.assertEqual(owner.read_bytes(), before, "файл владельца перезаписан")
+
+    def test_owner_file_is_still_used_for_placeholders(self):
+        owner = gost_template.template_path()
+        owner.parent.mkdir(parents=True, exist_ok=True)
+        custom = Document()
+        custom.add_paragraph("Мой собственный ГОСТ")
+        custom.save(str(owner))
+        self.assertEqual(gost_template.ensure_template(), owner)
+
+    def test_empty_variant_file_has_no_placeholders(self):
+        path = gost_template.ensure_template("empty")
+        texts = [p.text for p in Document(str(path)).paragraphs if p.text.strip()]
+        self.assertEqual(texts, [])
+
+    def test_filled_variant_file_has_fields(self):
+        path = gost_template.ensure_template(
+            fields={"organization": "ООО Ромашка", "topic": "Тема"}
+        )
+        texts = [p.text for p in Document(str(path)).paragraphs if p.text.strip()]
+        self.assertIn("ООО Ромашка", texts)
+        self.assertIn("на тему: «Тема»", texts)
+
+    def test_no_temp_files_left(self):
+        gost_template.ensure_template("empty")
+        gost_template.ensure_template(fields={"organization": "X"})
+        leftovers = list(Path(self.data).rglob("*.kara-tmp"))
+        self.assertEqual(leftovers, [])
+
+
 if __name__ == "__main__":
     unittest.main()

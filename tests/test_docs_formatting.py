@@ -689,5 +689,112 @@ class GostPresetTests(KaraTestCase, unittest.TestCase):
         self.assertNotAlmostEqual(doc.sections[0].top_margin.cm, 3.0, places=1)
 
 
+class NormalizeTitlePageTests(KaraTestCase, unittest.TestCase):
+    def test_none_means_keep_template(self):
+        self.assertIsNone(docs.normalize_title_page(None))
+
+    def test_flags(self):
+        self.assertEqual(docs.normalize_title_page(False), "none")
+        self.assertEqual(docs.normalize_title_page(True), "placeholders")
+
+    def test_string_modes(self):
+        for value, expected in (
+            ("empty", "empty"), ("пустой", "empty"), ("none", "none"),
+            ("без титула", "none"), ("placeholders", "placeholders"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(docs.normalize_title_page(value), expected)
+
+    def test_dict_with_mode(self):
+        self.assertEqual(docs.normalize_title_page({"mode": "none"}), "none")
+        self.assertEqual(docs.normalize_title_page({"mode": "empty"}), "empty")
+
+    def test_dict_with_fields(self):
+        result = docs.normalize_title_page({
+            "organization": "ООО Ромашка", "topic": "Тема", "author": "", "kind": "ОТЧЁТ",
+        })
+        self.assertEqual(result, {"organization": "ООО Ромашка", "topic": "Тема", "kind": "ОТЧЁТ"})
+
+    def test_unknown_field_refused(self):
+        with self.assertRaises(docs.DocError) as ctx:
+            docs.normalize_title_page({"hacked": 1})
+        self.assertIn("hacked", str(ctx.exception))
+
+    def test_empty_dict_refused(self):
+        with self.assertRaises(docs.DocError):
+            docs.normalize_title_page({})
+
+    def test_garbage_refused(self):
+        with self.assertRaises(docs.DocError):
+            docs.normalize_title_page("как получится")
+
+
+class TitlePageDocsTests(KaraTestCase, unittest.TestCase):
+    def create(self, name, **kwargs):
+        path = Path(self.tmp) / name
+        docs.create_docx(str(path), "Заголовок", [{"type": "paragraph", "text": "Тело."}],
+                         template="gost", **kwargs)
+        return path
+
+    def texts(self, path):
+        return [paragraph.text for paragraph in Document(str(path)).paragraphs
+                if paragraph.text.strip()]
+
+    def test_default_keeps_template_placeholders(self):
+        texts = self.texts(self.create("default.docx"))
+        self.assertIn("НАИМЕНОВАНИЕ ОРГАНИЗАЦИИ", texts)
+
+    def test_empty_title_page(self):
+        texts = self.texts(self.create("empty.docx", title_page="empty"))
+        self.assertEqual(texts, ["Заголовок", "Тело."])
+
+    def test_no_title_page(self):
+        path = self.create("none.docx", title_page="none")
+        self.assertEqual(self.texts(path), ["Заголовок", "Тело."])
+        self.assertEqual(len(Document(str(path)).paragraphs), 2)
+        self.assertNotIn('w:type="page"', Document(str(path)).element.body.xml)
+
+    def test_empty_title_page_still_has_a_page(self):
+        path = self.create("empty_page.docx", title_page="empty")
+        body = Document(str(path)).element.body.xml
+        self.assertIn('w:type="page"', body)
+
+    def test_filled_title_page(self):
+        texts = self.texts(self.create("filled.docx", title_page={
+            "organization": "ООО Ромашка", "topic": "Итоги года", "author": "Иванов И.И.",
+        }))
+        for expected in ("ООО Ромашка", "на тему: «Итоги года»", "Выполнил: Иванов И.И."):
+            self.assertIn(expected, texts)
+        self.assertNotIn("НАИМЕНОВАНИЕ ОРГАНИЗАЦИИ", texts)
+        self.assertNotIn("ТЕМА ДОКУМЕНТА", texts)
+
+    def test_title_page_without_template_refused(self):
+        with self.assertRaises(docs.DocError) as ctx:
+            docs.create_docx(str(Path(self.tmp) / "x.docx"), "T", [], title_page="empty")
+        self.assertIn("gost", str(ctx.exception))
+
+    def test_title_page_with_custom_template_refused(self):
+        template = Path(self.tmp) / "свой.docx"
+        Document().save(str(template))
+        with self.assertRaises(docs.DocError):
+            docs.create_docx(str(Path(self.tmp) / "x.docx"), "T", [],
+                             template=str(template), title_page="empty")
+
+    def test_gost_style_in_format_uses_template(self):
+        path = Path(self.tmp) / "style.docx"
+        docs.create_docx(str(path), "T", [{"type": "paragraph", "text": "Тело."}],
+                         format={"style": "gost", "font": "Arial"}, title_page="none")
+        doc = Document(str(path))
+        self.assertEqual(doc.styles["Normal"].font.name, "Arial")
+        self.assertEqual(len(doc.paragraphs), 2, "титула быть не должно")
+
+    def test_gost_style_without_title_page_keeps_placeholders(self):
+        # create_docx сам по себе не подставляет "empty": это решение слоя
+        # инструментов (main.py), здесь проверяем совместимость.
+        path = Path(self.tmp) / "style_placeholders.docx"
+        docs.create_docx(str(path), "T", [], format={"style": "gost"})
+        self.assertIn("НАИМЕНОВАНИЕ ОРГАНИЗАЦИИ", self.texts(path))
+
+
 if __name__ == "__main__":
     unittest.main()

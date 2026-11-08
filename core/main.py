@@ -2391,6 +2391,24 @@ class Kara:
                 return "Шаблон «%s» не найден: нужен \"gost\" или путь к .docx." % template
         else:
             template = None
+        # ГОСТ: template="gost" или format со style="gost".
+        is_gost = (template or "").lower() == "gost" or self._gost_requested(spec)
+        raw_title_page = args.get("title_page")
+        if is_gost and raw_title_page is None:
+            # Владелец: «пусть просто спросит... если нет — оставит пустым».
+            # Модель забыла спросить/передать — ставим ПУСТОЙ титул, без заглушек.
+            raw_title_page = "empty"
+        title_page = None
+        if raw_title_page is not None:
+            try:
+                title_page = docs_mod.normalize_title_page(raw_title_page)
+            except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
+                return "Титульный лист не принят: %s" % self._error_text(e)
+        if title_page is not None and not is_gost:
+            return (
+                "Титульный лист бывает только у ГОСТ-шаблона: укажи template=\"gost\" "
+                "или не передавай title_page."
+            )
         directory = self._save_dir()
         target = self._unique_path(directory, file_name)
         if not self.request_confirm(
@@ -2404,12 +2422,16 @@ class Kara:
         blocks = markup_to_blocks(content)
         if suffix == ".docx":
             try:
-                if spec or template:
+                if spec or template or title_page is not None:
                     # Параметры передаём только когда они реально заданы: так
                     # прежние вызовы (и их заглушки в тестах) не меняются.
-                    docs_mod.create_docx(
-                        str(target), title, blocks, format=spec, template=template
-                    )
+                    kwargs = {}
+                    if spec or template:
+                        kwargs["format"] = spec
+                        kwargs["template"] = template
+                    if title_page is not None:
+                        kwargs["title_page"] = title_page
+                    docs_mod.create_docx(str(target), title, blocks, **kwargs)
                 else:
                     docs_mod.create_docx(str(target), title, blocks)
             except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
@@ -2422,11 +2444,37 @@ class Kara:
         note = ""
         if suffix == ".docx" and spec:
             note = " Оформление: %s." % self._format_summary(spec)
-        if suffix == ".docx" and template:
-            note += " Шаблон: %s." % ("ГОСТ" if template.lower() == "gost" else Path(template).name)
+        if suffix == ".docx" and (template or is_gost):
+            note += " Шаблон: %s." % (
+                "ГОСТ" if is_gost else Path(template).name
+            )
+            note += " " + self._title_page_note(title_page)
         if suffix == ".pdf" and (spec or template):
             note = " Оформление и ГОСТ задаются только для .docx: PDF печатается как есть."
         return "Файл создан: %s%s" % (target, note)
+
+    @staticmethod
+    def _gost_requested(spec) -> bool:
+        """format со style="gost" — просьба оформить по ГОСТ."""
+        if not isinstance(spec, dict):
+            return False
+        return str(spec.get("style", "")).strip().lower() in ("gost", "гост")
+
+    @staticmethod
+    def _title_page_note(title_page) -> str:
+        """Человеческая пометка про титульный лист для ответа модели."""
+        if title_page is None:
+            return "Титульный лист — как в шаблоне."
+        if title_page == "none":
+            return "Титульного листа нет."
+        if title_page == "empty":
+            return "Титульный лист пустой — впишете сами в Word."
+        if title_page == "placeholders":
+            return "Титульный лист с заглушками — не забудьте заменить."
+        if isinstance(title_page, dict):
+            filled = [value for value in title_page.values() if str(value or "").strip()]
+            return "Титульный лист заполнен: %d поля(ей)." % len(filled)
+        return "Титульный лист задан."
 
     def _tool_format_document(self, args: dict) -> str:
         """Оформление готового документа Word (шрифт, поля, нумерация, содержание)."""

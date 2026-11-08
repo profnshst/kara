@@ -534,32 +534,108 @@ def _add_block(doc, block, index: int) -> None:
         )
 
 
-def _open_template_document(template):
+TITLE_PAGE_FIELDS = ("organization", "kind", "topic", "author", "city", "year")
+
+
+def normalize_title_page(value):
+    """title_page из инструмента → None | "none" | "empty" | "placeholders" | dict.
+
+    None — «как в шаблоне» (совместимость прежнего поведения). Словарь — данные
+    титульного листа (незаданные поля остаются пустыми).
+    """
+    if value is None:
+        return None
+    if value is False:
+        return "none"
+    if value is True:
+        return "placeholders"
+    if isinstance(value, dict):
+        mode = str(value.get("mode", "")).strip().lower()
+        if mode in ("none", "empty", "placeholders"):
+            return mode
+        unknown = sorted(set(value) - set(TITLE_PAGE_FIELDS))
+        if unknown:
+            raise DocError(
+                "Неизвестные поля титульного листа: %s. Допустимо: %s"
+                % (", ".join(unknown), ", ".join(TITLE_PAGE_FIELDS))
+            )
+        fields = {}
+        for key in TITLE_PAGE_FIELDS:
+            if key in value and str(value[key] or "").strip():
+                fields[key] = _clean(str(value[key]).strip())
+        if not fields:
+            raise DocError(
+                "Для титульного листа нужен хотя бы один пункт: organization, kind, "
+                "topic, author, city, year (или mode: empty/none)"
+            )
+        return fields
+    text = str(value).strip().lower()
+    if text in ("none", "нет", "без", "без титула", "без титульного листа"):
+        return "none"
+    if text in ("empty", "пустой", "пустым", "пусто"):
+        return "empty"
+    if text in ("placeholders", "заглушки", "примерный"):
+        return "placeholders"
+    raise DocError(
+        "title_page: ожидаю \"empty\", \"none\", \"placeholders\" или объект с полями "
+        "титульного листа, а не %r" % (value,)
+    )
+
+
+def _open_template_document(template, title_page=None):
     """Документ из шаблона: "gost" — ГОСТ-шаблон из каталога данных, иначе путь."""
     docx = _require_module("docx", "DOCX")
     if isinstance(template, str) and template.strip().lower() == "gost":
         from . import gost_template
 
-        path = gost_template.ensure_template()
+        if isinstance(title_page, dict):
+            path = gost_template.ensure_template(fields=title_page)
+        else:
+            path = gost_template.ensure_template(title_page or gost_template.TITLE_PAGE_PLACEHOLDERS)
     else:
         path = _require_input(template, DOCX_EXTS, "шаблон DOCX")
+        if title_page is not None:
+            raise DocError(
+                "Титульный лист задаётся только ГОСТ-шаблоном (template=\"gost\"): "
+                "в своём файле он уже есть как есть."
+            )
     try:
         return docx.Document(str(path))
     except Exception as e:
         raise DocError("Не смогла открыть шаблон %s: %s" % (path, _short(e))) from e
 
 
+def _gost_style_requested(spec):
+    """format со style="gost" — это просьба оформить по ГОСТ."""
+    if not isinstance(spec, dict):
+        return False
+    return str(spec.get("style", "")).strip().lower() in ("gost", "гост")
+
+
 def create_docx(path: str, title: str, blocks: list, overwrite: bool = False,
-                format=None, template=None) -> str:
+                format=None, template=None, title_page=None) -> str:
     """Новый .docx: заголовок и блоки (heading/paragraph/list/table/image/toc/page_break).
 
     template="gost" берёт ГОСТ-шаблон из каталога данных (A4, Times New Roman 14,
     полуторный интервал, титульный лист), template="/путь/файл.docx" — свой файл.
-    format применяется при создании (см. FORMAT_SPEC).
+    title_page управляет титульным листом ГОСТ-шаблона: None — как в шаблоне,
+    "empty" — пустой, "none"/False — без титула, словарь — заполненный
+    (organization, kind, topic, author, city, year). format применяется при
+    создании (см. FORMAT_SPEC); format.style="gost" означает «по ГОСТ».
     """
     docx = _require_module("docx", "DOCX")
     target = _prepare_output(path, overwrite, ".docx")
-    doc = _open_template_document(template) if template else docx.Document()
+    if _gost_style_requested(format):
+        # «Оформи по ГОСТ» без явного шаблона: берём ГОСТ-шаблон и убираем
+        # псевдо-стиль из формата, чтобы он не искал несуществующий стиль.
+        format = {key: value for key, value in format.items() if key != "style"}
+        template = template or "gost"
+    if title_page is not None and not template:
+        raise DocError(
+            "Титульный лист есть только у ГОСТ-шаблона: укажи template=\"gost\"."
+        )
+    normalized_title_page = normalize_title_page(title_page) if template else None
+    doc = _open_template_document(template, normalized_title_page) if template else docx.Document()
     if title is not None and str(title).strip():
         doc.add_heading(_clean(title).strip(), level=0)
     for index, block in enumerate(_blocks_list(blocks)):

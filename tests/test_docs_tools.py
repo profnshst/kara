@@ -44,6 +44,32 @@ class FakeDocs:
             raise ValueError("format должен быть словарём")
         return dict(spec)
 
+    def normalize_title_page(self, value):
+        """Повторяет контракт core.docs.normalize_title_page для заглушки."""
+        self.calls.append(("normalize_title_page", value))
+        if value is None:
+            return None
+        if value is False:
+            return "none"
+        if value is True:
+            return "placeholders"
+        if isinstance(value, dict):
+            mode = str(value.get("mode", "")).strip().lower()
+            if mode in ("none", "empty", "placeholders"):
+                return mode
+            unknown = sorted(set(value) - {
+                "organization", "kind", "topic", "author", "city", "year",
+            })
+            if unknown:
+                raise ValueError("Неизвестные поля титульного листа: %s" % ", ".join(unknown))
+            fields = {
+                key: str(item).strip() for key, item in value.items() if str(item or "").strip()
+            }
+            if not fields:
+                raise ValueError("нужен хотя бы один пункт титульного листа")
+            return fields
+        return str(value).strip().lower()
+
     def format_docx(self, path, spec):
         self.calls.append(("format_docx", str(path), spec))
         if self.format_error is not None:
@@ -552,6 +578,88 @@ class MarkupTests(DocsToolsTestCase, unittest.TestCase):
         self.assertIn("<img", html)
         self.assertIn("Схема", html)
         self.assertIn("[картинка: Нет]", html)
+
+
+class TitlePageToolTests(DocsToolsTestCase, unittest.TestCase):
+    def create(self, **args):
+        payload = {
+            "file_name": "док.docx",
+            "content": "# Заголовок\nТекст",
+            "title": "Заголовок",
+            "template": "gost",
+        }
+        payload.update(args)
+        return self.kara.run_tool("create_document", payload)
+
+    def test_schema_has_title_page(self):
+        properties = tool_schema("create_document")["parameters"]["properties"]
+        self.assertIn("title_page", properties)
+        self.assertEqual(properties["title_page"]["type"], "object")
+        self.assertIn("empty", properties["title_page"]["description"])
+        self.assertIn("none", properties["title_page"]["description"])
+
+    def test_gost_without_title_page_gets_empty(self):
+        result = self.create()
+        call = self.docs.last("create_docx")
+        self.assertIsNotNone(call)
+        self.assertEqual(call[4]["template"], "gost")
+        self.assertEqual(call[4]["title_page"], "empty", "по умолчанию должен быть пустой титул")
+        self.assertIn("пустой", result)
+
+    def test_explicit_none(self):
+        result = self.create(title_page={"mode": "none"})
+        self.assertEqual(self.docs.last("create_docx")[4]["title_page"], "none")
+        self.assertIn("Титульного листа нет", result)
+
+    def test_filled_fields_reach_docs(self):
+        result = self.create(title_page={
+            "organization": "ООО Ромашка", "topic": "Итоги", "author": "Иванов И.И.",
+        })
+        title_page = self.docs.last("create_docx")[4]["title_page"]
+        self.assertEqual(title_page["organization"], "ООО Ромашка")
+        self.assertEqual(title_page["topic"], "Итоги")
+        self.assertEqual(title_page["author"], "Иванов И.И.")
+        self.assertIn("заполнен", result)
+
+    def test_placeholders_can_be_requested_explicitly(self):
+        self.create(title_page="placeholders")
+        self.assertEqual(self.docs.last("create_docx")[4]["title_page"], "placeholders")
+
+    def test_title_page_without_gost_is_refused(self):
+        result = self.kara.run_tool("create_document", {
+            "file_name": "x.docx", "content": "Текст", "title_page": {"mode": "empty"},
+        })
+        self.assertIn("только у ГОСТ", result)
+        self.assertIsNone(self.docs.last("create_docx"))
+
+    def test_gost_style_in_format_defaults_to_empty_title(self):
+        result = self.create(template=None, format={"style": "gost", "size": 14})
+        call = self.docs.last("create_docx")
+        self.assertEqual(call[4]["title_page"], "empty")
+        self.assertIn("ГОСТ", result)
+
+    def test_bad_title_page_reported(self):
+        result = self.create(title_page={"hacked": 1})
+        self.assertIn("Титульный лист не принят", result)
+        self.assertIsNone(self.docs.last("create_docx"))
+
+    def test_prompt_requires_asking_about_title_page(self):
+        prompt = llm_mod.SYSTEM_PROMPT.lower()
+        self.assertIn("титульный лист", prompt)
+        self.assertIn("заполнить", prompt)
+        self.assertIn("пустым", prompt)
+        self.assertIn("спроси", prompt)
+        self.assertIn("заглуш", prompt)
+
+
+class FormatDocumentKeepsTitleTests(DocsToolsTestCase, unittest.TestCase):
+    def test_format_document_does_not_touch_title(self):
+        result = self.kara.run_tool("format_document", {
+            "name": str(self.doc), "format": {"font": "Arial"},
+        })
+        self.assertIn("Готово", result)
+        call = self.docs.last("format_docx")
+        self.assertNotIn("title_page", call[2], "оформление не должно трогать титул")
 
 
 if __name__ == "__main__":

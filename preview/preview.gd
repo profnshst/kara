@@ -1088,22 +1088,49 @@ func _pick_emotions() -> void:
 		if not emot_cur.has(key):
 			emot_cur[key] = 0.0
 
-func _arm_speech(words: Array) -> void:
-	speech_words.clear()
+func _arm_speech(words: Array, append: bool = false) -> void:
+	# Голос играет потоком, поэтому слова приходят порциями. append = true значит
+	# «дополни текущую речь»: список только растёт, таймлайн (speech_t0) и курсор
+	# (word_cur) не трогаем — t по-прежнему секунды от начала аудио фразы.
+	var incoming: Array = []
 	for item: Variant in words:
 		if item is Dictionary:
-			speech_words.append({
+			incoming.append({
 				"t": float(item.get("t", 0.0)),
 				"d": float(item.get("d", 0.0)),
 				"w": str(item.get("w", "")),
 			})
-	if speech_words.is_empty():
+	if incoming.is_empty():
+		if append:
+			# Мусорная порция не должна обрывать уже играющую речь.
+			return
 		# Пустой или мусорный список (не словари) не должен оставлять речь
 		# активной: _animate_mouth обращался к speech_words[0] и каждый кадр
 		# сыпал «Index out of bounds», пока не истечёт старая длительность.
+		speech_words.clear()
 		speech_active = false
 		speech_total = 0.0
 		return
+	# Ветку выбираем по speech_words, а не по speech_active: окно гасит флаг через
+	# 0,3 с после конца слов, и порция, пришедшая в этот зазор, не должна якорить
+	# таймлайн заново.
+	if append and not speech_words.is_empty():
+		var known := {}
+		for item: Dictionary in speech_words:
+			known[float(item["t"])] = true
+		for item: Dictionary in incoming:
+			if known.has(float(item["t"])):
+				continue    # дубль по t: ту же порцию ядро может повторить
+			speech_words.append(item)
+			known[float(item["t"])] = true
+		speech_words.sort_custom(func(a, b): return float(a["t"]) < float(b["t"]))
+		var tail: Dictionary = speech_words[speech_words.size() - 1]
+		speech_total = float(tail["t"]) + float(tail["d"])
+		# word_cur не сбрасываем: список только растёт, курсор остаётся валидным.
+		speech_active = true
+		return
+	speech_words.clear()
+	speech_words.append_array(incoming)
 	speech_words.sort_custom(func(a, b): return float(a["t"]) < float(b["t"]))
 	var last: Dictionary = speech_words[speech_words.size() - 1]
 	speech_total = float(last["t"]) + float(last["d"])
@@ -1517,7 +1544,11 @@ func _poll_bridge(delta: float) -> void:
 				_apply_state(st)
 				var raw: Variant = (msg as Dictionary).get("words")
 				if st == "talking" and raw is Array and (raw as Array).size() > 0:
-					_arm_speech(raw as Array)
+					# append: true — «дополни текущую речь»: при потоковом голосе
+					# ядро досылает слова порциями, и перезапускать речь нельзя.
+					# Без поля или false — прежний путь: заменить и заякорить заново.
+					var append := bool((msg as Dictionary).get("append", false))
+					_arm_speech(raw as Array, append)
 			elif msg is Dictionary and msg.get("type") == "command":
 				_handle_command(msg as Dictionary)
 			elif msg is Dictionary and msg.get("type") == "settings":

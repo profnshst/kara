@@ -254,6 +254,11 @@ var chat_unlock_at := 0
 var shell_open_callable := Callable()
 # Регулярка допустимого адреса: только http/https, регистр не важен.
 var chat_url_re: RegEx
+# Регулярки разметки вызова инструмента (компилируются при первом ответе).
+var chat_tool_tag_re: RegEx
+var chat_tool_name_re: RegEx
+var chat_space_re: RegEx
+var chat_letter_re: RegEx
 # Сырой BBCode, попавший в лог чата (хвост длиной до CHAT_RAW_MAX).
 var chat_log_raw := ""
 
@@ -281,6 +286,16 @@ const CHAT_FONT_MIN := 11
 const CHAT_FONT_MAX := 20
 const CHAT_FONT_STEP := 1
 const CHAT_FONT_DEFAULT := 15
+# Разметка вызова инструмента, пришедшая от модели ОБЫЧНЫМ текстом. Набор
+# разделителей — как в ядре (core/speech.py::_TOOL_TAG_RE): кроме ASCII «|» и «_»
+# модель выдаёт полноширинные «｜» (U+FF5C) и «▁» (U+2581), а в форме
+# «<｜tool▁calls｜>» нет ни одного ASCII-слова — прежние проверки её не видели и
+# служебный вызов уходил в окно как текст ответа.
+const TOOL_TAG_PATTERN := '<[|｜▁\\s]*/?[|｜▁\\s]*(?:tool[▁_]?calls?|function[▁_]?calls?|tool[▁_]?use|tool[▁_]?result|tool[▁_]?name|tool[▁_]?input|invoke\\w*|parameter\\w*|dsml\\w*)[^>]{0,300}>?|antml\\s*:[a-z_]{0,40}(?:\\s+[a-z_]{1,30}\\s*=\\s*["\'][^"\']{0,80}["\'])*'
+#: Имя инструмента, оставшееся от вырезанной разметки («read_file») — не ответ.
+const TOOL_NAME_ONLY_PATTERN := '^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$'
+#: Что показать, если от ответа осталась одна разметка.
+const TOOL_MARKUP_FALLBACK := "Готово."
 
 func _ready() -> void:
 	# Ограничиваем FPS: анимации плавные, лишняя нагрузка не нужна.
@@ -2239,12 +2254,48 @@ func _chat_clear_files() -> void:
 
 func _chat_strip_markup(text: String) -> String:
 	# Модель иногда присылает вызов инструмента прямо в текст ответа
-	# («<invoke name="browser">…»). Показывать это пользователю нельзя: заменяем
-	# на короткое «Готово.», чтобы в окне не было служебного мусора.
-	var low := text.to_lower()
-	if low.contains("<invoke") or low.contains("<parameter") or low.contains("dsml") or low.contains("antml:"):
-		return "Готово."
-	return text
+	# («<invoke name="browser">…»). Показывать это пользователю нельзя.
+	# Раньше при малейшем подозрении на разметку возвращалось «Готово.» и терялся
+	# ВЕСЬ человеческий текст ответа. Теперь вырезаем только саму разметку (как
+	# ядро, core/speech.py::strip_tool_markup), а «Готово.» оставляем на случай,
+	# когда от ответа не осталось ничего человеческого.
+	if _chat_tool_tag_regex().search(text) == null:
+		# Разметки нет — текст не трогаем вовсе (в том числе цифры и знаки).
+		return text
+	var cleaned := _chat_tool_tag_regex().sub(text, " ", true)
+	cleaned = _chat_space_regex().sub(cleaned, " ", true).strip_edges()
+	if cleaned.is_empty() or not _chat_has_letter(cleaned):
+		return TOOL_MARKUP_FALLBACK
+	# «read_file» после вырезания тегов — это имя функции, а не фраза.
+	if _chat_tool_name_regex().search(cleaned) != null:
+		return TOOL_MARKUP_FALLBACK
+	return cleaned
+
+func _chat_tool_tag_regex() -> RegEx:
+	if chat_tool_tag_re == null:
+		chat_tool_tag_re = RegEx.new()
+		chat_tool_tag_re.compile(TOOL_TAG_PATTERN)
+	return chat_tool_tag_re
+
+func _chat_tool_name_regex() -> RegEx:
+	if chat_tool_name_re == null:
+		chat_tool_name_re = RegEx.new()
+		chat_tool_name_re.compile(TOOL_NAME_ONLY_PATTERN)
+	return chat_tool_name_re
+
+func _chat_space_regex() -> RegEx:
+	if chat_space_re == null:
+		chat_space_re = RegEx.new()
+		chat_space_re.compile("[ \\t]{2,}")
+	return chat_space_re
+
+func _chat_has_letter(text: String) -> bool:
+	# Настоящий ответ всегда со словами; после вырезания разметки могли остаться
+	# только кавычки, цифры и «>» — такие крохи в окне смысла не имеют.
+	if chat_letter_re == null:
+		chat_letter_re = RegEx.new()
+		chat_letter_re.compile("[A-Za-zА-Яа-яЁё]")
+	return chat_letter_re.search(text) != null
 
 
 func _chat_refresh_attach() -> void:
@@ -2274,9 +2325,11 @@ func _chat_append(line: String) -> void:
 		chat_log_raw = chat_log_raw.right(CHAT_RAW_KEEP)
 	chat_log.append_text(line + "\n")
 	# Старые абзацы выкидываем: иначе за долгую сессию лог растёт без предела.
+	# remove_paragraph(p, count) снимает ровно count абзацев: с прежним «extra - 1»
+	# в логе оставалась одна строка сверх лимита (лог замирал на 401).
 	var extra := chat_log.get_paragraph_count() - CHAT_MAX_LINES
 	if extra > 0:
-		chat_log.remove_paragraph(0, extra - 1)
+		chat_log.remove_paragraph(0, extra)
 
 func _chat_esc(s: String) -> String:
 	return s.replace("[", "[[")

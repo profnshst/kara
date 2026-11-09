@@ -590,11 +590,11 @@ def _build_general_tab(frame, kara, loop):
     import tkinter as tk
     from tkinter import messagebox, ttk
 
-    from .config import MOUSE_PTT_LABELS, MOUSE_PTT_VALUES, apply_settings
+    from .config import CHAT_KEY_LETTERS, MOUSE_PTT_LABELS, MOUSE_PTT_VALUES, apply_settings
 
     cur = dict(kara.settings)
     fkeys = ["F%d" % i for i in range(1, 13)]
-    letters = [c.upper() for c in "acdefijklmnopqrstuvwxyz"]
+    letters = [c.upper() for c in CHAT_KEY_LETTERS]
     mouse_labels = [MOUSE_PTT_LABELS[4], MOUSE_PTT_LABELS[5], MOUSE_PTT_LABELS[0]]
     rows = [
         ("Голос (удерживать)", "ptt_key", fkeys),

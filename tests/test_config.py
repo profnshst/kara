@@ -4,7 +4,7 @@ import json
 import unittest
 
 import _kara_testbase  # noqa: F401
-from _kara_testbase import KaraTestCase
+from _kara_testbase import PROJECT_ROOT, KaraTestCase
 from core import config
 
 
@@ -346,6 +346,47 @@ class AccessPersistenceTests(KaraTestCase, unittest.TestCase):
 
         self.assertEqual(set(config._known_modes()), set(MODE_ORDER))
         self.assertIn("read", config._known_modes())
+
+
+class ChatKeyListTests(KaraTestCase, unittest.TestCase):
+    """Список букв в интерфейсе и проверка сохранения обязаны совпадать.
+
+    Живая находка инспекции 09.11.2026: интерфейс предлагал «M» для клавиши
+    диалога, а сохранение её отвергало («буква занята аватаром (G, H, M, B)»).
+    Причина — список букв был скопирован в двух местах и разъехался. Теперь он
+    один (`config.CHAT_KEY_LETTERS`), и это проверяется здесь: тест дешёвый, а
+    ловит ошибку сразу, в отличие от прогона, который был полностью зелёным.
+    """
+
+    def test_letters_do_not_intersect_blocked(self):
+        overlap = sorted(set(config.CHAT_KEY_LETTERS.lower()) & set(config.CHAT_KEY_BLOCKED))
+        self.assertEqual(overlap, [], "интерфейс предложит занятую букву: %s" % overlap)
+
+    def test_every_offered_letter_is_accepted(self):
+        for letter in config.CHAT_KEY_LETTERS:
+            with self.subTest(letter=letter):
+                settings, errors = config.apply_settings({"chat_key": letter.upper()})
+                self.assertEqual(errors, {}, "буква %s отклонена проверкой" % letter)
+                self.assertEqual(settings["chat_key"], letter.lower())
+
+    def test_blocked_letters_are_not_offered(self):
+        offered = set(config.CHAT_KEY_LETTERS.lower())
+        for letter in config.CHAT_KEY_BLOCKED:
+            with self.subTest(letter=letter):
+                self.assertNotIn(letter, offered)
+
+    def test_letters_are_unique_latin(self):
+        self.assertEqual(len(config.CHAT_KEY_LETTERS), len(set(config.CHAT_KEY_LETTERS)))
+        self.assertTrue(config.CHAT_KEY_LETTERS.isascii())
+        self.assertTrue(config.CHAT_KEY_LETTERS.isalpha())
+
+    def test_ui_uses_the_shared_list(self):
+        source = (PROJECT_ROOT / "core" / "settings_ui.py").read_text(encoding="utf-8")
+        self.assertIn("CHAT_KEY_LETTERS", source, "интерфейс должен брать общий список")
+        self.assertNotIn(
+            '"acdefijklmnopqrstuvwxyz"', source,
+            "в интерфейсе осталась своя копия списка букв",
+        )
 
 
 if __name__ == "__main__":

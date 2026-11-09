@@ -89,8 +89,17 @@ $exe = Join-Path $stage 'preview\Kara.exe'
 if (Test-Path -LiteralPath $exe) {
   $len = (Get-Item -LiteralPath $exe).Length
   $tail = [Math]::Min(8MB, $len)
-  $bytes = [System.IO.File]::ReadAllBytes($exe)
-  $text = [System.Text.Encoding]::ASCII.GetString($bytes, $len - $tail, $tail)
+  # Читаем ТОЛЬКО хвост потоком: весь Kara.exe (~140 МБ) в память не тянем —
+  # ищем подпись упакованных настроек в конце PCK.
+  $stream = [System.IO.File]::OpenRead($exe)
+  try {
+    [void]$stream.Seek($len - $tail, [System.IO.SeekOrigin]::Begin)
+    $buffer = [byte[]]::new($tail)
+    $read = $stream.Read($buffer, 0, $tail)
+  } finally {
+    $stream.Dispose()
+  }
+  $text = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
   if (-not $text.Contains('settings.cfg')) {
     $problems += 'в PCK нет preview/settings.cfg — настройки окна не сохранятся в сборке'
   }

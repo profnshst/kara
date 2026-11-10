@@ -40,26 +40,38 @@ MENU_WATCH_INTERVAL = 0.15
 def menu_is_open() -> bool:
     """Открыто ли НАШЕ всплывающее меню (меню трея).
 
-    Windows рисует меню отдельным окном класса «#32768». Проверяем ещё и PID:
-    чужие меню трогать нельзя. Нужно потому, что окно Кары теперь всегда «поверх
-    всех» (1.8.3) — и меню трея уходило под аватара (живая жалоба владельца
-    10.11.2026).
+    Windows рисует меню отдельным окном класса «#32768». Перебираем окна рабочего
+    стола и ищем среди них такое — СВОЁ (по PID), чужие меню трогать нельзя.
+
+    Проверять именно ``GetForegroundWindow()`` нельзя: pystray перед показом меню
+    вызывает SetForegroundWindow для СВОЕГО окна, и активным остаётся оно, а не
+    меню — живая проверка 10.11.2026 показала, что так меню не замечается вовсе.
+
+    Нужно потому, что окно Кары теперь всегда «поверх всех» (1.8.3) — и меню трея
+    уходило под аватара (жалоба владельца 10.11.2026).
     """
     if os.name != "nt":
         return False
     try:
         user32 = ctypes.windll.user32
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
-            return False
-        buffer = ctypes.create_unicode_buffer(64)
-        if not user32.GetClassNameW(hwnd, buffer, 64):
-            return False
-        if buffer.value != MENU_WINDOW_CLASS:
-            return False
-        pid = ctypes.c_ulong()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        return int(pid.value) == os.getpid()
+        found = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def callback(hwnd, _lparam):
+            buffer = ctypes.create_unicode_buffer(64)
+            if not user32.GetClassNameW(hwnd, buffer, 64):
+                return True
+            if buffer.value != MENU_WINDOW_CLASS:
+                return True
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) == os.getpid():
+                found.append(hwnd)
+                return False  # дальше искать нечего
+            return True
+
+        user32.EnumWindows(callback, 0)
+        return bool(found)
     except Exception:  # noqa: BLE001 — сторож не важнее работы Кары
         return False
 

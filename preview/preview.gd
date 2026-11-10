@@ -35,6 +35,34 @@ const TOPMOST_CHECK_S := 2.0
 #: С какого расхождения часы речи выравниваются по метке ядра «at» (порции
 #: досылки слов): ниже порога — это дрожь моста, а не уход липсинка.
 const LIPSYNC_RESYNC_S := 0.12
+
+# --- Жесты: слои по масштабу ------------------------------------------------
+# Естественное движение Кары без навязчивости, процедурно на скелете (встроенная
+# анимация модели — пустышка: 4 дорожки на одной кости). Слои складываются ПОВЕРХ
+# покоя и поверх взгляда/дыхания: дыхание (всегда) → акценты речи → редкие
+# шаблоны эмоций → руки, и только когда их видно. Всё ограничено по амплитуде и
+# всегда возвращается в покой; в тишине работает только дыхание.
+#: Ближе этого расстояния камеры руки не трогаем вовсе (в портрете видно только лицо).
+const GESTURE_NEAR_M := 0.7
+#: Дальше этого расстояния подключаются предплечья, кисти и пальцы.
+const GESTURE_FAR_M := 1.4
+#: Ширина плавного перехода веса слоя по расстоянию, м.
+const GESTURE_FADE_M := 0.35
+#: Скорость сглаживания веса при смене масштаба, 1/с (без скачка).
+const GESTURE_WEIGHT_SMOOTH := 2.5
+#: Лимиты отклонений от покоя, градусы.
+const GESTURE_SHOULDER_DEG := 4.0
+const GESTURE_ARM_DEG := 12.0
+const GESTURE_FINGER_DEG := 8.0
+const GESTURE_HEAD_DEG := 6.0
+const GESTURE_ACCENT_HEAD_DEG := 2.6
+const GESTURE_EMOTION_HEAD_DEG := 3.2
+const GESTURE_BREATH_HEAD_DEG := 1.4
+#: Паузы между жестами, с: речь — редко и не на каждое слово, эмоции — совсем редко.
+const GESTURE_SPEECH_GAP := Vector2(1.5, 3.0)
+const GESTURE_EMOTION_GAP := Vector2(6.0, 10.0)
+#: Ниже этого импульс жеста считается погасшим (кости возвращаются в покой).
+const GESTURE_IMPULSE_END := 0.02
 #: Быстрый двойной Esc — аварийный стоп (глушит выполнение инструментов, не выход).
 const STOP_CONFIRM_MS := 600
 const BACKOFF_STEPS: Array[float] = [1.0, 2.0, 4.0, 8.0, 30.0]
@@ -219,6 +247,57 @@ var word_cur := 0
 var lipsync_resyncs := 0
 #: Последний сдвиг часов речи, с (плюс — губы были впереди звука).
 var lipsync_shift_s := 0.0
+
+# --- жесты: состояние слоёв -------------------------------------------------
+#: Готовы ли жесты (есть скелет и найдены кости рук).
+var gesture_ready := false
+#: Индексы костей по слоям: плечи (ключицы+плечи), руки (предплечья+кисти), пальцы.
+var gesture_shoulder_bones: Array[int] = []
+var gesture_hand_bones: Array[int] = []
+var gesture_finger_bones: Array[int] = []
+var gesture_arm_bones: Array[int] = []
+#: Индекс кости → её локальная поза покоя (снята после _relax_arms).
+var gesture_rest := {}
+#: Индекс кости → сторона (+1 левая, -1 правая): знак подъёма плеча/кисти.
+var gesture_side_of := {}
+#: Сглаженный вес слоёв по масштабу: 0 — слой выключен, кости не пишем.
+var gesture_weight_near := 0.0
+var gesture_weight_far := 0.0
+#: Писали ли мы кости этого слоя (нужно, чтобы один раз вернуть их в покой).
+var gesture_wrote_near := false
+var gesture_wrote_far := false
+#: Повороты жестов для головы и груди: их домешивают _animate_gaze/_animate_breath
+#: в свою единственную запись кости (один писатель на кость за кадр).
+var gesture_head_q := Quaternion.IDENTITY
+var gesture_chest_q := Quaternion.IDENTITY
+#: Импульс жеста: age < 0 — жест не идёт; иначе растёт и гаснет.
+var gesture_speech_age := -1.0
+var gesture_speech_amp := 0.0
+var gesture_speech_kind := ""
+var gesture_speech_side := 1.0
+var gesture_emotion_age := -1.0
+var gesture_emotion_amp := 0.0
+var gesture_emotion_kind := ""
+var gesture_emotion_side := 1.0
+#: Предыдущий шаблон эмоции — подряд не повторяем.
+var gesture_emotion_last := ""
+#: Морфный акцент (бровь) от акцентов речи: 0..0.25.
+var gesture_brow := 0.0
+#: Ожидание следующего жеста, с.
+var gesture_speech_wait := 0.0
+var gesture_emotion_wait := 0.0
+#: Общая пауза между ЛЮБЫМИ двумя жестами: слои не должны накладываться.
+var gesture_gap_wait := 0.0
+#: Последнее слово, на котором начинали акцент (акценты привязаны к словам).
+var gesture_word_last := -1
+#: Счётчики и замеры для проверок: сколько жестов, минимальная пауза, отклонения.
+var gesture_events := 0
+var gesture_speech_events := 0
+var gesture_emotion_events := 0
+var gesture_last_event_time := -1.0
+var gesture_min_gap := INF
+var gesture_max_head_deg := 0.0
+var gesture_max_arm_deg := 0.0
 var model_index := 2
 var cam_min := 1.0
 var cam_max := 5.5
@@ -477,6 +556,9 @@ func _process(delta: float) -> void:
 	_animate_face(delta)
 	_animate_mouth(delta)
 	_animate_emotion(delta)
+	# Жесты считаем ДО взгляда и дыхания: их повороты домешиваются в ТУ ЖЕ
+	# запись кости (один писатель на кость за кадр — иначе повороты копились бы).
+	_animate_gestures(delta)
 	_animate_gaze(delta)
 	_animate_breath(delta)
 	_check_chat_timeout()
@@ -501,6 +583,14 @@ func _load_model(index: int) -> void:
 	face_idx.clear()
 	viseme_shapes.clear()
 	model_error = ""
+	# Скелет прежней модели освобождается вместе с аватаром: держать ссылки и
+	# позы покоя жестов нельзя (иначе обращение к освобождённому узлу).
+	face_sk = null
+	head_bone = -1
+	eye_l = -1
+	eye_r = -1
+	spine_bone = -1
+	_setup_gestures()
 	if index < 0 or index >= MODELS.size():
 		push_warning("[model] индекс %d вне диапазона — беру 0" % index)
 		index = 0
@@ -525,6 +615,9 @@ func _load_model(index: int) -> void:
 	_find_face_mesh(avatar)
 	_setup_face(avatar)
 	_relax_arms()
+	# Позу покоя рук запоминаем ПОСЛЕ _relax_arms: жесты домешиваются поверх неё,
+	# а не поверх bind-позы (иначе руки «выпрямлялись» бы по швам).
+	_setup_gestures()
 	_apply_camera(index)
 	_apply_window_alpha()
 	gaze_mode = "camera"
@@ -1323,6 +1416,9 @@ func _animate_emotion(delta: float) -> void:
 	for key: String in face_idx:
 		var idx := int(face_idx[key])
 		var tgt := float(emot_tgt.get(key, 0.0))
+		# Морфный акцент жеста (бровь) — поверх эмоции состояния.
+		if key == "brow_inner_up" and gesture_brow > 0.0:
+			tgt = clampf(tgt + gesture_brow, 0.0, 1.0)
 		var cur := face_mesh.get_blend_shape_value(idx)
 		if absf(cur - tgt) < 0.0015:
 			# Эмоция не меняется — запись в морф не нужна.
@@ -1369,7 +1465,8 @@ func _animate_gaze(delta: float) -> void:
 	gaze_cur = gaze_cur.slerp(want, 1.0 - exp(-16.0 * delta)).normalized()
 	gaze_head = gaze_head.slerp(want, 1.0 - exp(-3.5 * delta)).normalized()
 	var nod := deg_to_rad(sin(bob_time * 4.0)) * 1.2 if bridge_state == "talking" else 0.0
-	var q_head := _gaze_delta_q(base, gaze_head, 0.55, 0.45, nod)
+	# Жест (кивок/наклон/дыхание головы) домешивается в ту же запись кости.
+	var q_head := gesture_head_q * _gaze_delta_q(base, gaze_head, 0.55, 0.45, nod)
 	_apply_bone_delta(head_bone, q_head)
 	var q_eyes := _gaze_delta_q(base, gaze_cur, 1.0, 1.0, 0.0)
 	_apply_bone_delta(eye_l, q_eyes)
@@ -1452,7 +1549,276 @@ func _apply_bone_delta(idx: int, q: Quaternion) -> void:
 func _animate_breath(delta: float) -> void:
 	if face_sk == null or spine_bone < 0:
 		return
-	_apply_bone_delta(spine_bone, Quaternion(Vector3(1, 0, 0), sin(bob_time * 1.3 - 0.6) * deg_to_rad(0.35) + sin(bob_time * 0.55) * deg_to_rad(0.15)))
+	# Поворот жестов (грудь) домешивается в ту же запись — взгляд/дыхание не ломаем.
+	var breath := Quaternion(Vector3(1, 0, 0), sin(bob_time * 1.3 - 0.6) * deg_to_rad(0.35) + sin(bob_time * 0.55) * deg_to_rad(0.15))
+	_apply_bone_delta(spine_bone, gesture_chest_q * breath)
+
+# --- Жесты: слои по масштабу ------------------------------------------------
+# Слои складываются ПОВЕРХ покоя и поверх взгляда/дыхания:
+#   1) дыхание — всегда и на любом масштабе (это единственное, что живёт в тишине);
+#   2) акценты речи — по словам, редко (раз в 1,5–3 с, не на каждое слово);
+#   3) шаблоны эмоций — совсем редко (раз в 6–10 с, один и тот же не подряд);
+#   4) руки — только когда их видно: ближе 0,7 м не трогаем вовсе, 0,7–1,4 м
+#      подключаются ключицы и плечи, дальше 1,4 м — предплечья, кисти и пальцы.
+# Каждый жест — плавный импульс (0 → максимум → затухание → покой), поэтому
+# рывков нет и в покой всё возвращается само. Если слой выключен по расстоянию,
+# кости не пишутся вообще.
+
+func _setup_gestures() -> void:
+	# Кости рук ищем по имени: «Bip01 L/R Clavicle/UpperArm/Forearm/Hand/Finger*».
+	# Позу покоя снимаем ПОСЛЕ _relax_arms: жесты домешиваются поверх неё.
+	gesture_ready = false
+	gesture_shoulder_bones = []
+	gesture_hand_bones = []
+	gesture_finger_bones = []
+	gesture_arm_bones = []
+	gesture_rest.clear()
+	gesture_side_of.clear()
+	gesture_weight_near = 0.0
+	gesture_weight_far = 0.0
+	gesture_wrote_near = false
+	gesture_wrote_far = false
+	gesture_speech_age = -1.0
+	gesture_emotion_age = -1.0
+	gesture_emotion_last = ""
+	gesture_brow = 0.0
+	gesture_word_last = -1
+	if face_sk == null:
+		return
+	for i in face_sk.get_bone_count():
+		var n := face_sk.get_bone_name(i)
+		if not (n.begins_with("Bip01 L ") or n.begins_with("Bip01 R ")):
+			continue
+		if n.contains("Finger"):
+			gesture_finger_bones.append(i)
+		elif n.contains("Forearm") or n.contains("Hand"):
+			gesture_hand_bones.append(i)
+		elif n.contains("Clavicle") or n.contains("UpperArm"):
+			gesture_shoulder_bones.append(i)
+		else:
+			continue
+		gesture_arm_bones.append(i)
+		gesture_side_of[i] = 1.0 if n.begins_with("Bip01 L ") else -1.0
+	for idx in gesture_arm_bones:
+		gesture_rest[idx] = face_sk.get_bone_pose_rotation(idx)
+	gesture_ready = not gesture_arm_bones.is_empty()
+
+func _gesture_impulse(age: float, tau: float) -> float:
+	# Плавный импульс жеста: плавный подъём до максимума (при t = tau), затем
+	# экспоненциальное затухание. Никаких рывков, и в покой возвращается сам:
+	# импульс ниже GESTURE_IMPULSE_END уже через ~2,6·tau.
+	if age < 0.0:
+		return 0.0
+	var x := age / maxf(tau, 0.05)
+	if x <= 1.0:
+		return x * exp(1.0 - x)
+	return exp(-2.4 * (x - 1.0))
+
+func _bone_pose_with(idx: int, base_local: Quaternion, q_extra: Quaternion) -> Quaternion:
+	# q_extra — поворот в пространстве скелета; домешивается поверх базовой позы,
+	# не затирая её (так же считает _apply_bone_delta, но без перезаписи покоя).
+	var parent := face_sk.get_bone_parent(idx)
+	var q_p := Quaternion.IDENTITY
+	if parent >= 0:
+		q_p = face_sk.get_bone_global_pose(parent).basis.get_rotation_quaternion()
+	return q_p.inverse() * q_extra * q_p * base_local
+
+func _gesture_write_arm(idx: int, axis: Vector3, deg: float) -> void:
+	if not gesture_rest.has(idx):
+		return
+	face_sk.set_bone_pose_rotation(idx, _bone_pose_with(idx, gesture_rest[idx], Quaternion(axis, deg_to_rad(deg))))
+
+func _gesture_deviation_deg(bones: Array[int]) -> float:
+	# Насколько кости ушли от покоя — по этому тесты и проверяют «вернулись в покой».
+	var worst := 0.0
+	if face_sk == null:
+		return 0.0
+	for idx in bones:
+		if not gesture_rest.has(idx):
+			continue
+		worst = maxf(worst, rad_to_deg(absf(face_sk.get_bone_pose_rotation(idx).angle_to(gesture_rest[idx]))))
+	return worst
+
+func _gesture_arm_max_deg() -> float:
+	return _gesture_deviation_deg(gesture_arm_bones)
+
+func _gesture_update_weights(delta: float) -> void:
+	var z := camera.position.z
+	var near_target := clampf((z - GESTURE_NEAR_M) / GESTURE_FADE_M, 0.0, 1.0)
+	var far_target := clampf((z - GESTURE_FAR_M) / GESTURE_FADE_M, 0.0, 1.0)
+	var k := 1.0 - exp(-GESTURE_WEIGHT_SMOOTH * delta)
+	gesture_weight_near = lerpf(gesture_weight_near, near_target, k)
+	gesture_weight_far = lerpf(gesture_weight_far, far_target, k)
+	if near_target <= 0.0 and gesture_weight_near < 0.01:
+		gesture_weight_near = 0.0
+	if far_target <= 0.0 and gesture_weight_far < 0.01:
+		gesture_weight_far = 0.0
+
+func _gesture_note_event(speech: bool) -> void:
+	if gesture_last_event_time >= 0.0:
+		gesture_min_gap = minf(gesture_min_gap, bob_time - gesture_last_event_time)
+	gesture_last_event_time = bob_time
+	# Общая пауза: речевые акценты и шаблоны эмоций не должны накладываться.
+	gesture_gap_wait = randf_range(GESTURE_SPEECH_GAP.x, GESTURE_SPEECH_GAP.y)
+	gesture_events += 1
+	if speech:
+		gesture_speech_events += 1
+	else:
+		gesture_emotion_events += 1
+
+func _gesture_start_speech() -> void:
+	# Редкий акцент на слове: чаще кивок, реже наклон, иногда бровь.
+	var r := randf()
+	var kind := "nod"
+	if r < 0.5:
+		kind = "nod"
+	elif r < 0.8:
+		kind = "tilt"
+	else:
+		kind = "brow"
+	gesture_speech_kind = kind
+	gesture_speech_amp = randf_range(0.55, 1.0)
+	gesture_speech_side = 1.0 if randf() < 0.5 else -1.0
+	gesture_speech_age = 0.0
+	gesture_speech_wait = randf_range(GESTURE_SPEECH_GAP.x, GESTURE_SPEECH_GAP.y)
+	_gesture_note_event(true)
+
+func _gesture_start_emotion() -> void:
+	# Шаблон под состояние; один и тот же подряд не повторяем.
+	var kinds := ["nod", "tilt", "lift"]
+	var kind := gesture_emotion_last
+	for _try in 4:
+		kind = kinds[randi() % kinds.size()]
+		if kind != gesture_emotion_last:
+			break
+	gesture_emotion_last = kind
+	gesture_emotion_kind = kind
+	gesture_emotion_amp = randf_range(0.6, 1.0)
+	gesture_emotion_side = 1.0 if randf() < 0.5 else -1.0
+	gesture_emotion_age = 0.0
+	gesture_emotion_wait = randf_range(GESTURE_EMOTION_GAP.x, GESTURE_EMOTION_GAP.y)
+	_gesture_note_event(false)
+
+func _gesture_drive() -> Dictionary:
+	# Активный жест: эмоция приоритетнее речевого акцента (она реже и заметнее).
+	var drive := 0.0
+	var side := 1.0
+	var kind := ""
+	if gesture_emotion_age >= 0.0:
+		drive = _gesture_impulse(gesture_emotion_age, 0.9) * gesture_emotion_amp
+		side = gesture_emotion_side
+		kind = gesture_emotion_kind
+	elif gesture_speech_age >= 0.0:
+		drive = _gesture_impulse(gesture_speech_age, 0.35) * gesture_speech_amp
+		side = gesture_speech_side
+		kind = gesture_speech_kind
+	return {"drive": drive, "side": side, "kind": kind}
+
+func _animate_gestures(delta: float) -> void:
+	if face_sk == null:
+		return
+	var talking := bridge_state == "talking"
+
+	# --- 1. Импульсы: гасим отработавшие и запускаем новые ------------------
+	if gesture_speech_age >= 0.0:
+		gesture_speech_age += delta
+		if _gesture_impulse(gesture_speech_age, 0.35) < GESTURE_IMPULSE_END:
+			gesture_speech_age = -1.0
+			gesture_brow = 0.0
+	if gesture_emotion_age >= 0.0:
+		gesture_emotion_age += delta
+		if _gesture_impulse(gesture_emotion_age, 0.9) < GESTURE_IMPULSE_END:
+			gesture_emotion_age = -1.0
+	if talking:
+		gesture_speech_wait -= delta
+		gesture_gap_wait -= delta
+		# Акцент привязан к слову: новое слово — повод, но не каждое.
+		if not speech_words.is_empty() and word_cur != gesture_word_last:
+			gesture_word_last = word_cur
+			if gesture_speech_age < 0.0 and gesture_speech_wait <= 0.0 and gesture_gap_wait <= 0.0 and randf() < 0.6:
+				_gesture_start_speech()
+		gesture_emotion_wait -= delta
+		if gesture_emotion_age < 0.0 and gesture_speech_age < 0.0 and gesture_emotion_wait <= 0.0 and gesture_gap_wait <= 0.0:
+			_gesture_start_emotion()
+	else:
+		# Тишина: слои речи и эмоций молчат — работает только дыхание.
+		gesture_speech_wait = randf_range(GESTURE_SPEECH_GAP.x, GESTURE_SPEECH_GAP.y)
+		gesture_emotion_wait = randf_range(GESTURE_EMOTION_GAP.x, GESTURE_EMOTION_GAP.y)
+		gesture_brow = 0.0
+
+	# --- 2. Голова и грудь: дыхание + акцент/шаблон ПОВЕРХ взгляда ----------
+	var drive := _gesture_drive()
+	var amp := float(drive["drive"])
+	var side := float(drive["side"])
+	var kind := str(drive["kind"])
+	# Дыхание: у головы и груди разные фазы, амплитуда — доли градуса.
+	var pitch := sin(bob_time * 1.25 + 1.7) * GESTURE_BREATH_HEAD_DEG * 0.45
+	var roll := 0.0
+	if amp > 0.0:
+		var deg := GESTURE_EMOTION_HEAD_DEG if gesture_emotion_age >= 0.0 else GESTURE_ACCENT_HEAD_DEG
+		match kind:
+			"nod":
+				pitch -= deg * amp
+			"tilt":
+				roll += deg * amp * side
+			"lift":
+				pitch += deg * 0.8 * amp
+			"brow":
+				gesture_brow = 0.25 * amp
+				pitch -= deg * 0.4 * amp
+	pitch = clampf(pitch, -GESTURE_HEAD_DEG, GESTURE_HEAD_DEG)
+	roll = clampf(roll, -GESTURE_HEAD_DEG, GESTURE_HEAD_DEG)
+	gesture_max_head_deg = maxf(gesture_max_head_deg, maxf(absf(pitch), absf(roll)))
+	# Голову и грудь сами НЕ пишем: поворот жеста домешивают _animate_gaze и
+	# _animate_breath в свои записи — так на каждую кость ровно один писатель за
+	# кадр и повороты не накапливаются.
+	gesture_head_q = Quaternion(Vector3.RIGHT, deg_to_rad(pitch)) * Quaternion(Vector3.FORWARD, deg_to_rad(roll))
+	var chest := sin(bob_time * 1.25 - 0.4) * GESTURE_BREATH_HEAD_DEG * 0.35
+	gesture_chest_q = Quaternion(Vector3.RIGHT, deg_to_rad(chest))
+
+	# --- 3. Руки: по масштабу и только пока идёт жест -----------------------
+	_gesture_update_weights(delta)
+	_gesture_apply_arms(amp, side, kind)
+
+func _gesture_apply_arms(amp: float, side: float, kind: String) -> void:
+	var near_on := gesture_weight_near > 0.0 and amp > 0.0
+	var far_on := gesture_weight_far > 0.0 and amp > 0.0
+	# Плечи и ключицы (0,7–1,4 м): лёгкий подъём, ≤4°.
+	if near_on:
+		var shoulder_deg := GESTURE_SHOULDER_DEG * amp * gesture_weight_near
+		for idx in gesture_shoulder_bones:
+			var s := float(gesture_side_of.get(idx, 1.0))
+			# «Радость» поднимает оба плеча, остальные шаблоны — только своё.
+			if kind == "lift" or absf(s - side) < 0.5:
+				_gesture_write_arm(idx, Vector3.FORWARD, shoulder_deg * s)
+		gesture_wrote_near = true
+	elif gesture_wrote_near:
+		# Слой выключился (камера ушла в портрет) — один раз возвращаем в покой.
+		for idx in gesture_shoulder_bones:
+			_gesture_write_arm(idx, Vector3.FORWARD, 0.0)
+		gesture_wrote_near = false
+	# Предплечья, кисти и пальцы (дальше 1,4 м): мягкие жесты, ≤12°, пальцы ≤8°.
+	if far_on:
+		var arm_deg := GESTURE_ARM_DEG * amp * gesture_weight_far
+		var finger_deg := GESTURE_FINGER_DEG * (0.35 + 0.65 * amp) * gesture_weight_far
+		var bend := arm_deg * (0.7 if kind == "lift" else 0.55)
+		for idx in gesture_hand_bones:
+			var s := float(gesture_side_of.get(idx, 1.0))
+			# Локоть вперёд (одинаково для обеих рук) + лёгкий разворот в сторону.
+			_gesture_write_arm(idx, Vector3.RIGHT, -bend)
+			_gesture_write_arm(idx, Vector3.FORWARD, arm_deg * 0.25 * s)
+		for idx in gesture_finger_bones:
+			var s2 := float(gesture_side_of.get(idx, 1.0))
+			# «Мягкая кисть»: пальцы чуть согнуты, без «клешни».
+			_gesture_write_arm(idx, Vector3.FORWARD, -finger_deg * s2)
+		gesture_wrote_far = true
+	elif gesture_wrote_far:
+		for idx in gesture_hand_bones:
+			_gesture_write_arm(idx, Vector3.RIGHT, 0.0)
+		for idx in gesture_finger_bones:
+			_gesture_write_arm(idx, Vector3.FORWARD, 0.0)
+		gesture_wrote_far = false
+	gesture_max_arm_deg = maxf(gesture_max_arm_deg, _gesture_arm_max_deg())
 
 func _animate_face(delta: float) -> void:
 	if face_mesh == null or blink_shape < 0:

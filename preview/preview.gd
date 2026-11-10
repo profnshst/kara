@@ -167,6 +167,9 @@ var visibility_state := ""
 var visibility_send_callable := Callable()
 #: Сколько раз окно возвращали в верхнюю полосу Z-порядка (для проверок и лога).
 var topmost_reasserts := 0
+#: Пауза «поверх всех»: ядро держит её, пока открыто меню трея (иначе меню
+#: уходит под всегда-сверху аватар). Пока пауза активна, _ensure_on_top молчит.
+var topmost_paused := false
 #: Пауза до следующей страховочной проверки «поверх всех», с.
 var topmost_wait := TOPMOST_CHECK_S
 var fade_seconds := 1.0
@@ -721,6 +724,11 @@ func _ensure_on_top(force: bool = false) -> void:
 	# это повторная установка флага ALWAYS_ON_TOP: у Window её set_flag глушит
 	# повторы («значение не изменилось»), поэтому идём в DisplayServer напрямую —
 	# там вызова нет раннего возврата, и каждый вызов переставляет окно наверх.
+	if topmost_paused:
+		# Ядро держит паузу, пока открыто меню трея (его всплывающее окно иначе
+		# уходит под наш всегда-сверху аватар): поднимать окно нельзя ни по
+		# таймеру, ни после перерисовки/разворота.
+		return
 	if not force and chat_win != null and chat_win.visible and DisplayServer.window_is_focused(chat_win.get_window_id()):
 		# Повторный SetWindowPos у Godot идёт без SWP_NOACTIVATE (в исходнике
 		# движка флаг добавляется только для NO_FOCUS/POPUP-окон): пока владелец
@@ -730,6 +738,14 @@ func _ensure_on_top(force: bool = false) -> void:
 	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_ALWAYS_ON_TOP, true)
 	topmost_reasserts += 1
 	topmost_wait = TOPMOST_CHECK_S
+
+func _set_topmost_enabled(enabled: bool) -> void:
+	# «Поверх всех» — сразу для ВСЕХ своих окон: и аватар, и окно чата. Меню
+	# трея — обычное всплывающее окно Windows (#32768), и любое наше topmost-окно
+	# его перекроет, поэтому пауза снимает флаг у обоих.
+	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_ALWAYS_ON_TOP, enabled)
+	if chat_win != null:
+		chat_win.always_on_top = enabled
 
 func _restore_os_window() -> void:
 	# Главное окно Godot нельзя ни спрятать, ни показать средствами Window
@@ -1268,7 +1284,13 @@ func _animate_mouth(delta: float) -> void:
 					amp = 0.85 if slot >= 10 else 0.55
 					if slot == 1:
 						amp = 0.4
-	elif talking:
+	elif talking and speech_words.is_empty():
+		# Общая «болтовня» случайными виземами — ТОЛЬКО когда временной шкалы
+		# слов нет вовсе (например, файловый путь без слов). Пока в списке есть
+		# слова, рот обязан идти по ним: в паузах закрыт, после последнего слова
+		# закрыт, при отставании слов закрыт. Иначе Кара «шевелила губами между
+		# фразами»: как только speech_active гас или порция слов отставала от
+		# звука, управление уходило сюда и рот случайно шлёпал без звука.
 		viseme_wait -= delta
 		if viseme_wait <= 0.0:
 			viseme_wait = randf_range(0.09, 0.16)
@@ -1279,6 +1301,8 @@ func _animate_mouth(delta: float) -> void:
 			slot = viseme_idx
 			amp = viseme_amp
 	else:
+		# Ни слов, ни права на болтовню — рот закрыт (slot 0 и amp 0 ниже
+		# сводят все виземы к нулю).
 		viseme_idx = -1
 	var k := 1.0 - exp(-14.0 * delta)
 	for i in viseme_shapes.size():
@@ -1738,6 +1762,18 @@ func _handle_command(msg: Dictionary) -> void:
 			_update_hint()
 		"chat_open":
 			_chat_toggle()
+		"topmost_pause":
+			# Ядро заметило открытое меню трея (класс окна #32768): пока оно
+			# открыто, «поверх всех» приостановлено — иначе сторож _ensure_on_top
+			# поднимает аватар каждые 2 с и меню проваливается под него.
+			topmost_paused = true
+			_set_topmost_enabled(false)
+			_update_hint()
+		"topmost_resume":
+			topmost_paused = false
+			_set_topmost_enabled(true)
+			_ensure_on_top(true)
+			_update_hint()
 		"quit":
 			get_tree().quit()
 
@@ -1854,8 +1890,10 @@ func _build_chat_window() -> void:
 	chat_win.title = "Кара — диалог"
 	chat_win.size = Vector2i(432, 560)
 	chat_win.min_size = Vector2i(360, 420)
-	# Диалог должен быть поверх остальных окон всё время своей жизни.
-	chat_win.always_on_top = true
+	# Диалог должен быть поверх остальных окон всё время своей жизни. Кроме
+	# паузы «поверх всех»: она держится, пока открыто меню трея, — иначе чат
+	# перекроет это меню (см. topmost_paused и _set_topmost_enabled).
+	chat_win.always_on_top = not topmost_paused
 	chat_win.visible = false
 	chat_win.files_dropped.connect(_chat_files_dropped)
 	# Файлы принимаем и в ГЛАВНОМ окне: если курсор над аватаром, событие
@@ -2023,8 +2061,9 @@ func _request_emergency_stop() -> void:
 func _chat_open(grab_focus: bool) -> void:
 	if chat_win == null:
 		_build_chat_window()
-	# Поднимаем поверх остальных окон и при повторном показе.
-	chat_win.always_on_top = true
+	# Поднимаем поверх остальных окон и при повторном показе — но не во время
+	# паузы «поверх всех» (она держится, пока открыто меню трея).
+	chat_win.always_on_top = not topmost_paused
 	if not chat_win.visible:
 		chat_win.show()
 		if not chat_placed:
@@ -2365,10 +2404,11 @@ func _chat_link_markup(url: String, title: String) -> String:
 
 func _chat_show(msg: Dictionary) -> void:
 	# Окно показываем сами, но фокус не забираем: пользователь может печатать
-	# в другом приложении. Диалог всегда поверх остальных окон.
+	# в другом приложении. Диалог всегда поверх остальных окон, кроме паузы
+	# «поверх всех» (пока открыто меню трея).
 	_chat_open(false)
 	if chat_win != null:
-		chat_win.always_on_top = true
+		chat_win.always_on_top = not topmost_paused
 	# Типы полей проверяем: null/число/объект вместо строки просто игнорируются.
 	var title: Variant = msg.get("title", "")
 	if title is String and not (title as String).strip_edges().is_empty():

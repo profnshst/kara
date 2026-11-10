@@ -3,6 +3,10 @@
 #
 #   pwsh -File scripts\verify_stage.ps1
 $ErrorActionPreference = 'Stop'
+# Проверка запускает комплектный Python (tkinter, библиотеки документов). Без этого
+# запрета он оставляет в стенде .pyc с путями нашей машины — и следующая сборка
+# уносит их в установщик (живая находка 10.11.2026: 416 файлов с путём F:\Кара).
+$env:PYTHONDONTWRITEBYTECODE = '1'
 $root = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $root 'installer\stage\Kara'
 $problems = @()

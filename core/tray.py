@@ -12,8 +12,11 @@
 
 import asyncio
 import base64
+import ctypes
+import os
 import subprocess
 import threading
+import time
 import winreg
 
 from . import log, paths
@@ -28,6 +31,60 @@ APP_NAME = "Kara"
 #: в «О программе» сама (см. contact_line()).
 AUTHOR_EMAIL = ""
 ABOUT_TITLE = "О программе — Кара"
+#: Класс окна всплывающего меню Windows: по нему видно, что меню трея открыто.
+MENU_WINDOW_CLASS = "#32768"
+#: Как часто сторож проверяет, не открылось ли меню, секунды.
+MENU_WATCH_INTERVAL = 0.15
+
+
+def menu_is_open() -> bool:
+    """Открыто ли НАШЕ всплывающее меню (меню трея).
+
+    Windows рисует меню отдельным окном класса «#32768». Проверяем ещё и PID:
+    чужие меню трогать нельзя. Нужно потому, что окно Кары теперь всегда «поверх
+    всех» (1.8.3) — и меню трея уходило под аватара (живая жалоба владельца
+    10.11.2026).
+    """
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        buffer = ctypes.create_unicode_buffer(64)
+        if not user32.GetClassNameW(hwnd, buffer, 64):
+            return False
+        if buffer.value != MENU_WINDOW_CLASS:
+            return False
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value) == os.getpid()
+    except Exception:  # noqa: BLE001 — сторож не важнее работы Кары
+        return False
+
+
+def watch_menu(should_stop, send, is_open=menu_is_open) -> None:
+    """Просит окно приостановить «поверх всех», пока открыто меню трея.
+
+    Иначе меню проваливается под аватар. Команды шлём только на переходах
+    (открылось/закрылось), чтобы не дёргать окно каждые 0.15 с.
+    """
+    paused = False
+    while not should_stop():
+        try:
+            opened = is_open()
+            if opened and not paused:
+                send("topmost_pause")
+                paused = True
+                _log.debug("Меню трея открыто — «поверх всех» приостановлен")
+            elif not opened and paused:
+                send("topmost_resume")
+                paused = False
+                _log.debug("Меню трея закрыто — «поверх всех» возвращён")
+        except Exception as e:  # noqa: BLE001
+            _log.debug("Сторож меню: %s", e.__class__.__name__)
+        time.sleep(MENU_WATCH_INTERVAL)
 
 
 def contact_line() -> str:
@@ -313,7 +370,18 @@ def start_tray(kara, loop) -> None:
     img.load()
     icon = pystray.Icon("Kara", img, "Кара — голосовой ассистент", menu)
 
+    stop_watch = threading.Event()
+
     def setup(icon_) -> None:
         icon_.visible = True
+        #: Сторож меню: пока открыто меню трея, окно Кары отпускает «поверх
+        #: всех» — иначе меню проваливается под аватар (жалоба владельца
+        #: 10.11.2026). Запускаем только для настоящей иконки pystray: в
+        #: проверках иконка подменяется, и лишний поток там не нужен.
+        if type(icon_).__module__.startswith("pystray"):
+            threading.Thread(
+                target=watch_menu, args=(stop_watch.is_set, send), daemon=True
+            ).start()
+            _log.info("Сторож меню трея запущен")
 
     threading.Thread(target=lambda: icon.run(setup=setup), daemon=True).start()

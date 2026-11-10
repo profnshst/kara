@@ -202,8 +202,39 @@ func _run() -> void:
 	await _frames(2)
 	_check("после закрытия чата окно снова подтверждает «поверх всех»", _reasserts() > before)
 
+	# --- пауза «поверх всех» на время меню трея ----------------------------
+	# Меню трея — обычное всплывающее окно Windows, и всегда-сверху аватар его
+	# перекрывает. Ядро шлёт topmost_pause, пока меню открыто, и topmost_resume
+	# после. На паузе сторож _ensure_on_top обязан молчать.
+	await _step("9 пауза «поверх всех» — меню трея открыто")
+	preview._chat_open(true)
+	await _frames(10)
+	chat = preview.get("chat_win")
+	preview._handle_command({"command": "topmost_pause"})
+	await _frames(2)
+	_check("пауза включена", bool(preview.get("topmost_paused")))
+	_check("пауза сняла флаг у главного окна", not _flag())
+	_check("пауза сняла флаг у окна чата", chat != null and not bool(chat.always_on_top))
+	before = _reasserts()
+	# Три «тика» сторожа: подталкиваем таймер, но поднимать окно нельзя.
+	preview.set("topmost_wait", 0.0)
+	await _frames(40)
+	_check("на паузе сторож не поднимает окно (%d → %d)" % [before, _reasserts()], _reasserts() == before)
+	_check("на паузе флаг не вернулся", not _flag())
+	_check("пауза не тронула видимость (альфа %.2f)" % _alpha(), _alpha() > 0.9)
+	_check("пауза не тронула passthrough (точек: %d)" % _poly_size(), _poly_size() == 4)
+	_check("пауза не тронула режим перетаскивания", not bool(preview.get("drag_mode")))
+	preview._handle_command({"command": "topmost_resume"})
+	await _frames(2)
+	_check("возврат снял паузу", not bool(preview.get("topmost_paused")))
+	_check("возврат вернул флаг главному окну", _flag())
+	_check("возврат вернул флаг окну чата", chat != null and bool(chat.always_on_top))
+	_check("возврат поднял окно наверх (%d → %d)" % [before, _reasserts()], _reasserts() > before)
+	preview._chat_hide()
+	await _frames(4)
+
 	# --- ничего не сломали --------------------------------------------------
-	await _step("9 пасстхру и перетаскивание не сломаны")
+	await _step("10 пасстхру и перетаскивание не сломаны")
 	_check("после возврата форма по силуэту (%d точек)" % _poly_size(), _poly_size() == 4)
 	preview._set_drag_mode(true)
 	await _frames(2)

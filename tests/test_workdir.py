@@ -329,5 +329,111 @@ class CommandErrorTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn("маркер.txt", out)
 
 
+class PowerShellChoiceTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Команды идут через pwsh 7, если он есть: в 5.1 нет -Parallel."""
+
+    def test_prefers_pwsh_when_available(self):
+        fake = str(self.tmp / "pwsh.exe")
+
+        def which(name):
+            return fake if name == "pwsh" else None
+
+        with mock.patch.object(builtin.shutil, "which", which):
+            self.assertEqual(builtin._powershell_exe(), fake)
+            with mock.patch.object(builtin.subprocess, "Popen") as popen:
+                builtin._launch_command("$v = 1; $v", str(self.tmp))
+        self.assertEqual(popen.call_args[0][0][0], fake, "команда должна идти через pwsh")
+
+    def test_falls_back_to_windows_powershell(self):
+        legacy = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+        def which(name):
+            return legacy if name == "powershell" else None
+
+        with mock.patch.object(builtin.shutil, "which", which), mock.patch.object(
+            builtin, "PWSH_KNOWN_PATHS", ()
+        ):
+            self.assertEqual(builtin._powershell_exe(), legacy)
+            with mock.patch.object(builtin.subprocess, "Popen") as popen:
+                builtin._launch_command("$v = 1; $v", str(self.tmp))
+        self.assertEqual(popen.call_args[0][0][0], legacy)
+
+    def test_known_install_path_is_used_without_path(self):
+        fake = self.tmp / "pwsh.exe"
+        fake.write_text("", encoding="utf-8")
+        with mock.patch.object(builtin.shutil, "which", lambda name: None), mock.patch.object(
+            builtin, "PWSH_KNOWN_PATHS", (str(fake),)
+        ):
+            self.assertEqual(builtin._powershell_exe(), str(fake))
+
+    def test_model_written_powershell_is_rewritten_to_pwsh(self):
+        exe = r"C:\Program Files\PowerShell\7\pwsh.exe"
+        self.assertTrue(
+            builtin._rewrite_powershell_head('powershell -File "x.ps1"', exe).startswith(
+                '"%s"' % exe
+            )
+        )
+        self.assertEqual(
+            builtin._rewrite_powershell_head('powershell.exe -Command "1"', exe),
+            '"%s" -Command "1"' % exe,
+        )
+
+    def test_explicit_path_is_not_rewritten(self):
+        legacy = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -File x.ps1"
+        self.assertEqual(
+            builtin._rewrite_powershell_head(legacy, r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            legacy,
+        )
+        self.assertEqual(
+            builtin._rewrite_powershell_head("pwsh -File x.ps1", r"C:\pwsh.exe"),
+            "pwsh -File x.ps1",
+        )
+
+    def test_workdir_is_set_for_every_launch_branch(self):
+        for command in ("$v = 1; $v", 'powershell -File "x.ps1"', "dir"):
+            with self.subTest(command=command):
+                with mock.patch.object(builtin.subprocess, "Popen") as popen:
+                    builtin._launch_command(command, str(self.tmp))
+                self.assertEqual(str(popen.call_args[1].get("cwd")), str(self.tmp))
+
+
+class ProcessCwdTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """cwd процесса ядра: рабочая папка при старте и при смене."""
+
+    def test_chdir_on_start_and_on_change(self):
+        first = self.tmp / "Первая"
+        second = self.tmp / "Вторая"
+        first.mkdir()
+        second.mkdir()
+        kara = make_kara({"workdir": str(first)})
+        calls = []
+        with mock.patch.object(main_mod.os, "chdir", lambda path: calls.append(path)):
+            self.assertEqual(kara._workdir().resolve(), first.resolve())
+            self.assertEqual(len(calls), 1, "cwd не выставлен при старте")
+            self.assertEqual(Path(calls[0]).resolve(), first.resolve())
+            kara.settings["workdir"] = str(second)
+            self.assertEqual(kara._workdir().resolve(), second.resolve())
+        self.assertEqual(len(calls), 2, "cwd не выставлен при смене папки")
+        self.assertEqual(Path(calls[1]).resolve(), second.resolve())
+
+    def test_chdir_failure_does_not_break_workdir(self):
+        folder = self.tmp / "Папка"
+        folder.mkdir()
+        kara = make_kara({"workdir": str(folder)})
+
+        def boom(path):
+            raise OSError(13, "нельзя")
+
+        with mock.patch.object(main_mod.os, "chdir", boom):
+            self.assertEqual(kara._workdir().resolve(), folder.resolve())
+
+    def test_defaults_never_include_profile_root(self):
+        kara = make_kara()
+        home = Path.home().resolve()
+        for candidate in kara._default_workdirs():
+            self.assertNotEqual(candidate.resolve(), home)
+            self.assertEqual(candidate.name, main_mod.SAVE_DIR_NAME)
+
+
 if __name__ == "__main__":
     unittest.main()

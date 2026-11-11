@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import subprocess
 import threading
 import time
@@ -86,20 +88,71 @@ def _denied_hint(workdir) -> str:
     )
 
 
+#: Где искать PowerShell 7 (pwsh), если его нет в PATH. В Windows PowerShell 5.1
+#: нет `ForEach-Object -Parallel` и `-SkipCertificateCheck` — именно на этом у
+#: владельца ломался параллельный перебор MTProto-прокси (живая проверка: 5.1
+#: отвечает «Parameter set cannot be resolved», pwsh 7 — работает).
+PWSH_KNOWN_PATHS = (
+    r"C:\Program Files\PowerShell\7\pwsh.exe",
+    r"C:\Program Files\PowerShell\7-preview\pwsh.exe",
+)
+
+
+def _powershell_exe() -> str:
+    """PowerShell для команд: pwsh 7, если есть, иначе Windows PowerShell 5.1.
+
+    Выбираем на каждом запуске (не кэшируем): установка pwsh подхватывается без
+    перезапуска Кары, а тесты могут подменить поиск.
+    """
+    found = shutil.which("pwsh")
+    if found:
+        return found
+    for candidate in PWSH_KNOWN_PATHS:
+        try:
+            if Path(candidate).exists():
+                return candidate
+        except OSError:
+            continue
+    return shutil.which("powershell") or "powershell"
+
+
+def _rewrite_powershell_head(command: str, exe: str) -> str:
+    """Подменяет ведущий «powershell» на выбранный pwsh, не трогая явный путь.
+
+    «powershell -File x.ps1» → «"C:\\…\\pwsh.exe" -File x.ps1». Если строка
+    начинается с пути («C:\\…\\powershell.exe …») — не переписываем: человек
+    знал, что звал, и подменять его выбор нельзя.
+    """
+    if not exe or exe.lower() in ("powershell", "powershell.exe"):
+        return command
+    stripped = command.lstrip()
+    match = re.match(r"(?i)^powershell(?:\.exe)?(?=\s|$)", stripped)
+    if not match:
+        return command
+    tail = stripped[match.end():]
+    token = '"%s"' % exe if " " in exe else exe
+    prefix = command[: len(command) - len(stripped)]
+    return prefix + token + tail
+
+
 def _launch_command(command: str, workdir: str):
     """Запускает команду, не портя её аргументы.
 
     Три случая:
     * модель уже написала полную строку PowerShell («powershell -File …») —
-      передаём её как есть, без cmd /c;
+      передаём её как есть (только ведущий «powershell» меняем на pwsh 7), без
+      cmd /c;
     * строка похожа на PowerShell, но без префикса — запускаем PowerShell,
       передавая команду ОДНИМ аргументом (так «$» и кавычки доходят целыми);
     * обычная команда — cmd через shell, как и раньше.
+
+    Во всех случаях команда выполняется в рабочей папке (`cwd`).
     """
+    exe = _powershell_exe()
     head = command.lstrip().lower()
     if head.startswith(("powershell", "pwsh")):
         return subprocess.Popen(
-            command,
+            _rewrite_powershell_head(command, exe),
             cwd=workdir,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -107,7 +160,7 @@ def _launch_command(command: str, workdir: str):
         )
     if _looks_like_powershell(command):
         return subprocess.Popen(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+            [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
             cwd=workdir,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

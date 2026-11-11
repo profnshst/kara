@@ -804,6 +804,13 @@ class Kara:
         _log.info("Ссылки из ответа показаны в окне: %d", len(fresh))
 
     async def start(self) -> None:
+        # Рабочая папка резолвится и проверяется сразу при старте, и там же
+        # выставляется cwd процесса: иначе он наследуется от лаунчера и команды
+        # без явного cwd работают не в папке Кары (живая жалоба владельца).
+        try:
+            self._workdir()
+        except Exception as e:  # noqa: BLE001 — старт важнее папки
+            _log.warning("Рабочая папка при старте не разобрана: %s", e.__class__.__name__)
         self._serve = asyncio.create_task(self.bridge.start())
         # Прогрев синтеза — фоном: он поднимает сеанс связи и заранее рендерит
         # заполняющую реакцию («Секунду…»), но запуск Кары задерживать не должен.
@@ -2448,6 +2455,31 @@ class Kara:
             % (raw, chosen)
         )
 
+    def _sync_process_cwd(self, directory: Path) -> None:
+        """Ставит текущую папку процесса в рабочую папку Кары.
+
+        Раньше cwd ядра наследовался от лаунчера (например, корень профиля), и
+        любой запуск БЕЗ явного cwd падал с «Отказано в доступе» — живая жалоба
+        владельца. Ничего не переносим и не удаляем: меняем только текущую папку
+        процесса. Приложение работает с абсолютными путями (paths.*), поэтому
+        смена cwd безопасна.
+        """
+        try:
+            current = Path.cwd()
+        except OSError:
+            current = None
+        if current == directory:
+            return
+        try:
+            os.chdir(str(directory))
+            _log.info("Текущая папка процесса: %s", directory)
+        except OSError as e:  # noqa: BLE001 — папка проверена выше, но всякое бывает
+            _log.warning(
+                "Не удалось сделать текущей папкой %s (%s)",
+                directory,
+                e.__class__.__name__,
+            )
+
     def _workdir(self) -> Path:
         """Рабочая папка: проверенная и пригодная для работы (одна точка).
 
@@ -2486,6 +2518,9 @@ class Kara:
         if raw and chosen != Path(raw):
             self._warn_workdir(raw, chosen, problem)
         self._workdir_cache = (raw, chosen)
+        # Держим cwd процесса в рабочей папке: тогда запуск без явного cwd
+        # безопасен (см. _sync_process_cwd).
+        self._sync_process_cwd(chosen)
         return chosen
 
     def _tools(self):

@@ -80,6 +80,25 @@ class RunCommandLaunch(_kara_testbase.KaraTestCase, unittest.TestCase):
         out = self._run("$s = 'МОЙ'; Write-Output ('var=' + $s)")
         self.assertIn("var=МОЙ", out, "переменная не дошла до PowerShell: %r" % out)
 
+    def test_commands_go_through_pwsh7_when_available(self):
+        """Живой сценарий владельца: в 5.1 нет ForEach-Object -Parallel."""
+        exe = builtin._powershell_exe()
+        if "pwsh" not in exe.lower():
+            self.skipTest("pwsh 7 не найден — параллельный перебор недоступен")
+        version = self._run("$PSVersionTable.PSVersion.Major")
+        self.assertIn("7", version, "команды должны идти через pwsh 7: %r" % version)
+        out = self._run(
+            "(1..4 | ForEach-Object -Parallel { $_ } -ThrottleLimit 2 | Sort-Object) -join ','"
+        )
+        self.assertIn("1,2,3,4", out, "параллельный перебор не выполнился: %r" % out)
+
+    def test_cwd_is_core_workdir(self):
+        """Команда без явного cwd не падает: cwd процесса — рабочая папка."""
+        marker = self.tmp / "тут-мы.txt"
+        marker.write_text("ok", encoding="utf-8")
+        out = self._run("cd")
+        self.assertIn(str(self.tmp), out.replace("/", "\\"), "cwd не наша папка: %r" % out)
+
     def test_nested_quotes_survive(self):
         out = self._run('Write-Output ("скобки=" + (2 + 2))')
         self.assertIn("скобки=4", out)

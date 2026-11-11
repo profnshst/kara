@@ -99,7 +99,15 @@ if (Test-Path -LiteralPath $exe) {
   try {
     [void]$stream.Seek($len - $tail, [System.IO.SeekOrigin]::Begin)
     $buffer = [byte[]]::new($tail)
-    $read = $stream.Read($buffer, 0, $tail)
+    # FileStream вправе вернуть меньше запрошенного, поэтому добираем в цикле:
+    # одиночный Read мог оставить подпись за пределами прочитанного и дать
+    # ложное «в PCK нет preview/settings.cfg» (нашлось инспекцией 11.11.2026).
+    $read = 0
+    while ($read -lt $tail) {
+      $got = $stream.Read($buffer, $read, $tail - $read)
+      if ($got -le 0) { break }
+      $read += $got
+    }
   } finally {
     $stream.Dispose()
   }

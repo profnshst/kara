@@ -212,8 +212,16 @@ class ShippedCodeTests(KaraTestCase, unittest.TestCase):
         self.assertTrue(used <= allowed_dlls, "неожиданные DLL: %s" % sorted(used - allowed_dlls))
         for path in (PROJECT_ROOT / "core").glob("*.py"):
             source = path.read_text(encoding="utf-8")
-            for forbidden in ("winrt", "Windows.UI", "windows.media", "Microsoft.UI"):
+            # Проверяем ЗАВИСИМОСТЬ от WinRT/UWP, а не любое упоминание строки:
+            # «Windows.UI.Core.CoreWindow» в core/tray.py — это ИМЯ КЛАССА ОКНА
+            # оболочки, с которым мы сравниваем найденные окна (панели скрытых
+            # значков и системные панели). Никакого WinRT там не вызывается.
+            for forbidden in ("winrt", "windows.media", "Microsoft.UI", "Windows.UI.Xaml"):
                 self.assertNotIn(forbidden, source, "%s использует %s" % (path.name, forbidden))
+            self.assertNotRegex(
+                source, r"(?m)^\s*(?:import|from)\s+Windows\.UI",
+                "%s импортирует WinRT" % path.name,
+            )
 
     def test_installer_guards_os_and_arch(self):
         iss = (PROJECT_ROOT / "installer" / "kara.iss").read_text(encoding="utf-8")

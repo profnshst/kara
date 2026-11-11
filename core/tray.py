@@ -443,6 +443,10 @@ def start_tray(kara, loop) -> None:
 
     def do_exit(icon, item) -> None:
         request_quit()
+        #: Сторож верхнего окна больше не нужен: без этого его поток жил бы до
+        #: конца процесса (вреда нет, он daemon, но путь останова был мёртвым —
+        #: нашлось инспекцией 11.11.2026).
+        stop_watch.set()
         icon.stop()
 
     def do_emergency_stop(icon, item) -> None:

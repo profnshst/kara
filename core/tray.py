@@ -13,6 +13,7 @@
 import asyncio
 import base64
 import ctypes
+import ctypes.wintypes
 import os
 import subprocess
 import threading
@@ -31,10 +32,117 @@ APP_NAME = "Kara"
 #: в «О программе» сама (см. contact_line()).
 AUTHOR_EMAIL = ""
 ABOUT_TITLE = "О программе — Кара"
-#: Класс окна всплывающего меню Windows: по нему видно, что меню трея открыто.
+#: Класс окна всплывающего меню Windows: по нему видно, что меню открыто.
 MENU_WINDOW_CLASS = "#32768"
+#: Панели оболочки, которые обязаны быть ВИДНЫ поверх окна Кары: «список программ
+#: в трее» (панель скрытых значков), системные панели (звук, сеть, календарь),
+#: «Пуск» и поиск. Живая жалоба владельца 11.11.2026: он открывает список
+#: программ в трее, а Кара через секунду снова сверху — меню не успеть открыть.
+#: Причина была в том, что сторож следил ТОЛЬКО за меню самой Кары.
+SHELL_MENU_CLASSES = ("#32768",)
+SHELL_FLYOUT_CLASSES = (
+    "NotifyIconOverflowWindow",              # панель скрытых значков (Windows 10)
+    "TopLevelWindowForOverflowXamlIsland",   # она же (Windows 11)
+    "Windows.UI.Core.CoreWindow",            # системные панели: звук, сеть, календарь
+    "XamlExplorerHostIslandWindow",          # «Пуск», поиск, быстрые настройки
+    "Shell_InputSwitchTopLevelWindow",       # переключатель раскладки
+)
+#: Панель задач. Она видна ВСЕГДА, поэтому учитываем её только под курсором —
+#: иначе Кара теряла бы «поверх всех» навсегда.
+SHELL_TASKBAR_CLASSES = ("Shell_TrayWnd", "Shell_SecondaryTrayWnd")
+#: Насколько расширяем прямоугольник панели задач при проверке курсора, пиксели.
+TASKBAR_CURSOR_MARGIN = 8
+#: Панель оболочки считаем «всплывающей», только если она заметно меньше экрана.
+#: Живая проверка 11.11.2026: `Windows.UI.Core.CoreWindow` бывает полноэкранной
+#: поверхностью (0,0)-(2560,1440), видимой ВСЕГДА — без этого фильтра Кара
+#: уступала бы верх постоянно.
+FLYOUT_MAX_SCREEN_SHARE = 0.8
 #: Как часто сторож проверяет, не открылось ли меню, секунды.
 MENU_WATCH_INTERVAL = 0.15
+
+
+def _visible_shell_windows() -> list:
+    """[(класс, (left, top, right, bottom))] для видимых окон верхнего уровня."""
+    if os.name != "nt":
+        return []
+    found = []
+    user32 = ctypes.windll.user32
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        buffer = ctypes.create_unicode_buffer(128)
+        if not user32.GetClassNameW(hwnd, buffer, 128):
+            return True
+        rect = ctypes.wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return True
+        found.append((buffer.value, (rect.left, rect.top, rect.right, rect.bottom)))
+        return True
+
+    user32.EnumWindows(callback, 0)
+    return found
+
+
+def _cursor_position():
+    """(x, y) курсора или None."""
+    if os.name != "nt":
+        return None
+    point = ctypes.wintypes.POINT()
+    if not ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
+        return None
+    return (point.x, point.y)
+
+
+def _point_in(rect, point) -> bool:
+    left, top, right, bottom = rect
+    return (left - TASKBAR_CURSOR_MARGIN) <= point[0] <= (right + TASKBAR_CURSOR_MARGIN) and (
+        top - TASKBAR_CURSOR_MARGIN
+    ) <= point[1] <= (bottom + TASKBAR_CURSOR_MARGIN)
+
+
+def _screen_size():
+    """(ширина, высота) экрана или None."""
+    if os.name != "nt":
+        return None
+    user32 = ctypes.windll.user32
+    width, height = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def _is_flyout_sized(rect) -> bool:
+    """Похоже ли окно на всплывающую панель, а не на полноэкранную поверхность."""
+    screen = _screen_size()
+    if screen is None:
+        return True
+    left, top, right, bottom = rect
+    return (right - left) <= screen[0] * FLYOUT_MAX_SCREEN_SHARE and (
+        bottom - top
+    ) <= screen[1] * FLYOUT_MAX_SCREEN_SHARE
+
+
+def shell_popup_is_open() -> bool:
+    """Нужно ли уступить верх оболочке Windows.
+
+    Три случая: открыто меню (любое — класс ``#32768``); открыта панель скрытых
+    значков или системная панель (и она меньше экрана); курсор находится над
+    панелью задач. Пока это так, окно Кары отпускает «поверх всех», иначе меню и
+    список программ проваливаются под аватара.
+    """
+    windows = _visible_shell_windows()
+    if not windows:
+        return False
+    cursor = _cursor_position()
+    for class_name, rect in windows:
+        if class_name in SHELL_MENU_CLASSES:
+            return True
+        if class_name in SHELL_FLYOUT_CLASSES and _is_flyout_sized(rect):
+            return True
+        if class_name in SHELL_TASKBAR_CLASSES and cursor is not None:
+            if _point_in(rect, cursor):
+                return True
+    return False
 
 
 def menu_is_open() -> bool:
@@ -76,11 +184,13 @@ def menu_is_open() -> bool:
         return False
 
 
-def watch_menu(should_stop, send, is_open=menu_is_open) -> None:
-    """Просит окно приостановить «поверх всех», пока открыто меню трея.
+def watch_menu(should_stop, send, is_open=shell_popup_is_open) -> None:
+    """Просит окно приостановить «поверх всех», пока верх нужен оболочке.
 
-    Иначе меню проваливается под аватар. Команды шлём только на переходах
-    (открылось/закрылось), чтобы не дёргать окно каждые 0.15 с.
+    Меню трея, список программ в трее, системные панели и панель задач под
+    курсором — всё это должно быть видно поверх Кары. Команды шлём только на
+    переходах (нужно уступить / можно вернуться), чтобы не дёргать окно каждые
+    0.15 с.
     """
     paused = False
     while not should_stop():

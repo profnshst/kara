@@ -135,6 +135,65 @@ def _rewrite_powershell_head(command: str, exe: str) -> str:
     return prefix + token + tail
 
 
+#: Возможности, которые есть только в PowerShell 7. На 5.1 команда с ними падает
+#: невнятным «Не удается разрешить набор параметров» — модель не понимает, что
+#: делать (живая жалоба владельца 11.11.2026, эмуляция машины без pwsh).
+PWSH_ONLY_FEATURES = (
+    ("-Parallel", "выполни проверку последовательно, без -Parallel"),
+    ("-SkipCertificateCheck", "выполни без -SkipCertificateCheck"),
+)
+
+
+def _is_pwsh7(exe) -> bool:
+    """Это PowerShell 7 (pwsh), а не Windows PowerShell 5.1?"""
+    try:
+        return "pwsh" in os.path.basename(str(exe or "")).lower()
+    except Exception:  # noqa: BLE001 — не разобрали имя — считаем, что 5.1
+        return False
+
+
+def _uses_pwsh_feature(command: str, feature: str) -> bool:
+    """Есть ли параметр в строке — именно как параметр, а не в тексте.
+
+    «ForEach-Object -Parallel { … }» — да; «Write-Output "-Parallel"» — нет
+    (перед параметром не пробел).
+    """
+    pattern = r"(?i)(?:^|\s)%s(?=\s|$)" % re.escape(feature)
+    return bool(re.search(pattern, str(command or "")))
+
+
+def check_pwsh_features(command: str) -> str:
+    """Понятный отказ вместо кракозябр 5.1 на возможностях PowerShell 7.
+
+    Возвращает текст для модели или пустую строку, если команду можно запускать.
+    Ничего не устанавливаем сами: только объясняем, что сделать.
+    """
+    text = str(command or "")
+    head = text.lstrip()
+    if not head:
+        return ""
+    first = head.split()[0].strip('"').lower()
+    if "pwsh" in first:
+        runs_pwsh = True  # модель сама позвала pwsh 7
+    elif first.endswith(("powershell", "powershell.exe")):
+        runs_pwsh = False  # модель сама позвала 5.1
+    elif head.lower().startswith(("powershell", "pwsh")) or _looks_like_powershell(text):
+        runs_pwsh = _is_pwsh7(_powershell_exe())
+    else:
+        return ""  # обычная команда (cmd): её эти параметры не касаются
+    if runs_pwsh:
+        return ""
+    for feature, alternative in PWSH_ONLY_FEATURES:
+        if _uses_pwsh_feature(text, feature):
+            return (
+                "Команда использует %s, но доступен только Windows PowerShell 5.1 — "
+                "в нём этого нет. Установи PowerShell 7 "
+                "(winget install Microsoft.PowerShell) и повтори, либо %s."
+                % (feature, alternative)
+            )
+    return ""
+
+
 def _launch_command(command: str, workdir: str):
     """Запускает команду, не портя её аргументы.
 
@@ -275,6 +334,11 @@ def run_command(args: dict, ctx: ToolContext) -> str:
     except (TypeError, ValueError):
         timeout = limits.COMMAND_TIMEOUT
     timeout = max(1.0, min(timeout, limits.COMMAND_TIMEOUT_MAX))
+    # Возможности PowerShell 7 на 5.1 не работают: не запускаем, а объясняем.
+    problem = check_pwsh_features(command)
+    if problem:
+        _log.info("Команда требует PowerShell 7 — на 5.1 не запускаю")
+        raise ToolError(problem)
     cap = limits.COMMAND_OUTPUT_LIMIT * 4  # читаем с запасом, модели отдаём меньше
     try:
         proc = _launch_command(command, str(ctx.workdir))

@@ -14,6 +14,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -79,6 +80,85 @@ class RunCommandLaunch(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_powershell_variable_survives(self):
         out = self._run("$s = 'МОЙ'; Write-Output ('var=' + $s)")
         self.assertIn("var=МОЙ", out, "переменная не дошла до PowerShell: %r" % out)
+
+    def test_parallel_without_pwsh_is_explained_not_launched(self):
+        """Без pwsh 7 команда с -Parallel не запускается: понятный текст вместо кракозябр."""
+        legacy = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+        def which(name):
+            return legacy if name == "powershell" else None
+
+        with mock.patch.object(builtin.shutil, "which", which), mock.patch.object(
+            builtin, "PWSH_KNOWN_PATHS", ()
+        ), mock.patch.object(builtin.subprocess, "Popen") as popen:
+            with self.assertRaises(builtin.ToolError) as ctx:
+                self._run("(1..3 | ForEach-Object -Parallel { $_ }) -join ','")
+        popen.assert_not_called()
+        text = str(ctx.exception)
+        self.assertIn("-Parallel", text)
+        self.assertIn("PowerShell 7", text)
+        self.assertIn("winget install Microsoft.PowerShell", text)
+        self.assertIn("последовательно", text)
+        self.assertNotIn("WinError", text)
+        self.assertNotIn("Traceback", text)
+        self.assertNotIn("Parameter set", text)
+
+    def test_skipcertificatecheck_without_pwsh_is_explained(self):
+        legacy = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+        def which(name):
+            return legacy if name == "powershell" else None
+
+        with mock.patch.object(builtin.shutil, "which", which), mock.patch.object(
+            builtin, "PWSH_KNOWN_PATHS", ()
+        ):
+            text = builtin.check_pwsh_features(
+                "Invoke-WebRequest -Uri 'https://example.org' -SkipCertificateCheck"
+            )
+        self.assertIn("-SkipCertificateCheck", text)
+        self.assertIn("PowerShell 7", text)
+
+    def test_plain_command_still_runs_without_pwsh(self):
+        legacy = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+        def which(name):
+            return legacy if name == "powershell" else None
+
+        with mock.patch.object(builtin.shutil, "which", which), mock.patch.object(
+            builtin, "PWSH_KNOWN_PATHS", ()
+        ):
+            self.assertEqual(builtin.check_pwsh_features("$v = Get-Date; $v"), "")
+            self.assertEqual(builtin.check_pwsh_features("dir"), "")
+            with mock.patch.object(builtin.subprocess, "Popen") as popen:
+                builtin._launch_command("$v = Get-Date; $v", str(self.tmp))
+        self.assertEqual(popen.call_args[0][0][0], legacy, "обычная команда должна запускаться")
+
+    def test_parallel_lookalikes_are_not_refused(self):
+        """Параметр ищем как параметр: в кавычках и у чужой программы — не он."""
+        legacy = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+        def which(name):
+            return legacy if name == "powershell" else None
+
+        with mock.patch.object(builtin.shutil, "which", which), mock.patch.object(
+            builtin, "PWSH_KNOWN_PATHS", ()
+        ):
+            self.assertEqual(builtin.check_pwsh_features('Write-Output "-Parallel"'), "")
+            self.assertEqual(builtin.check_pwsh_features("tool.exe -Parallel"), "")
+
+    def test_explicit_powershell_5_1_with_parallel_is_explained(self):
+        """Даже если модель сама позвала 5.1 с -Parallel — объясняем, а не запускаем."""
+        self.assertIn(
+            "-Parallel", builtin.check_pwsh_features("powershell -Parallel { $_ }")
+        )
+
+    def test_parallel_with_pwsh_is_not_blocked(self):
+        exe = builtin._powershell_exe()
+        if "pwsh" not in exe.lower():
+            self.skipTest("pwsh 7 не найден")
+        self.assertEqual(
+            builtin.check_pwsh_features("(1..3 | ForEach-Object -Parallel { $_ }) -join ','"), ""
+        )
 
     def test_commands_go_through_pwsh7_when_available(self):
         """Живой сценарий владельца: в 5.1 нет ForEach-Object -Parallel."""

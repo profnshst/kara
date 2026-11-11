@@ -58,6 +58,34 @@ def _looks_like_powershell(command: str) -> bool:
     return any(marker in head for marker in _PS_MARKERS)
 
 
+#: Системные отказы доступа: их не показываем как есть, а объясняем по-человечески.
+_DENIED_MARKERS = (
+    "winerror 5",
+    "access is denied",
+    "permission denied",
+    "отказано в доступе",
+    "the system cannot find the path",
+    "cannot find the file",
+    "не удается найти",
+    "не удаётся найти",
+)
+
+
+def _looks_denied(text) -> bool:
+    """Похоже ли сообщение на отказ Windows в доступе (в том числе к папке)."""
+    low = str(text or "").lower()
+    return any(marker in low for marker in _DENIED_MARKERS)
+
+
+def _denied_hint(workdir) -> str:
+    """Подсказка вместо системного отказа: дело в папке, а не в команде."""
+    return (
+        "Windows не разрешает Каре работу в рабочей папке «%s». "
+        "Смените папку: «Настройки…» → «Доступ» → «Рабочая папка» → «Выбрать…» "
+        "или нажмите «По умолчанию»." % (workdir,)
+    )
+
+
 def _launch_command(command: str, workdir: str):
     """Запускает команду, не портя её аргументы.
 
@@ -198,7 +226,12 @@ def run_command(args: dict, ctx: ToolContext) -> str:
     try:
         proc = _launch_command(command, str(ctx.workdir))
     except OSError as e:
-        raise ToolError("Не удалось запустить команду: %s" % e.__class__.__name__) from e
+        # Отказ в доступе к папке объясняем словами: системный текст
+        # («(WinError 5) Отказано в доступе») владельцу ничего не говорит.
+        if isinstance(e, PermissionError) or _looks_denied(e):
+            _log.warning("Команда не смогла работать в папке %s: отказ доступа", ctx.workdir)
+            raise ToolError(_denied_hint(ctx.workdir)) from e
+        raise ToolError("Не удалось запустить команду (%s)." % e.__class__.__name__) from e
     ctx.register_process(proc)
     box: dict = {}
     readers = [
@@ -254,7 +287,12 @@ def run_command(args: dict, ctx: ToolContext) -> str:
     if out:
         parts.append(out)
     if err:
-        parts.append("Ошибки:\n" + err)
+        if _looks_denied(err):
+            # Системный текст отказа не отдаём: он пугает и ничего не объясняет.
+            _log.warning("Команда упёрлась в отказ доступа в папке %s", ctx.workdir)
+            parts.append(_denied_hint(ctx.workdir))
+        else:
+            parts.append("Ошибки:\n" + err)
     if code not in (0, None):
         parts.append("Код возврата: %s" % _explain_code(code))
     if not parts:

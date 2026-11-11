@@ -15,6 +15,7 @@
 
 import asyncio
 import threading
+from pathlib import Path
 
 from . import log, paths
 
@@ -250,6 +251,50 @@ def do_show_journal(kara, loop) -> None:
             )
 
         asyncio.run_coroutine_threadsafe(show(), loop)
+
+
+def workdir_of(kara) -> str:
+    """Текущая рабочая папка для показа в окне.
+
+    Окно настроек должно собираться и на заглушке ядра (так его проверяют
+    тесты), поэтому спрашиваем ядро аккуратно, а при неудаче показываем то, что
+    записано в настройках.
+    """
+    getter = getattr(kara, "_workdir", None)
+    if callable(getter):
+        try:
+            return str(getter())
+        except Exception as e:  # noqa: BLE001
+            _log.debug("Рабочая папка недоступна: %s", e.__class__.__name__)
+    settings = getattr(kara, "settings", None) or {}
+    return str(settings.get("workdir") or "")
+
+
+def apply_workdir(kara, path: str) -> str:
+    """Сохраняет рабочую папку и сразу отдаёт её диспетчеру инструментов.
+
+    Рабочая папка — только место для файлов пользователя. Смена папки ничего не
+    переносит и не удаляет: прежняя остаётся как есть, а память и история Кары
+    лежат в служебной папке ядра и этой правкой не затрагиваются. Возвращает
+    фактический путь: недоступную папку ядро заменит на папку по умолчанию.
+    """
+    kara.settings["workdir"] = str(path or "").strip()
+    try:
+        from .config import save_settings
+
+        save_settings(kara.settings)
+    except Exception as e:  # noqa: BLE001
+        _log.warning("Рабочая папка не сохранилась: %s", e.__class__.__name__)
+    directory = workdir_of(kara)
+    dispatcher = getattr(kara, "_dispatcher", None)
+    if dispatcher is not None:
+        try:
+            # Диспетчеру отдаём путь как Path — так же, как это делает ядро.
+            dispatcher.ctx.workdir = Path(directory)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Рабочая папка не передана инструментам: %s", e.__class__.__name__)
+    _log.info("Рабочая папка Кары: %s", directory)
+    return directory
 
 
 def set_access_mode(kara, loop, mode: str) -> None:
@@ -753,6 +798,59 @@ def _build_access_tab(frame, kara, loop) -> None:
         justify="left",
         wraplength=520,
     ).grid(row=5, column=0, sticky="w", pady=(8, 0))
+
+    # Рабочая папка: где Кара создаёт и правит файлы пользователя. Память и
+    # история Кары лежат в служебной папке ядра — смена рабочей папки их не
+    # касается (ничего не переносим и не удаляем).
+    path_var = tk.StringVar(value=workdir_of(kara) or "папка по умолчанию")
+
+    def _show_current() -> None:
+        path_var.set(workdir_of(kara) or "папка по умолчанию")
+
+    def _choose() -> None:
+        from tkinter import filedialog
+
+        current = workdir_of(kara)
+        chosen = filedialog.askdirectory(
+            title="Рабочая папка Кары",
+            initialdir=current or None,
+            mustexist=True,
+        )
+        if not chosen:
+            return
+        actual = apply_workdir(kara, chosen)
+        _show_current()
+        note(kara, loop, "Рабочая папка: %s" % actual)
+
+    def _use_default() -> None:
+        actual = apply_workdir(kara, "")
+        _show_current()
+        note(kara, loop, "Рабочая папка по умолчанию: %s" % actual)
+
+    ttk.Label(frame, text="Рабочая папка:").grid(row=6, column=0, sticky="w", pady=(12, 0))
+    ttk.Label(
+        frame,
+        textvariable=path_var,
+        foreground="#333333",
+        justify="left",
+        wraplength=520,
+    ).grid(row=7, column=0, sticky="w")
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=8, column=0, sticky="w", pady=(4, 0))
+    ttk.Button(buttons, text="Выбрать…", command=lambda: run_guarded("Рабочая папка", _choose)).grid(
+        row=0, column=0, sticky="w"
+    )
+    ttk.Button(
+        buttons, text="По умолчанию", command=lambda: run_guarded("Рабочая папка", _use_default)
+    ).grid(row=0, column=1, sticky="w", padx=(8, 0))
+    ttk.Label(
+        frame,
+        text="Здесь Кара создаёт документы и таблицы. Память, история и профили голоса хранятся "
+        "в служебной папке ядра и при смене рабочей папки не затрагиваются.",
+        foreground="#666666",
+        justify="left",
+        wraplength=520,
+    ).grid(row=9, column=0, sticky="w", pady=(6, 0))
 
 
 def _build_voice_tab(frame, kara, loop) -> None:

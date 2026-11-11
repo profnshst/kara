@@ -142,6 +142,10 @@ VOICE_REFUSAL = "Это не голос хозяина — не выполняю
 
 #: Папка по умолчанию для созданных Карой документов (выбор владельца).
 SAVE_DIR_NAME = "Кара"
+#: Имя файла для проверки записи в рабочей папке. Имя случайное, файл создаётся и
+#: сразу удаляется — в проверяемой папке и только он (память Кары и чужие файлы
+#: не трогаем).
+WORKDIR_PROBE_PREFIX = ".kara-write-check-"
 #: Сколько текста страницы отдаём модели из браузера.
 BROWSER_TEXT_CHARS = 9000
 #: Какие расширения считаем таблицами Excel и документами Word.
@@ -2137,7 +2141,12 @@ class Kara:
         candidates = [home / "Documents", home / "OneDrive" / "Documents", home / "Документы"]
         base = next((p for p in candidates if p.is_dir()), home / "Documents")
         target = base / SAVE_DIR_NAME
-        target.mkdir(parents=True, exist_ok=True)
+        try:
+            # Создаём только при отсутствии и ничего не затираем: смена рабочей
+            # папки не переносит и не удаляет прежние файлы.
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as e:  # noqa: BLE001 — проверит и подберёт _workdir
+            _log.warning("Папку Кары не удалось подготовить (%s)", e.__class__.__name__)
         return target
 
     def _unique_path(self, directory: Path, name: str) -> Path:
@@ -2362,16 +2371,122 @@ class Kara:
             return MODE_READ
         return mode
 
-    def _workdir(self) -> Path:
-        """Рабочая папка: своя папка Кары, если пользователь не выбрал другую."""
-        raw = str(self.settings.get("workdir") or "").strip()
-        directory = Path(raw) if raw else self._save_dir()
+    def _forbidden_workdir(self, directory: Path) -> str:
+        """Почему папка не годится как рабочая (пустая строка — годится).
+
+        Корень профиля и корень диска Windows не даёт использовать для работы —
+        команды падали там с «Отказано в доступе» ещё до чтения файлов (живая
+        жалоба владельца). Служебная папка Кары (%LOCALAPPDATA%\\Kara) — это её
+        данные: память, история, профили голоса. Рабочей папкой их делать нельзя,
+        и правка рабочей папки их не касается вовсе.
+        """
+        try:
+            resolved = directory.expanduser().resolve()
+        except OSError:
+            return "путь не читается"
+        home = Path.home()
+        try:
+            home = home.resolve()
+        except OSError:
+            pass
+        if resolved == home:
+            return "это корень профиля"
+        if resolved.parent == resolved:
+            return "это корень диска"
+        try:
+            data = paths.DATA_DIR.resolve()
+        except OSError:
+            data = None
+        if data is not None and resolved == data:
+            return "это служебная папка Кары с памятью и историей"
+        return ""
+
+    def _workdir_problem(self, directory: Path) -> str:
+        """Пустая строка — в папке можно работать; иначе причина отказа.
+
+        Проверка НЕразрушающая: создаём в проверяемой папке один временный файл
+        со случайным именем, читаем его и удаляем только его. Ничего другого не
+        трогаем: ни данные Кары, ни файлы пользователя, ни саму папку.
+        """
+        reason = self._forbidden_workdir(directory)
+        if reason:
+            return reason
         try:
             directory.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            _log.warning("Рабочая папка недоступна (%s) — беру папку Кары", e.__class__.__name__)
-            directory = self._save_dir()
-        return directory
+        except OSError:
+            return "папку не удалось создать"
+        probe = directory / (WORKDIR_PROBE_PREFIX + uuid.uuid4().hex)
+        try:
+            probe.write_text("kara", encoding="utf-8")
+            probe.read_text(encoding="utf-8")
+        except OSError:
+            return "Windows не разрешает чтение или запись"
+        finally:
+            try:
+                probe.unlink()
+            except OSError:
+                pass
+        return ""
+
+    def _default_workdirs(self) -> list:
+        """Папки Кары по умолчанию: Documents\\Кара, затем %USERPROFILE%\\Kara."""
+        dirs = [self._save_dir()]
+        fallback = Path.home() / SAVE_DIR_NAME
+        if fallback not in dirs:
+            dirs.append(fallback)
+        return dirs
+
+    def _warn_workdir(self, raw: str, chosen: Path, problem: str) -> None:
+        """Один раз на настройку объясняем в окне, почему папка заменена."""
+        if getattr(self, "_workdir_warned", None) == raw:
+            return
+        self._workdir_warned = raw
+        _log.warning("Рабочая папка заменена на %s (%s)", chosen, problem)
+        self._note_to_gui(
+            "В папке «%s» Windows не разрешает работу. Взяла «%s»: выберите другую "
+            "папку в «Настройки…» → «Доступ» или нажмите там «По умолчанию»."
+            % (raw, chosen)
+        )
+
+    def _workdir(self) -> Path:
+        """Рабочая папка: проверенная и пригодная для работы (одна точка).
+
+        Все вызовы (инструменты, диспетчер, показ пути в настройках) получают
+        отсюда уже проверенный путь. Корень профиля, корень диска и служебная
+        папка Кары рабочей быть не могут; недоступную папку заменяем на папку
+        Кары и объясняем это в окне. Ответ запоминается на время действия
+        настройки: при старте и при смене папки проверка выполняется заново.
+        """
+        raw = str(self.settings.get("workdir") or "").strip()
+        cache = getattr(self, "_workdir_cache", None)
+        if cache is not None and cache[0] == raw:
+            return cache[1]
+        candidates = [Path(raw)] if raw else []
+        candidates.extend(self._default_workdirs())
+        chosen = None
+        problem = ""
+        for candidate in candidates:
+            try:
+                issue = self._workdir_problem(candidate)
+            except Exception as e:  # noqa: BLE001 — папка не повод падать
+                issue = "папка недоступна (%s)" % e.__class__.__name__
+            if not issue:
+                chosen = candidate
+                break
+            if not problem:
+                problem = "%s — %s" % (candidate, issue)
+        if chosen is None:
+            # Ничего не подошло: отдаём папку по умолчанию как есть — падать
+            # из-за папки нельзя, инструменты сами скажут, если не смогут.
+            chosen = self._default_workdirs()[-1]
+            try:
+                chosen.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        if raw and chosen != Path(raw):
+            self._warn_workdir(raw, chosen, problem)
+        self._workdir_cache = (raw, chosen)
+        return chosen
 
     def _tools(self):
         """Диспетчер инструментов: создаётся один раз и живёт до перезапуска."""

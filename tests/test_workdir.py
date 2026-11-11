@@ -1,0 +1,333 @@
+"""Тесты рабочей папки Кары (task-67).
+
+Живая жалоба владельца: `run_command` работал в корне профиля
+(`C:\\Users\\Пользователь`) и падал с «(WinError 5) Отказано в доступе» ещё до
+чтения файлов, хотя доступ был полный. Значит, дело в самой папке: корень
+профиля, корень диска и служебную папку Кары рабочей делать нельзя, а
+недоступную папку надо заменить и объяснить это человеку.
+
+Память и историю Кары (%LOCALAPPDATA%\\Kara) эти тесты не трогают: пути подменяет
+_kara_testbase, проверка записи — один временный файл в проверяемой папке.
+"""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _kara_testbase  # noqa: E402  (ставит KARA_DATA_DIR до импорта core)
+
+from core import config, main as main_mod, paths, settings_ui  # noqa: E402
+from core.tools import builtin  # noqa: E402
+from core.tools.dispatch import ToolContext  # noqa: E402
+from core.tools.registry import MODE_SANDBOX  # noqa: E402
+
+
+def make_kara(settings=None, note=None):
+    """Kara без запуска ядра: нужны только настройки и заметка в окно."""
+    kara = main_mod.Kara.__new__(main_mod.Kara)
+    kara.settings = dict(config.DEFAULTS)
+    kara.settings.update(settings or {})
+    kara.notes = []
+    kara._note_to_gui = lambda text: kara.notes.append(text)
+    if note is not None:
+        kara._note_to_gui = note
+    return kara
+
+
+class ResolveWorkdirTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Одна точка резолвера: негодную папку заменяем и объясняем."""
+
+    def test_profile_root_is_replaced_with_kara_folder(self):
+        kara = make_kara({"workdir": str(Path.home())})
+        chosen = kara._workdir()
+        self.assertNotEqual(chosen.resolve(), Path.home().resolve(), "корень профиля недопустим")
+        self.assertEqual(chosen.name, main_mod.SAVE_DIR_NAME)
+        self.assertTrue(chosen.is_dir())
+        self.assertTrue(kara.notes, "человеку надо объяснить замену папки")
+        self.assertIn("выберите другую", " ".join(kara.notes).lower())
+
+    def test_drive_root_is_replaced(self):
+        kara = make_kara({"workdir": str(Path.home().anchor)})
+        chosen = kara._workdir()
+        self.assertNotEqual(str(chosen), str(Path.home().anchor))
+        self.assertEqual(chosen.name, main_mod.SAVE_DIR_NAME)
+
+    def test_data_folder_is_never_a_workdir(self):
+        """Служебная папка Кары — это память и история, а не рабочая папка."""
+        kara = make_kara({"workdir": str(paths.DATA_DIR)})
+        chosen = kara._workdir()
+        self.assertNotEqual(chosen.resolve(), paths.DATA_DIR.resolve())
+        self.assertTrue(kara.notes)
+
+    def test_good_folder_is_used_as_is(self):
+        folder = self.tmp / "Моя папка"
+        folder.mkdir()
+        kara = make_kara({"workdir": str(folder)})
+        self.assertEqual(kara._workdir().resolve(), folder.resolve())
+        self.assertEqual(kara.notes, [], "годную папку менять не за чем")
+
+    def test_empty_setting_means_default_folder(self):
+        kara = make_kara({"workdir": ""})
+        chosen = kara._workdir()
+        self.assertEqual(chosen.name, main_mod.SAVE_DIR_NAME)
+        self.assertTrue(chosen.is_dir())
+
+    def test_unavailable_folder_falls_back_and_answers_once(self):
+        """Недоступную папку заменяем и объясняем — один раз на настройку."""
+        bad = self.tmp / "Закрытая"
+        bad.mkdir()
+        kara = make_kara({"workdir": str(bad)})
+        real = kara._workdir_problem
+
+        def fake(directory):
+            if str(directory) == str(bad):
+                return "Windows не разрешает чтение или запись"
+            return real(directory)
+
+        kara._workdir_problem = fake
+        chosen = kara._workdir()
+        self.assertEqual(chosen.name, main_mod.SAVE_DIR_NAME, "не подменили недоступную папку")
+        self.assertEqual(len(kara.notes), 1)
+        self.assertIn("Windows не разрешает работу", kara.notes[0])
+        kara._workdir()  # повторный вызов — из кэша
+        self.assertEqual(len(kara.notes), 1, "в окно не должно лететь одно и то же")
+        self.assertNotIn("Traceback", kara.notes[0])
+
+    def test_file_instead_of_folder_is_replaced(self):
+        """Путь занят файлом: папку не создать — берём папку Кары, не падаем."""
+        fake_dir = self.tmp / "Не папка"
+        fake_dir.write_text("я файл", encoding="utf-8")
+        kara = make_kara({"workdir": str(fake_dir)})
+        chosen = kara._workdir()
+        self.assertTrue(chosen.is_dir())
+        self.assertEqual(chosen.name, main_mod.SAVE_DIR_NAME)
+
+    def test_change_of_setting_rechecks(self):
+        """Смена настройки проверяется заново, а не берётся из кэша."""
+        kara = make_kara({"workdir": str(Path.home())})
+        first = kara._workdir()
+        folder = self.tmp / "Новая"
+        folder.mkdir()
+        kara.settings["workdir"] = str(folder)
+        self.assertEqual(kara._workdir().resolve(), folder.resolve())
+        self.assertNotEqual(first.resolve(), folder.resolve())
+
+    def test_probe_leaves_no_files_behind(self):
+        folder = self.tmp / "Проба"
+        folder.mkdir()
+        kara = make_kara()
+        self.assertEqual(kara._workdir_problem(folder), "")
+        leftovers = list(folder.glob(main_mod.WORKDIR_PROBE_PREFIX + "*"))
+        self.assertEqual(leftovers, [], "временный файл проверки обязан удаляться")
+
+    def test_probe_does_not_touch_existing_files(self):
+        folder = self.tmp / "Чужие файлы"
+        folder.mkdir()
+        keep = folder / "важное.txt"
+        keep.write_text("не трогать", encoding="utf-8")
+        make_kara()._workdir_problem(folder)
+        self.assertEqual(keep.read_text(encoding="utf-8"), "не трогать")
+        self.assertEqual([p.name for p in folder.iterdir()], ["важное.txt"])
+
+
+class SettingsValidationTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Настройки: негодный путь не принимаем, хороший — сохраняем и читаем."""
+
+    def test_root_problem_is_detected(self):
+        home = Path.home()
+        self.assertIn("корень профиля", config.workdir_root_problem(str(home)))
+        self.assertIn("корень диска", config.workdir_root_problem(str(home.anchor)))
+        self.assertIn("служебная папка", config.workdir_root_problem(str(paths.DATA_DIR)))
+        self.assertEqual(config.workdir_root_problem(str(self.tmp)), "")
+        self.assertEqual(config.workdir_root_problem(""), "")
+
+    def test_apply_settings_rejects_bad_workdir(self):
+        for bad in (str(Path.home()), str(Path.home().anchor), str(paths.DATA_DIR)):
+            with self.subTest(bad=bad):
+                merged, errors = config.apply_settings({"workdir": bad}, config.DEFAULTS)
+                self.assertIn("workdir", errors)
+                self.assertEqual(merged["workdir"], config.DEFAULTS["workdir"])
+
+    def test_apply_settings_accepts_good_workdir(self):
+        folder = self.tmp / "Документы Кары"
+        merged, errors = config.apply_settings({"workdir": str(folder)})
+        self.assertNotIn("workdir", errors)
+        self.assertEqual(merged["workdir"], str(folder))
+
+    def test_workdir_survives_save_and_load(self):
+        folder = self.tmp / "Рабочая"
+        folder.mkdir()
+        merged, errors = config.apply_settings({"workdir": str(folder)}, config.DEFAULTS)
+        self.assertEqual(errors, {})
+        config.save_settings(merged)
+        self.assertEqual(config.load_settings()["workdir"], str(folder))
+
+    def test_garbage_in_file_does_not_break_load(self):
+        (self.data / "settings.json").write_text(
+            json.dumps({"workdir": str(Path.home()), "tts_volume": 0.5}), encoding="utf-8"
+        )
+        loaded = config.load_settings()
+        self.assertEqual(loaded["workdir"], config.DEFAULTS["workdir"])
+        self.assertEqual(loaded["tts_volume"], 0.5)
+
+
+class SettingsUiTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Выбор папки человеком: сохраняется и сразу уходит инструментам."""
+
+    def test_apply_workdir_saves_and_updates_dispatcher(self):
+        folder = self.tmp / "Выбранная"
+        folder.mkdir()
+        kara = make_kara()
+        dispatcher = mock.Mock()
+        dispatcher.ctx = mock.Mock()
+        dispatcher.ctx.workdir = None
+        kara._dispatcher = dispatcher
+        actual = settings_ui.apply_workdir(kara, str(folder))
+        self.assertEqual(Path(actual).resolve(), folder.resolve())
+        self.assertEqual(kara.settings["workdir"], str(folder))
+        self.assertEqual(dispatcher.ctx.workdir.resolve(), folder.resolve())
+        self.assertEqual(config.load_settings()["workdir"], str(folder))
+
+    def test_apply_workdir_default_resets_setting(self):
+        kara = make_kara({"workdir": str(self.tmp / "Старая")})
+        actual = settings_ui.apply_workdir(kara, "")
+        self.assertEqual(kara.settings["workdir"], "")
+        self.assertEqual(Path(actual).name, main_mod.SAVE_DIR_NAME)
+        self.assertEqual(config.load_settings()["workdir"], "")
+
+    def test_apply_workdir_does_not_touch_old_folder(self):
+        """Смена папки ничего не переносит и не удаляет."""
+        old = self.tmp / "Старая"
+        old.mkdir()
+        keep = old / "файл.txt"
+        keep.write_text("остаётся", encoding="utf-8")
+        kara = make_kara({"workdir": str(old)})
+        new = self.tmp / "Новая"
+        new.mkdir()
+        settings_ui.apply_workdir(kara, str(new))
+        self.assertTrue(keep.exists(), "старую папку трогать нельзя")
+        self.assertEqual(keep.read_text(encoding="utf-8"), "остаётся")
+
+    def test_apply_workdir_replaces_bad_choice(self):
+        kara = make_kara()
+        actual = settings_ui.apply_workdir(kara, str(Path.home()))
+        self.assertEqual(Path(actual).name, main_mod.SAVE_DIR_NAME)
+        self.assertTrue(kara.notes, "о замене надо сказать в окне")
+
+    def test_access_tab_has_folder_picker(self):
+        import tkinter as tk
+
+        kara = make_kara()
+        original = tk.Tk.mainloop
+        tk.Tk.mainloop = lambda self: None
+        try:
+            root = settings_ui.open_settings_window(kara, None)
+        except tk.TclError as e:  # нет дисплея — честно пропускаем
+            self.skipTest("tkinter недоступен: %s" % e)
+        finally:
+            tk.Tk.mainloop = original
+        try:
+            texts = self._widget_texts(root)
+        finally:
+            try:
+                root.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        self.assertIn("Рабочая папка:", texts)
+        self.assertIn("Выбрать…", texts)
+        self.assertIn("По умолчанию", texts)
+
+    def _widget_texts(self, widget) -> list:
+        found = []
+        try:
+            text = widget.cget("text")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if text:
+            found.append(str(text))
+        for child in widget.winfo_children():
+            found.extend(self._widget_texts(child))
+        return found
+
+
+class CommandErrorTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Человеческие ошибки вместо системных и целая починка PowerShell."""
+
+    def _run(self, command, workdir=None):
+        ctx = ToolContext(workdir=workdir or self.tmp, mode=MODE_SANDBOX)
+        return builtin.run_command({"command": command}, ctx)
+
+    def test_powershell_variable_and_cmdlet_still_work(self):
+        """Регресс: «$» и командлеты обязаны доходить до PowerShell целиком."""
+        out = self._run("$v = Get-Date; $v")
+        self.assertNotIn("Отказано в доступе", out)
+        self.assertRegex(out, r"\d{2}:\d{2}", "командлет не выполнился: %r" % out)
+
+    def test_powershell_marker_detection(self):
+        self.assertTrue(builtin._looks_like_powershell("$v = Get-Date; $v"))
+        self.assertTrue(builtin._looks_like_powershell("Get-ChildItem"))
+        self.assertFalse(builtin._looks_like_powershell("dir"))
+
+    def test_powershell_command_is_one_argument(self):
+        """Строка с «$» уходит ОДНИМ аргументом -Command (её не портит cmd)."""
+        with mock.patch.object(builtin.subprocess, "Popen") as popen:
+            builtin._launch_command("$v = Get-Date; $v", str(self.tmp))
+        argv = popen.call_args[0][0]
+        self.assertIsInstance(argv, list)
+        self.assertIn("-Command", argv)
+        self.assertEqual(argv[-1], "$v = Get-Date; $v")
+
+    def test_plain_command_still_goes_through_shell(self):
+        with mock.patch.object(builtin.subprocess, "Popen") as popen:
+            builtin._launch_command("dir", str(self.tmp))
+        self.assertTrue(popen.call_args[1].get("shell"), "обычная команда — через shell")
+
+    def test_denied_stderr_becomes_hint(self):
+        out = self._run('echo WinError 5: Отказано в доступе 1>&2')
+        self.assertIn("Смените папку", out)
+        self.assertNotIn("WinError", out, "системный текст показывать не нужно")
+        self.assertNotIn("Отказано в доступе", out)
+
+    def test_permission_error_on_launch_becomes_hint(self):
+        def boom(command, workdir):
+            raise PermissionError(13, "Access is denied")
+
+        with mock.patch.object(builtin, "_launch_command", boom):
+            with self.assertRaises(builtin.ToolError) as ctx:
+                self._run("dir")
+        text = str(ctx.exception)
+        self.assertIn("Смените папку", text)
+        self.assertNotIn("WinError", text)
+        self.assertNotIn("Traceback", text)
+
+    def test_other_launch_error_stays_short(self):
+        def boom(command, workdir):
+            raise OSError(2, "что-то другое")
+
+        with mock.patch.object(builtin, "_launch_command", boom):
+            with self.assertRaises(builtin.ToolError) as ctx:
+                self._run("dir")
+        text = str(ctx.exception)
+        self.assertNotIn("Traceback", text)
+        self.assertIn("Не удалось запустить команду", text)
+
+    def test_denied_hint_mentions_settings(self):
+        hint = builtin._denied_hint(r"C:\Users\Пользователь")
+        self.assertIn("Настройки", hint)
+        self.assertIn("Доступ", hint)
+        self.assertIn(r"C:\Users\Пользователь", hint)
+
+    def test_command_runs_in_workdir(self):
+        """Команда по-прежнему выполняется именно в рабочей папке."""
+        marker = self.tmp / "маркер.txt"
+        marker.write_text("тут", encoding="utf-8")
+        out = self._run("dir")
+        self.assertIn("маркер.txt", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

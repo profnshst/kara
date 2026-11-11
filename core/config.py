@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -183,6 +184,45 @@ def _as_flag(value):
 as_flag = _as_flag
 
 
+def workdir_root_problem(value: str) -> str:
+    """Почему путь не годится как рабочая папка (пустая строка — годится).
+
+    Корень профиля и корень диска Windows не даёт использовать для работы, а
+    служебная папка Кары (%LOCALAPPDATA%\\Kara) — это её данные: память, история,
+    профили голоса. Рабочей папкой их делать нельзя, а смена рабочей папки их не
+    касается: здесь только сравнение путей и никаких операций с диском.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        path = Path(text).expanduser()
+    except (OSError, ValueError):
+        return "путь не разобран"
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(text))
+    home = Path.home()
+    try:
+        home = home.resolve()
+    except OSError:
+        pass
+    if resolved == home:
+        return "это корень профиля — нужна папка внутри"
+    if resolved.parent == resolved:
+        return "это корень диска — нужна папка внутри"
+    try:
+        from . import paths
+
+        data = paths.DATA_DIR.resolve()
+    except Exception:  # noqa: BLE001 — без данных ядра проверяем только корни
+        data = None
+    if data is not None and resolved == data:
+        return "это служебная папка Кары с памятью и историей"
+    return ""
+
+
 DEFAULTS = {
     "ptt_key": PTT_KEY,
     "see_hotkey": SEE_HOTKEY,
@@ -306,7 +346,16 @@ def apply_settings(patch, base=None):
                 )
         elif field == "workdir":
             if isinstance(raw, str) and raw.strip():
-                s[field] = raw.strip()
+                value = raw.strip()
+                problem = workdir_root_problem(value)
+                if problem:
+                    # Корень профиля/диска и служебная папка Кары рабочей быть не
+                    # могут: там команды падают с «Отказано в доступе» (живая
+                    # жалоба владельца), а данные Кары трогать нельзя.
+                    errors[field] = "%s: %s" % (FIELD_NAMES[field], problem)
+                    _log.warning("Рабочая папка не годится (%s) — оставляю прежнюю", problem)
+                else:
+                    s[field] = value
             elif raw not in ("", None):
                 # Пустая строка — это «папка по умолчанию», а не ошибка;
                 # а вот число или список в файле настроек — уже мусор.

@@ -435,5 +435,143 @@ class ProcessCwdTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             self.assertEqual(candidate.name, main_mod.SAVE_DIR_NAME)
 
 
+class GuessedPathTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Кара не должна выдумывать путь профиля (живая жалоба владельца)."""
+
+    def setUp(self):
+        super().setUp()
+        self.work = self.tmp / "Рабочая"
+        self.work.mkdir()
+        self.ctx = ToolContext(workdir=self.work, mode=MODE_SANDBOX)
+        self.guessed = r"C:\Users\Пользователь\Documents\Kara\проверка-диалога.txt"
+
+    def test_guessed_profile_with_kara_tail_goes_to_workdir(self):
+        path = builtin.resolve_in_workdir(self.guessed, self.ctx)
+        self.assertEqual(path, self.work / "проверка-диалога.txt")
+        self.assertTrue(str(path).startswith(str(self.work)), "вышли за рабочую папку")
+
+    def test_write_file_lands_in_workdir(self):
+        out = builtin.write_file({"path": self.guessed, "content": "тест"}, self.ctx)
+        written = self.work / "проверка-диалога.txt"
+        self.assertTrue(written.exists(), out)
+        self.assertEqual(written.read_text(encoding="utf-8"), "тест")
+        self.assertIn(str(written), out, "модель должна увидеть настоящий путь")
+
+    def test_read_file_uses_workdir_after_substitution(self):
+        (self.work / "заметка.txt").write_text("привет", encoding="utf-8")
+        guessed = r"C:\Users\Пользователь\Documents\Кара\заметка.txt"
+        self.assertIn("привет", builtin.read_file({"path": guessed}, self.ctx))
+
+    def test_list_dir_uses_workdir_after_substitution(self):
+        (self.work / "файл.txt").write_text("x", encoding="utf-8")
+        guessed = r"C:\Users\Пользователь\Documents\Kara"
+        out = builtin.list_dir({"path": guessed}, self.ctx)
+        self.assertIn("файл.txt", out)
+
+    def test_foreign_profile_without_tail_is_refused_humanly(self):
+        for path in (
+            r"C:\Users\Пользователь\секрет.txt",
+            r"C:\Users\User\Documents\отчёт.docx",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(builtin.ToolError) as ctx:
+                    builtin.resolve_in_workdir(path, self.ctx)
+                text = str(ctx.exception)
+                self.assertIn("Такой папки нет", text)
+                self.assertIn(str(self.work), text)
+                self.assertNotIn("WinError", text)
+                self.assertNotIn("Traceback", text)
+
+    def test_own_profile_path_is_not_rewritten(self):
+        own = str(Path.home() / "Documents" / "нет-такого-файла.txt")
+        fixed, note = builtin.fix_guessed_path(own, self.work)
+        self.assertIsNone(fixed)
+        self.assertEqual(note, "", "свой профиль — не выдумка")
+
+    def test_existing_guessed_folder_is_not_rewritten(self):
+        """Если папка реально есть, путь не подменяем (его назвали осознанно)."""
+        real = self.tmp / "Другой профиль"
+        real.mkdir()
+        (real / "файл.txt").write_text("тут", encoding="utf-8")
+        out = builtin.read_file({"path": str(real / "файл.txt")}, self.ctx)
+        self.assertIn("тут", out)
+
+    def test_documents_refuse_and_map_too(self):
+        """То же правило для документов: read_document и компания."""
+        kara = make_kara({"workdir": str(self.work)})
+        name = "доклад.docx"
+        (self.work / name).write_bytes(b"PK\x03\x04")
+        mapped, err = kara._resolve_file(
+            r"C:\Users\Пользователь\Documents\Kara\%s" % name, main_mod.DOCX_EXTS
+        )
+        self.assertEqual(err, "")
+        self.assertEqual(mapped, self.work / name)
+        missing, err = kara._resolve_file(
+            r"C:\Users\Пользователь\Documents\Kara\нет.docx", main_mod.DOCX_EXTS
+        )
+        self.assertIsNone(missing)
+        self.assertIn("Такой папки нет", err)
+        self.assertNotIn("WinError", err)
+        refused, err = kara._resolve_file(
+            r"C:\Users\Пользователь\секрет.docx", main_mod.DOCX_EXTS
+        )
+        self.assertIsNone(refused)
+        self.assertIn("Такой папки нет", err)
+
+    def test_dispatcher_maps_guessed_path_even_in_sandbox(self):
+        """Правило работает на уровне диспетчера — во всех режимах."""
+        from core.tools.dispatch import Dispatcher
+        from core.tools.registry import MODE_SANDBOX
+
+        builtin.register_builtin()
+        ctx = ToolContext(
+            workdir=self.work, mode=MODE_SANDBOX, allow_outside=False, confirm=lambda *a: True
+        )
+        dispatcher = Dispatcher(ctx)
+        result = dispatcher.run("write_file", {"path": self.guessed, "content": "тест"})
+        self.assertTrue((self.work / "проверка-диалога.txt").exists(), result)
+        self.assertIn(str(self.work), result, "модель должна увидеть настоящий путь")
+
+    def test_dispatcher_refuses_foreign_profile_humanly(self):
+        from core.tools.dispatch import Dispatcher
+        from core.tools.registry import MODE_SANDBOX
+
+        builtin.register_builtin()
+        ctx = ToolContext(
+            workdir=self.work, mode=MODE_SANDBOX, allow_outside=False, confirm=lambda *a: True
+        )
+        dispatcher = Dispatcher(ctx)
+        result = dispatcher.run("read_file", {"path": r"C:\Users\Пользователь\секрет.txt"})
+        self.assertIn("Такой папки нет", result)
+        self.assertIn(str(self.work), result)
+        self.assertNotIn("WinError", result)
+        self.assertNotIn("Traceback", result)
+
+    def test_prompt_reports_real_workdir(self):
+        from core import llm as llm_mod
+
+        kara = make_kara({"workdir": str(self.work)})
+        llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        llm.memory_provider = None
+        llm.speaker_provider = None
+        llm.workdir_provider = kara._workdir_text
+        prompt = llm._system_prompt()
+        self.assertIn("Твоя рабочая папка: %s" % self.work, prompt)
+        self.assertEqual(prompt.count("## Твоя рабочая папка"), 1)
+        self.assertIn("называй просто имя файла", prompt)
+        self.assertIn("только если человек сам его назвал", prompt)
+        self.assertIn(r"C:\Users\<имя>\…", prompt, "нет запрета угадывать профиль")
+
+    def test_prompt_without_provider_has_no_block(self):
+        from core import llm as llm_mod
+
+        llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        llm.memory_provider = None
+        llm.speaker_provider = None
+        llm.workdir_provider = None
+        prompt = llm._system_prompt()
+        self.assertNotIn("## Твоя рабочая папка", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

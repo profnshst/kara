@@ -606,6 +606,9 @@ class Kara:
         self.llm.memory_provider = self._memory_text
         # Кто обращается (проверка голоса) — тоже строка в промпт, но на один ход.
         self.llm.speaker_provider = self._speaker_text
+        # Настоящая рабочая папка и правило «файл называй без пути»: без этого
+        # модель выдумывала «C:\Users\<имя>\…» (живая жалоба владельца 11.11.2026).
+        self.llm.workdir_provider = self._workdir_text
         #: Кто говорил в текущем ходе: Match от voice_id или None (не проверяли).
         self._speaker = None
         #: Общий объект распознавания голоса (движок грузится лениво и один раз).
@@ -2265,6 +2268,25 @@ class Kara:
                 return None, "Это не тот тип файла: нужен %s." % ", ".join(sorted(allowed))
             return candidate, ""
         if candidate.is_absolute():
+            # Абсолютный путь, а файла по нему нет. Если путь похож на выдуманный
+            # чужой профиль — либо ведём файл в рабочую папку (хвост
+            # «Documents\Kara\<файл>»), либо объясняем человеку, что папки нет
+            # (вместо «[WinError 5] Отказано в доступе»).
+            from .tools import builtin as builtin_mod
+
+            workdir = self._workdir()
+            fixed, note = builtin_mod.fix_guessed_path(raw, workdir)
+            if fixed is None:
+                if note:
+                    self.note_problem("Модель назвала выдуманный путь: %s" % raw)
+                    return None, builtin_mod.no_such_folder(raw, workdir)
+                return None, "Файл не найден: %s" % raw
+            if fixed.is_file() and fixed.suffix.lower() in allowed:
+                _log.info("Выдуманный путь %s → %s", raw, fixed)
+                return fixed, ""
+            if note:
+                # Подмена была, но файла в рабочей папке нет: говорим прямо.
+                return None, builtin_mod.no_such_folder(raw, workdir)
             return None, "Файл не найден: %s" % raw
         # «Документы\Личное\файл.docx»: пользователь называет папку по-русски, а
         # реальная папка называется Documents (и может лежать в OneDrive).
@@ -2454,6 +2476,17 @@ class Kara:
             "папку в «Настройки…» → «Доступ» или нажмите там «По умолчанию»."
             % (raw, chosen)
         )
+
+    def _workdir_text(self) -> str:
+        """Рабочая папка строкой для промпта: настоящая, из одного резолвера.
+
+        Пустая строка (папка ещё не разобрана) — блок в промпт не добавляется.
+        """
+        try:
+            return str(self._workdir())
+        except Exception as e:  # noqa: BLE001 — промпт важнее папки
+            _log.warning("Рабочая папка для промпта не разобрана: %s", e.__class__.__name__)
+            return ""
 
     def _sync_process_cwd(self, directory: Path) -> None:
         """Ставит текущую папку процесса в рабочую папку Кары.

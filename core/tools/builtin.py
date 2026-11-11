@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from .. import log
-from . import limits
+from . import guard, limits
 from .dispatch import ToolContext
 from .registry import MODE_READ, MODE_SANDBOX, REGISTRY, ToolError, register, ToolSpec
 
@@ -353,6 +353,14 @@ def run_command(args: dict, ctx: ToolContext) -> str:
     return "\n".join(parts)
 
 
+#: Выдуманный путь профиля разбирает guard (то же правило нужно диспетчеру):
+
+#: почему папки нет — человеческим языком.
+no_such_folder = guard.no_such_folder
+#: подстановка «…\Documents\Kara\<файл>» → рабочая папка (или None + причина).
+fix_guessed_path = guard.fix_guessed_path
+
+
 def resolve_in_workdir(raw, ctx) -> Path:
     """Путь считается от рабочей папки Кары, а не от каталога запуска программы.
 
@@ -368,6 +376,19 @@ def resolve_in_workdir(raw, ctx) -> Path:
     if not text:
         return base
     candidate = Path(text)
+    if candidate.is_absolute() and not candidate.exists():
+        # Абсолютного пути нет. Если он похож на выдуманный чужой профиль —
+        # либо кладём файл в рабочую папку (хвост «Documents\Kara\<файл>»),
+        # либо объясняем человеку, что папки нет (вместо WinError 5).
+        fixed, note = fix_guessed_path(text, base)
+        if fixed is None:
+            if note:
+                _log.warning("Модель назвала выдуманный путь %s", text)
+                raise ToolError(no_such_folder(text, base))
+            return candidate
+        if note:
+            _log.info("Выдуманный путь %s → %s (%s)", text, fixed, note)
+        return fixed
     return candidate if candidate.is_absolute() else base / candidate
 
 
@@ -410,6 +431,9 @@ def write_file(args: dict, ctx: ToolContext) -> str:
             "Текст больше %d КБ — столько за раз не пишу." % (limits.WRITE_MAX_BYTES // 1024)
         )
     path = resolve_in_workdir(raw, ctx)
+    if path.is_dir():
+        # Путь указывает на папку: писать туда нечего — просим имя файла.
+        raise ToolError("Это папка, а не файл: назови имя файла, например «отчёт.txt».")
     backup = None
     journal = _journal()
     if journal is not None and path.exists():

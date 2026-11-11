@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .. import log
-from . import limits
+from . import guard, limits
 from .registry import MODE_ORDER, REGISTRY, ToolError, ToolSpec
 
 _log = log.get("kara.tools")
@@ -206,6 +206,16 @@ class Dispatcher:
                 value = prepared.get(key)
                 if not isinstance(value, str) or not value.strip():
                     continue
+                # Выдуманный путь профиля (живая жалоба владельца 11.11.2026):
+                # хвост «…\Documents\Kara\<файл>» ведём в рабочую папку, а
+                # остальное объясняем словами вместо «[WinError 5]».
+                fixed, note = guard.fix_guessed_path(value, self.ctx.workdir)
+                if fixed is None and note:
+                    raise ToolRefused(guard.no_such_folder(value, self.ctx.workdir))
+                if fixed is not None:
+                    _log.info("Выдуманный путь %s → %s", value, fixed)
+                    prepared[key] = str(fixed)
+                    value = str(fixed)
                 write = spec.category == "files" and spec.name == "write_file"
                 try:
                     prepared[key] = str(

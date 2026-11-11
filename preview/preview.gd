@@ -35,6 +35,13 @@ const TOPMOST_CHECK_S := 2.0
 #: С какого расхождения часы речи выравниваются по метке ядра «at» (порции
 #: досылки слов): ниже порога — это дрожь моста, а не уход липсинка.
 const LIPSYNC_RESYNC_S := 0.12
+#: Мягкое отпускание рта в паузе между словами/фразами, 1/с. За ~0,4 с рот
+#: приходит почти в покой: в коротких паузах артикуляция не сбрасывается рывком
+#: (жалоба владельца на дёрганье), в длинной паузе рот закрывается спокойно.
+const MOUTH_GAP_DECAY := 6.5
+#: Сколько ждут кнопки подтверждения, прежде чем принимать нажатия: гасит
+#: «прилетевший» клик, когда окно подняли поверх и курсор оказался над кнопкой.
+const CONFIRM_ARM_S := 0.3
 #: Быстрый двойной Esc — аварийный стоп (глушит выполнение инструментов, не выход).
 const STOP_CONFIRM_MS := 600
 const BACKOFF_STEPS: Array[float] = [1.0, 2.0, 4.0, 8.0, 30.0]
@@ -208,6 +215,11 @@ var saccade_off := Vector2.ZERO
 var viseme_idx := -1
 var viseme_amp := 0.0
 var viseme_wait := 0.0
+#: Последняя артикуляция и время паузы: в паузах рот мягко отпускает её, а не
+#: сбрасывается в покой рывком (жалоба владельца на дёрганье между фразами).
+var mouth_last_slot := 0
+var mouth_last_amp := 0.0
+var mouth_gap_s := 0.0
 var emot_cur := {}
 var emot_tgt := {}
 var speech_words: Array = []
@@ -242,6 +254,13 @@ var confirm_panel: PanelContainer
 var confirm_label: Label
 var confirm_id := ""
 var confirm_deadline := 0.0
+#: Пока висит вопрос, окно не отдаём автоскрытию (иначе вопрос исчезнет вместе
+#: с окном через 4 с) и помним прежнюю «пришпиленность», чтобы вернуть её после.
+var confirm_hold := false
+var confirm_saved_pinned := false
+#: «Взведение» кнопок: первые CONFIRM_ARM_S секунд нажатия не принимаем — гасит
+#: случайный клик, прилетевший в только что поднятое окно.
+var confirm_arm_left := 0.0
 # Тестовый шов: e2e-сцена подменяет отправку ответа, чтобы не поднимать мост.
 # В обычной работе пусто → ответ уходит в сокет.
 var confirm_send_callable := Callable()
@@ -795,12 +814,24 @@ func set_ui_mode(mode: String) -> void:
 	_save_settings()
 	_update_hint()
 
+func _autohide_blocked() -> bool:
+	# Автоскрытие молчит, пока Кара не в покое: идёт речь (в том числе если ядро
+	# уже прислало idle, а звук ещё звучит — иначе при длинном ответе окно
+	# закрывается, пока владелец ещё читает) или висит вопрос подтверждения.
+	if bridge_state != "idle" or speech_active:
+		return true
+	return confirm_hold
+
 func _update_window_fade(delta: float) -> void:
 	if autohide_wait >= 0.0:
-		autohide_wait -= delta
+		# Отсчёт идёт ТОЛЬКО в покое (см. _autohide_blocked). Задержка — 4 секунды,
+		# как просил владелец; при переходе в thinking/talking таймер сбрасывается
+		# в _apply_state.
+		if not _autohide_blocked():
+			autohide_wait -= delta
 		if autohide_wait <= 0.0:
 			autohide_wait = -1.0
-			if ui_mode == "dialog":
+			if ui_mode == "dialog" and not _autohide_blocked():
 				_set_win_visible(false)
 				_update_hint()
 	var target := 1.0 if (win_visible or pinned or drag_mode) else 0.0
@@ -1284,6 +1315,26 @@ func _animate_mouth(delta: float) -> void:
 					amp = 0.85 if slot >= 10 else 0.55
 					if slot == 1:
 						amp = 0.4
+					# Последняя артикуляция: в паузе рот держит её и мягко отпускает.
+					mouth_last_slot = slot
+					mouth_last_amp = amp
+					mouth_gap_s = 0.0
+			else:
+				# Пауза между словами: рот не сбрасывается в покой рывком (жалоба
+				# владельца на дёрганье) — держит последнюю визему и плавно
+				# отпускает её. В паузе короче ~0,4 с артикуляция сохраняется, в
+				# длинной — спокойно гаснет.
+				mouth_gap_s += delta
+				if mouth_last_amp > 0.02:
+					slot = mouth_last_slot
+					amp = mouth_last_amp * exp(-MOUTH_GAP_DECAY * mouth_gap_s)
+		elif elapsed < float(speech_words[0]["t"]):
+			# До первого слова новой фразы — то же мягкое отпускание: на стыке
+			# фраз артикуляция подхватывается с первой фонемы следующей.
+			mouth_gap_s += delta
+			if mouth_last_amp > 0.02:
+				slot = mouth_last_slot
+				amp = mouth_last_amp * exp(-MOUTH_GAP_DECAY * mouth_gap_s)
 	elif talking and speech_words.is_empty():
 		# Общая «болтовня» случайными виземами — ТОЛЬКО когда временной шкалы
 		# слов нет вовсе (например, файловый путь без слов). Пока в списке есть
@@ -2222,17 +2273,33 @@ func _confirm_show(msg: Dictionary) -> void:
 		return
 	confirm_id = token
 	confirm_label.text = str(msg.get("text", "Разрешить действие?"))
-	# Вопрос должен быть ВИДЕН. Если окно затухло или ушло в пропуск мыши,
-	# показываем его принудительно: иначе подтверждение никто не увидит, ядро
-	# снимет его по таймауту, и со стороны это выглядит как «окно не появилось,
-	# а файл не изменился» (живая жалоба 05.11.2026).
+	# Вопрос должен быть ВИДЕН и КЛИКАБЕЛЕН в любом состоянии окна: владелец
+	# снова жаловался, что диалог не появляется. Закрываем сразу все случаи —
+	# окно затухло автоскрытием, свёрнуто (Win+D, панель задач), ушло под чужие
+	# окна или живёт в режиме «мышь насквозь» (тогда по кнопкам не кликнуть).
+	# Прежнюю «пришпиленность» запоминаем ТОЛЬКО у первого вопроса: иначе второй
+	# запрос подряд записал бы в сохранённое уже взведённое значение и окно
+	# осталось бы пришпиленным навсегда.
+	if not confirm_hold:
+		confirm_saved_pinned = pinned
+	confirm_hold = true
+	confirm_arm_left = CONFIRM_ARM_S
+	autohide_wait = -1.0
+	pinned = true
+	_set_win_visible(true)
+	_restore_os_window()
 	win_visible = true
 	win_alpha = 1.0
 	_apply_window_alpha()
 	_apply_passthrough(true)
 	confirm_panel.visible = true
-	# Показываем окно: вопрос, которого никто не видит, — не подтверждение.
+	# Вопрос показывается в окне чата — его тоже надо показать и поднять.
 	_chat_open(false)
+	if chat_win != null:
+		chat_win.visible = true
+		chat_win.always_on_top = not topmost_paused
+		chat_win.move_to_foreground()
+	_ensure_on_top(true)
 	if DisplayServer.has_method("window_move_to_foreground"):
 		DisplayServer.window_move_to_foreground()
 	confirm_deadline = Time.get_ticks_msec() / 1000.0 + CONFIRM_UI_TIMEOUT
@@ -2240,6 +2307,11 @@ func _confirm_show(msg: Dictionary) -> void:
 
 func _confirm_answer(ok: bool) -> void:
 	if confirm_id.is_empty():
+		return
+	# «Взведение»: первые 0,3 с нажатия не принимаем. Окно в этот момент только
+	# что подняли поверх и поставили в фокус — клик, который уже «летел» в это
+	# место экрана, иначе молча разрешил бы запись файла.
+	if confirm_arm_left > 0.0:
 		return
 	var token := confirm_id
 	_confirm_hide()
@@ -2254,11 +2326,23 @@ func _confirm_answer(ok: bool) -> void:
 func _confirm_hide() -> void:
 	confirm_id = ""
 	confirm_deadline = 0.0
+	confirm_hold = false
+	confirm_arm_left = 0.0
+	# Возвращаем обычный режим: окно больше не «пришпилено», а мышь снова
+	# проходит сквозь силуэт (иначе после подтверждения окно навсегда осталось
+	# бы ловить мышь всем прямоугольником).
+	pinned = confirm_saved_pinned
+	confirm_saved_pinned = false
+	passthrough_dirty = true
 	if confirm_panel != null:
 		confirm_panel.visible = false
+	_update_hint()
 
 
 func _confirm_tick() -> void:
+	# «Взведение» кнопок: считаем вниз, пока вопрос на экране.
+	if confirm_arm_left > 0.0 and confirm_panel != null and confirm_panel.visible:
+		confirm_arm_left = maxf(confirm_arm_left - get_process_delta_time(), 0.0)
 	# Ядро снимет ожидание по своему таймауту; панель убираем сами, чтобы она
 	# не висела с уже недействительным вопросом.
 	if confirm_panel != null and confirm_panel.visible and confirm_deadline > 0.0:

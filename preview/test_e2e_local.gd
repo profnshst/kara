@@ -191,6 +191,25 @@ func _s_autohide(_delta: float) -> int:
 	preview._apply_state("listening")
 	_sim_fade(40, 0.05)
 	_check("event brings window back (alpha=%.2f)" % float(preview.get("win_alpha")), bool(preview.get("win_visible")) and float(preview.get("win_alpha")) > 0.99)
+	# Пока Кара говорит (или ещё звучит её речь), окно не прячем: отсчёт идёт
+	# только в покое. Владелец: при длинном ответе окно закрывалось, пока он читает.
+	preview._apply_state("talking")
+	preview.set("speech_active", true)
+	preview.set("autohide_wait", 0.05)
+	_sim_fade(80, 0.05)
+	_check("talking: отсчёт автоскрытия заморожен (%.2f) и окно видно" % float(preview.get("autohide_wait")),
+		_approx(float(preview.get("autohide_wait")), 0.05, 0.001) and bool(preview.get("win_visible")))
+	# Ядро прислало idle, но звук ещё идёт — окно тоже не прячем.
+	preview._apply_state("idle")
+	preview.set("speech_active", true)
+	preview.set("autohide_wait", 0.05)
+	_sim_fade(80, 0.05)
+	_check("idle с ещё звучащей речью: окно не спряталось", bool(preview.get("win_visible")))
+	# Речь закончилась — отсчёт идёт и окно скрывается через ~4 с.
+	preview.set("speech_active", false)
+	preview._apply_state("idle")
+	_sim_fade(120, 0.05)
+	_check("после речи окно снова скрывается", not bool(preview.get("win_visible")))
 	return 1
 
 
@@ -490,7 +509,8 @@ func _s_chat(_delta: float) -> int:
 	_check("test image created", FileAccess.file_exists(abs_path))
 	preview._chat_paste_result({"type": "chat_clipboard_paste_result", "kind": "image", "path": abs_path})
 	var files: PackedStringArray = preview.get("chat_files")
-	var attach: Button = preview.get("chat_attach")
+	var attach: Label = preview.get("chat_attach")
+	var clear_btn: Button = preview.get("chat_attach_clear")
 	var log: RichTextLabel = preview.get("chat_log")
 	_check("paste image: attached (%d)" % files.size(), files.size() == 1 and files[0] == abs_path)
 	_check("paste image: attach button visible", attach.visible)
@@ -508,7 +528,7 @@ func _s_chat(_delta: float) -> int:
 	var capped: PackedStringArray = preview.get("chat_files")
 	_check("attachment limit %d (now %d)" % [max_files, capped.size()], capped.size() == max_files)
 	_check("attachment limit warning in log", log.get_parsed_text().contains("Максимум файлов"))
-	attach.pressed.emit()
+	clear_btn.pressed.emit()
 	_check("attach button clears list", (preview.get("chat_files") as PackedStringArray).is_empty() and not attach.visible)
 	var cap := _const_int("CHAT_MAX_LINES", -1)
 	_check("chat log has a line cap (CHAT_MAX_LINES=%d)" % cap, cap > 0)

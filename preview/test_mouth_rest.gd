@@ -210,6 +210,19 @@ func _run() -> void:
 	var word_amp := await _sample_max_amp(250)
 	_check("контроль: на слове рот действительно работает (амплитуда %.3f)" % word_amp, word_amp > TALK_MIN)
 
+	# --- A2. КОРОТКАЯ пауза: рот не сбрасывается в покой рывком --------------
+	# Жалоба владельца: в коротких паузах между словами рот дёргался — сбрасывался
+	# в покой мгновенно. Теперь он держит последнюю визему и мягко отпускает её
+	# (затухание ~6,5/с), поэтому в паузе ~0,2 с артикуляция ещё видна.
+	print("[mouth] --- A2: короткая пауза между словами ---")
+	await _arm_phrase([{"t": 0.0, "d": 0.3, "w": "мама"}, {"t": 0.5, "d": 0.3, "w": "мама"}])
+	await _wait_until(func() -> bool: return _win_pos() >= 0.42, 300, 6.0)
+	var short_gap_amp := await _sample_max_amp(60)
+	_check("в короткой паузе (~0,15 с) рот НЕ сброшен в покой (амплитуда %.3f)" % short_gap_amp, short_gap_amp > 0.2)
+	await _wait_until(func() -> bool: return _win_pos() >= 0.6, 300, 6.0)
+	var second_word_amp := await _sample_max_amp(200)
+	_check("следующее слово подхватывает артикуляцию (амплитуда %.3f)" % second_word_amp, second_word_amp > TALK_MIN)
+
 	# --- B. после последнего слова, до idle ---------------------------------
 	print("[mouth] --- B: слова кончились, состояние ещё talking ---")
 	await _wait_until(func() -> bool: return _win_pos() >= 2.4, 300, 6.0)

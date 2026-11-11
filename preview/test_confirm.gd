@@ -45,6 +45,23 @@ func _frames(count: int) -> void:
 		await process_frame
 
 
+func _wait_until(pred: Callable, max_frames: int = 240, max_seconds: float = 5.0) -> bool:
+	var t0 := Time.get_ticks_msec()
+	for i in max_frames:
+		if bool(pred.call()):
+			return true
+		await process_frame
+		if float(Time.get_ticks_msec() - t0) / 1000.0 > max_seconds:
+			break
+	return bool(pred.call())
+
+
+func _wait_armed() -> bool:
+	# Кнопки подтверждения «взводятся» через CONFIRM_ARM_S: до этого нажатия
+	# игнорируются, поэтому в проверках ждём взведения, а не жмём сразу.
+	return await _wait_until(func() -> bool: return float(preview.get("confirm_arm_left")) <= 0.0)
+
+
 func _on_send(payload: Dictionary) -> void:
 	sent.append(payload)
 
@@ -74,6 +91,15 @@ func _run() -> void:
 	_check("окно чата открылось само", chat_win != null and chat_win.visible)
 	_check("id запомнен", str(preview.get("confirm_id")) == "id-1")
 
+	# «Взведение» кнопок: сразу после вопроса нажатия НЕ принимаются (0,3 с) —
+	# так гасится клик, который «летел» в это место экрана, когда окно подняли.
+	preview._confirm_answer(true)
+	await _frames(3)
+	_check("нажатие в первые 0,3 с проигнорировано (ответов %d, вопрос на экране)" % sent.size(),
+		sent.is_empty() and panel.visible and str(preview.get("confirm_id")) == "id-1")
+	var armed := await _wait_armed()
+	_check("кнопки «взвелись» через 0,3 с (осталось %.2f с)" % float(preview.get("confirm_arm_left")), armed)
+
 	# «Разрешить» → ядру уходит ok=true с тем же id, панель прячется.
 	preview._confirm_answer(true)
 	await _frames(5)
@@ -88,6 +114,7 @@ func _run() -> void:
 	# «Отмена» → ok=false.
 	_request("Отправить форму на сайте?", "id-2")
 	await _frames(5)
+	await _wait_armed()
 	preview._confirm_answer(false)
 	await _frames(5)
 	_check("отказ отправлен (2 шт.)", sent.size() == 2)
@@ -113,6 +140,87 @@ func _run() -> void:
 	_request("Без id", "")
 	await _frames(3)
 	_check("запрос без id игнорируется", not panel.visible)
+
+	# --- диалог обязан появиться САМ в любом состоянии окна ----------------
+	# Владелец (11.11.2026): «когда Кара запрашивает разрешение, диалоговое окно
+	# должно открываться автоматически». Проверяем все случаи, что мы чинили:
+	# окно спрятано автоскрытием, свёрнуто, в режиме «мышь насквозь», вопрос в
+	# окне чата, а также что автопрятки нет, пока висит вопрос.
+	print("[confirm] --- состояние окна: окно спрятано автоскрытием ---")
+	preview._chat_hide()
+	await _frames(5)
+	preview.set("win_visible", false)
+	preview.set("win_alpha", 0.0)
+	preview._apply_window_alpha()
+	preview._apply_passthrough(false)
+	await _frames(3)
+	_check("подготовка: окно спрятано и мышь проходит сквозь (visible=%s block=%s)"
+		% [str(preview.get("win_visible")), str(preview.get("passthrough_block"))],
+		not bool(preview.get("win_visible")) and not bool(preview.get("passthrough_block")))
+	var pinned_before := bool(preview.get("pinned"))
+	_request("Записать файл из спрятанного окна?", "id-5")
+	await _frames(5)
+	_check("спрятанное окно показалось", bool(preview.get("win_visible")))
+	_check("альфа поднята до 1.0 (%.2f)" % float(preview.get("win_alpha")), float(preview.get("win_alpha")) > 0.99)
+	_check("мышь снова ловится (passthrough выключен)", bool(preview.get("passthrough_block")))
+	_check("форма окна — по силуэту, а не «сквозная» (%d точек)" % (preview.get("passthrough_poly") as PackedVector2Array).size(),
+		(preview.get("passthrough_poly") as PackedVector2Array) == preview._region_poly())
+	_check("панель подтверждения на экране", panel.visible)
+	_check("окно чата показано и поверх", chat_win != null and chat_win.visible and bool(chat_win.always_on_top))
+
+	# Пока висит вопрос, автоскрытие не срабатывает. Проверяем правило логикой:
+	# «прогоняем» 8 секунд тиков автоскрытия и смотрим, что отсчёт не тикает и
+	# окно не спряталось (иначе вопрос исчез бы вместе с окном).
+	print("[confirm] --- автопрятки нет, пока висит вопрос ---")
+	preview.set("autohide_wait", 0.05)
+	var wait_before := float(preview.get("autohide_wait"))
+	for tick in 8:
+		preview._update_window_fade(1.0)
+	_check("за 8 с тиков при висящем вопросе окно не спряталось", bool(preview.get("win_visible")) and panel.visible)
+	_check("отсчёт автоскрытия не тикал (%.2f → %.2f)" % [wait_before, float(preview.get("autohide_wait"))],
+		is_equal_approx(float(preview.get("autohide_wait")), wait_before))
+	_check("вопрос всё ещё тот же", str(preview.get("confirm_id")) == "id-5")
+
+	# Ответ возвращает обычный режим: панель скрыта, «пришпиленность» как была,
+	# мышь снова проходит сквозь силуэт (иначе окно залипло бы навсегда).
+	await _wait_armed()
+	preview._confirm_answer(true)
+	await _frames(10)
+	_check("после ответа панель скрыта", not panel.visible)
+	_check("флаг удержания снят", not bool(preview.get("confirm_hold")))
+	_check("«пришпиленность» вернулась как была (было %s, стало %s)"
+		% [str(pinned_before), str(preview.get("pinned"))], bool(preview.get("pinned")) == pinned_before)
+	_check("форма снова по силуэту (%d точек)" % (preview.get("passthrough_poly") as PackedVector2Array).size(),
+		(preview.get("passthrough_poly") as PackedVector2Array) == preview._region_poly())
+	# …и автоскрытие снова работает: с коротким отсчётом окно уходит.
+	preview.set("autohide_wait", 0.05)
+	for tick in 6:
+		preview._update_window_fade(0.5)
+		await _frames(1)
+	_check("после ответа автоскрытие снова срабатывает", not bool(preview.get("win_visible")))
+
+	# Свёрнутое окно (Win+D, панель задач): вопрос обязан развернуть его.
+	print("[confirm] --- окно свёрнуто ---")
+	preview.set("win_visible", true)
+	preview.set("win_alpha", 1.0)
+	preview._apply_window_alpha()
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MINIMIZED)
+	await _frames(10)
+	var was_min := bool(preview._os_window_minimized())
+	_request("Отправить форму из свёрнутого окна?", "id-6")
+	await _frames(10)
+	_check("окно развёрнуто и показано (до запроса свёрнуто: %s)" % str(was_min),
+		not bool(preview._os_window_minimized()) and bool(preview.get("win_visible")))
+	_check("панель видна в развёрнутом окне", panel.visible)
+
+	# Таймаут: панель снимается, состояние не «залипает».
+	print("[confirm] --- таймаут подтверждения ---")
+	preview.set("confirm_deadline", Time.get_ticks_msec() / 1000.0 - 1.0)
+	preview._confirm_tick()
+	await _frames(10)
+	_check("по таймауту панель снята и удержание снято", not panel.visible and not bool(preview.get("confirm_hold")))
+	_check("по таймауту мышь снова сквозь силуэт",
+		(preview.get("passthrough_poly") as PackedVector2Array) == preview._region_poly())
 
 	print("[confirm] проверок %d, провалов %d" % [checks, fails.size()])
 	if fails.size() > 0:

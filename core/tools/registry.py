@@ -13,16 +13,17 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 #: Режимы доступа. Переключает ТОЛЬКО пользователь (настройки/трей), не ассистент.
-MODE_READ = "read"  # только чтение
-MODE_SANDBOX = "sandbox"  # запись внутри рабочей папки
-MODE_WORKDIR = "workdir"  # полный доступ в рабочей папке (выход — по разрешению)
+#: Чтение свободно во всех режимах — режим говорит про ЗАПИСЬ (владелец 14.11.2026).
+MODE_READ = "read"  # только чтение (запись запрещена совсем)
+MODE_SANDBOX = "sandbox"  # запись в рабочей папке; вне — по разрешению человека
+MODE_WORKDIR = "workdir"  # запись в рабочей папке + полный набор инструментов
 
 MODE_ORDER = {MODE_READ: 0, MODE_SANDBOX: 1, MODE_WORKDIR: 2}
 
 MODE_TITLES = {
-    MODE_READ: "только чтение",
-    MODE_SANDBOX: "запись в песочницу (рабочая папка)",
-    MODE_WORKDIR: "полный доступ в рабочей папке",
+    MODE_READ: "только чтение (писать нельзя)",
+    MODE_SANDBOX: "запись в рабочую папку (вне — с разрешения)",
+    MODE_WORKDIR: "работа с файлами: чтение везде, запись в рабочую папку",
 }
 
 

@@ -321,7 +321,7 @@ class SettingsWindowTests(SettingsUiTestCase, unittest.TestCase):
     def test_access_tab_explains_what_stays_closed(self):
         root = self.build_window()
         texts = self.window_text(root)
-        for fragment in ("только чтение", "Разрешить выход из папки", "закрыты всегда"):
+        for fragment in ("только чтение", "Разрешить выход из папки", "Закрыты навсегда"):
             self.assertIn(fragment, texts, "нет «%s»" % fragment)
 
     def test_voice_tab_has_thresholds_and_profiles(self):

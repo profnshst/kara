@@ -29,12 +29,19 @@ class FakeBridge:
         self.sent = []
         self.on_message = None
         self._clients = set()
+        self.kara = None
 
     async def start(self):
         return None
 
     async def send(self, payload):
         self.sent.append(payload)
+        # Окно (task-73) подтверждает показ по id — изображаем именно это,
+        # иначе ядро честно скажет «в окне показать не удалось».
+        if payload.get("type") == "chat_show" and payload.get("id") and self.kara is not None:
+            self.kara.note_chat_shown(
+                {"type": "chat_shown", "id": payload["id"], "ok": True, "rect": [0, 0, 10, 10]}
+            )
 
     async def send_to(self, client, payload):
         self.sent.append(payload)
@@ -411,11 +418,15 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
         self.assertEqual(mouse.button, 0, "выключение не применено")
 
     async def test_show_in_chat_sends_payload_to_window(self):
-        """Инструмент показа отправляет в окно готовый блок chat_show."""
+        """Инструмент показа отправляет chat_show с id и получает подтверждение."""
         kara = self.created[0]
+        self.bridge.kara = kara
         kara.note_known_urls("смотри https://example.com/a")
-        result = kara.show_in_chat(
-            {"title": "Ссылки", "text": "текст", "links": [{"url": "https://example.com/a"}]}
+        # show_in_chat зовётся из потока модели: ждём подтверждение там же, а не
+        # в цикле событий (иначе ожидание блокировало бы сам цикл).
+        result = await asyncio.to_thread(
+            kara.show_in_chat,
+            {"title": "Ссылки", "text": "текст", "links": [{"url": "https://example.com/a"}]},
         )
         await self.wait_for(
             lambda: any(m.get("type") == "chat_show" for m in self.bridge.sent),
@@ -424,7 +435,9 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
         payload = [m for m in self.bridge.sent if m.get("type") == "chat_show"][-1]
         self.assertEqual(payload["title"], "Ссылки")
         self.assertEqual(payload["links"][0]["url"], "https://example.com/a")
+        self.assertTrue(payload.get("id"), "chat_show без id — окно промолчит")
         self.assertIn("Показала в окне", result)
+        self.bridge.kara = None
 
 
 if __name__ == "__main__":

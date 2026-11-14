@@ -137,11 +137,22 @@ class ConfirmationTests(ToolsCase):
 
 
 class BoundsTests(ToolsCase):
-    def test_outside_workdir_refused(self):
-        outside = Path.home() / "kara-нет-такого-файла.txt"
+    def test_outside_read_is_allowed(self):
+        """Владелец 14.11.2026: чтение свободно везде — отказа «вне папки» нет."""
+        outside = self.tempdir / "снаружи.txt"
+        outside.write_text("данные", encoding="utf-8")
         d = Dispatcher(self.context())
-        result = d.run("read_file", {"path": str(outside)})
-        self.assertIn("вне рабочей папки", result.lower())
+        self.assertIn("данные", d.run("read_file", {"path": str(outside)}))
+
+    def test_write_outside_needs_confirmation(self):
+        """Запись вне рабочей папки без подтверждения не выполняется."""
+        outside = self.tempdir / "снаружи-новый.txt"
+        asked = []
+        ctx = self.context(confirm=lambda text, kind: asked.append(kind) or False)
+        d = Dispatcher(ctx)
+        result = d.run("write_file", {"path": str(outside), "content": "данные"})
+        self.assertTrue(asked, "запись вне папки прошла без вопроса: %r" % result[:120])
+        self.assertFalse(outside.exists(), "файл записан без подтверждения")
 
     def test_outside_allowed_only_with_user_permission(self):
         """Выход из папки открывает ТОЛЬКО пользователь (настройка/трей)."""
@@ -152,20 +163,28 @@ class BoundsTests(ToolsCase):
         d = Dispatcher(ctx)
         self.assertIn("данные", d.run("read_file", {"path": str(outside)}))
 
-    def test_absolute_path_in_command_refused(self):
-        """Дыра qa-verify: `type C:\\Windows\\...` читал систему в обход песочницы."""
+    def test_system_read_in_command_works_and_write_refused(self):
+        """`type C:\\Windows\\...` — чтение (разрешено), запись в систему — отказ."""
         d = Dispatcher(self.context())
         result = d.run("run_command", {"command": r"type C:\Windows\win.ini"})
         low = result.lower()
-        self.assertTrue(
-            ("вне рабочей папки" in low) or ("системное место" in low) or ("вне разрешённой" in low) or ("не выполняю" in low),
+        self.assertFalse(
+            ("вне рабочей папки" in low) or ("системное место" in low) or ("не выполняю" in low),
             result,
         )
+        write = d.run("write_file", {"path": r"C:\Windows\kara.txt", "content": "x"})
+        self.assertIn("системное место", write.lower())
 
-    def test_drive_root_in_command_refused(self):
+    def test_destructive_in_root_is_refused(self):
+        d = Dispatcher(self.context())
+        result = d.run("run_command", {"command": "del C:\\* /q"})
+        self.assertIn("корень диска", result.lower(), result)
+
+    def test_root_read_in_command_is_allowed(self):
         d = Dispatcher(self.context())
         result = d.run("run_command", {"command": "cd / && dir"})
-        self.assertIn("вне рабочей папки", result.lower(), result)
+        self.assertFalse(("вне рабочей папки" in result.lower()) or ("не выполняю" in result.lower()),
+                         result[:200])
 
     def test_refusal_is_not_a_crash(self):
         """Отказ guard — это отказ, а не «инструмент сломался»."""

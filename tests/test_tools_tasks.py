@@ -81,13 +81,13 @@ class TaskToolTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         )
 
     def test_run_goes_through_dispatcher_guard(self):
-        """Фон не должен обходить границы: системный путь отклоняется и в фоне."""
+        """Фон не должен обходить границы: запись в системное место отклоняется и в фоне."""
         answer = tasks_module.background_task(
             {
                 "action": "run",
-                "tool": "read_file",
-                "args": {"path": r"C:\Windows\win.ini"},
-                "title": "запретное чтение",
+                "tool": "write_file",
+                "args": {"path": r"C:\Windows\kara.txt", "content": "x"},
+                "title": "запретная запись",
             },
             None,
         )

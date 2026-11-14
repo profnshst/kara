@@ -283,6 +283,19 @@ var chat_space_re: RegEx
 var chat_letter_re: RegEx
 # Сырой BBCode, попавший в лог чата (хвост длиной до CHAT_RAW_MAX).
 var chat_log_raw := ""
+#: Контекстное меню лога чата («Копировать», «Выделить всё», «Очистить окно»).
+var chat_menu: PopupMenu
+#: Регулярки конвертера обычного текста в BBCode (абзацы/списки/заголовки).
+var chat_bold_re: RegEx
+var chat_italic_re: RegEx
+var chat_list_re: RegEx
+var chat_heading_re: RegEx
+#: Тестовый шов: подмена отправки подтверждения показа (chat_shown).
+var chat_shown_send_callable := Callable()
+#: Сколько подтверждений показа отправлено (проверки и диагностика).
+var chat_shown_reports := 0
+#: Последний отправленный/подготовленный прямоугольник показа (проверки).
+var chat_shown_rect := Rect2i()
 
 const CHAT_PANEL_BG := Color(0.13, 0.14, 0.18)
 const CHAT_INPUT_BG := Color(0.19, 0.2, 0.25)
@@ -1976,6 +1989,19 @@ func _build_chat_window() -> void:
 	chat_log.add_theme_font_size_override("bold_font_size", chat_font_size)
 	chat_log.add_theme_font_size_override("italics_font_size", chat_font_size)
 	chat_log.add_theme_color_override("default_color", Color(0.87, 0.89, 0.93))
+	# Мышь ловим явно (выделение в ЛЮБУЮ сторону), плюс своё контекстное меню:
+	# у RichTextLabel готового меню нет, а владелец просит «Копировать»/«Выделить всё».
+	chat_log.mouse_filter = Control.MOUSE_FILTER_STOP
+	# Пока тянем выделение, автопрокрутка выключена: иначе она перебивает
+	# выделение сверху вниз и «тянуть» можно было только снизу вверх.
+	chat_log.gui_input.connect(_chat_log_gui)
+	chat_menu = PopupMenu.new()
+	chat_menu.add_item("Копировать", 1)
+	chat_menu.add_item("Выделить всё", 2)
+	chat_menu.add_separator()
+	chat_menu.add_item("Очистить окно", 3)
+	chat_menu.id_pressed.connect(_chat_menu_pick)
+	chat_win.add_child(chat_menu)
 	vbox.add_child(chat_log)
 	# Строка вложений — ПОДПИСЬ, а не кнопка. Раньше клик по ней молча стирал
 	# список (подпись «нажми, чтобы убрать» читалась как «посмотреть файл»), и
@@ -2139,6 +2165,10 @@ func _chat_window_input(event: InputEvent) -> void:
 	if event is InputEventKey and (event as InputEventKey).pressed and not (event as InputEventKey).echo:
 		var key_event := event as InputEventKey
 		if key_event.keycode == KEY_ESCAPE:
+			# Выделение снимаем перед закрытием: иначе следующий показ начинается
+			# с «залипшим» выделением.
+			if chat_log != null:
+				chat_log.deselect()
 			_chat_hide()
 		# Ctrl+= / Ctrl+- — размер шрифта чата. Ctrl+V не трогаем: вставку
 		# обрабатывает _chat_input_gui.
@@ -2146,6 +2176,62 @@ func _chat_window_input(event: InputEvent) -> void:
 			_chat_font_nudge(CHAT_FONT_STEP)
 		elif key_event.ctrl_pressed and key_event.keycode == KEY_MINUS:
 			_chat_font_nudge(-CHAT_FONT_STEP)
+		# Ctrl+C / Ctrl+A — работа с текстом ОТВЕТА. Пока курсор в поле ввода
+		# вопроса, не перехватываем: там свои Ctrl+C/Ctrl+A.
+		elif key_event.ctrl_pressed and key_event.keycode == KEY_C and not _chat_input_focused():
+			_chat_copy_selection()
+			get_viewport().set_input_as_handled()
+		elif key_event.ctrl_pressed and key_event.keycode == KEY_A and not _chat_input_focused():
+			if chat_log != null:
+				chat_log.select_all()
+			get_viewport().set_input_as_handled()
+
+func _chat_input_focused() -> bool:
+	return chat_input != null and chat_input.has_focus()
+
+func _chat_log_gui(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
+			# Правая кнопка в области лога → контекстное меню.
+			if chat_menu != null:
+				chat_menu.position = Vector2i(mb.position) + Vector2i(chat_log.global_position)
+				chat_menu.popup()
+			chat_log.accept_event()
+			return
+		if mb.button_index == MOUSE_BUTTON_LEFT and chat_log != null:
+			# Тянем выделение: автопрокрутка на время тяги выключена, иначе она
+			# перебивает выделение и «тянуть» получалось только снизу вверх.
+			# После отпускания она возвращается, если ничего не выделено.
+			if mb.pressed:
+				chat_log.scroll_following = false
+			else:
+				chat_log.scroll_following = not _chat_has_selection()
+
+func _chat_has_selection() -> bool:
+	return chat_log != null and not chat_log.get_selected_text().is_empty()
+
+func _chat_menu_pick(id: int) -> void:
+	match id:
+		1:
+			_chat_copy_selection()
+		2:
+			if chat_log != null:
+				chat_log.select_all()
+		3:
+			if chat_log != null:
+				chat_log.clear()
+				chat_log_raw = ""
+
+func _chat_copy_selection() -> void:
+	if chat_log == null:
+		return
+	var selected := chat_log.get_selected_text()
+	if selected.is_empty():
+		# Ничего не выделено — копируем весь ответ: владелец хочет «скопировать
+		# ответ» одной командой, а не выделять мышью с точностью до символа.
+		selected = chat_log.get_parsed_text()
+	DisplayServer.clipboard_set(selected)
 
 func _chat_font_nudge(delta: int) -> void:
 	# На границах диапазона значение просто не меняется — без ошибок и записей.
@@ -2455,7 +2541,106 @@ func _chat_append(line: String) -> void:
 		chat_log.remove_paragraph(0, extra)
 
 func _chat_esc(s: String) -> String:
-	return s.replace("[", "[[")
+	# Литеральные скобки: в BBCode Godot это [lb]/[rb]. Форма «[[» НЕ работает —
+	# проверено на 4.7.2: «[[b]» показывается как «[», теряя «b]» (текст владельца
+	# с квадратными скобками молча портился).
+	# Замены идут ЧЕРЕЗ ЗАГЛУШКУ: если сначала подставить «[lb]», второй replace
+	# испортит его собственный «]» и получится «[lb[rb]».
+	var t := s.replace("\u0001", "")
+	t = t.replace("[", "\u0001")
+	t = t.replace("]", "[rb]")
+	return t.replace("\u0001", "[lb]")
+
+# --- обычный текст → BBCode (абзацы, списки, заголовки, выделения) ----------
+# Текст от ядра приходит ПРОСТЫМ текстом: абзацы, «- пункт», «1. пункт»,
+# «# Заголовок», «**жирный**», «*курсив*», «`код`». RichTextLabel сам это не
+# поймёт, поэтому конвертируем здесь — с обязательным экранированием: в тексте
+# могут быть «[», «]», «&».
+
+func _chat_bold_regex() -> RegEx:
+	if chat_bold_re == null:
+		chat_bold_re = RegEx.new()
+		chat_bold_re.compile("\\*\\*([^*]+)\\*\\*")
+	return chat_bold_re
+
+func _chat_italic_regex() -> RegEx:
+	if chat_italic_re == null:
+		chat_italic_re = RegEx.new()
+		chat_italic_re.compile("\\*([^*\\n]+)\\*")
+	return chat_italic_re
+
+func _chat_list_regex() -> RegEx:
+	if chat_list_re == null:
+		chat_list_re = RegEx.new()
+		# Маркер списка: «-», «*», «•», «+» или номер с точкой/скобкой.
+		chat_list_re.compile("^(\\s*)([-*•+]|\\d{1,3}[.)])\\s+(.*)$")
+	return chat_list_re
+
+func _chat_heading_regex() -> RegEx:
+	if chat_heading_re == null:
+		chat_heading_re = RegEx.new()
+		chat_heading_re.compile("^(#{1,6})\\s+(.*)$")
+	return chat_heading_re
+
+func _chat_inline_marks(s: String) -> String:
+	var t := s
+	t = _chat_bold_regex().sub(t, "[b]$1[/b]", true)
+	t = _chat_italic_regex().sub(t, "[i]$1[/i]", true)
+	return t
+
+func _chat_inline(s: String) -> String:
+	# Экранируем ДО разметки, иначе «[» из текста станет тегом. Скобки — через
+	# [lb]/[rb] (форма «[[» в Godot 4.7 теряет текст после скобки). Код разбираем
+	# первым: внутри `...` звёздочки — это символы, а не курсив.
+	var esc := _chat_esc(s)
+	if not esc.contains("`"):
+		return _chat_inline_marks(esc)
+	var parts := esc.split("`")
+	var out := ""
+	for i in parts.size():
+		if i % 2 == 1:
+			out += "[code]%s[/code]" % parts[i]
+		else:
+			out += _chat_inline_marks(parts[i])
+	return out
+
+func _chat_bbcode(text: String) -> String:
+	# Блоки (абзацы) разделяем пустой строкой; внутри абзаца перевод строки
+	# сохраняем. Списки и заголовки — каждый своей строкой.
+	var normalized := text.replace("\r\n", "\n").replace("\r", "\n")
+	var lines := normalized.split("\n")
+	var blocks: Array[String] = []
+	var para: Array[String] = []
+	for raw: String in lines:
+		var line := raw.strip_edges(false, true)
+		if line.strip_edges().is_empty():
+			if not para.is_empty():
+				blocks.append("\n".join(para))
+				para = []
+			continue
+		var head := _chat_heading_regex().search(line)
+		if head != null:
+			if not para.is_empty():
+				blocks.append("\n".join(para))
+				para = []
+			var level := (head.get_string(1) as String).length()
+			var size := chat_font_size + clampi(4 - level, 1, 3)
+			blocks.append("[b][font_size=%d]%s[/font_size][/b]" % [size, _chat_inline(head.get_string(2))])
+			continue
+		var item := _chat_list_regex().search(line)
+		if item != null:
+			if not para.is_empty():
+				blocks.append("\n".join(para))
+				para = []
+			var marker := item.get_string(2)
+			var body := _chat_inline(item.get_string(3))
+			# Отступ двумя пробелами + маркер: строка списка не сливается с текстом.
+			blocks.append("  %s %s" % [marker, body])
+			continue
+		para.append(_chat_inline(line))
+	if not para.is_empty():
+		blocks.append("\n".join(para))
+	return "\n\n".join(blocks)
 
 func _chat_url_regex() -> RegEx:
 	if chat_url_re == null:
@@ -2499,7 +2684,10 @@ func _chat_show(msg: Dictionary) -> void:
 		_chat_append("[b][color=#ffd350]%s[/color][/b]" % _chat_esc((title as String).strip_edges()))
 	var text: Variant = msg.get("text", "")
 	if text is String and not (text as String).strip_edges().is_empty():
-		_chat_append(_chat_esc(text as String))
+		# Обычный текст → BBCode: абзацы отделяются пустой строкой, списки и
+		# заголовки показываются структурой, а не звёздочками (жалоба владельца
+		# на «сплошное полотно»).
+		_chat_append(_chat_bbcode(text as String))
 	var links: Variant = msg.get("links")
 	if links is Array:
 		for item: Variant in (links as Array):
@@ -2519,6 +2707,65 @@ func _chat_show(msg: Dictionary) -> void:
 	if note is String and not (note as String).strip_edges().is_empty():
 		_chat_append("[color=#8b93a2][i]%s[/i][/color]" % _chat_esc((note as String).strip_edges()))
 	_chat_scroll_end()
+	# Показать ЧЕСТНО: окно должно быть в видимой области и поверх других, а если
+	# ядро дало id — подтверждаем показ после реальной отрисовки (см. ниже).
+	_chat_raise_visible()
+	var show_id := ""
+	var raw_id: Variant = msg.get("id", "")
+	if raw_id is String:
+		show_id = (raw_id as String).strip_edges()
+	if not show_id.is_empty():
+		_report_chat_shown(show_id)
+
+func _chat_raise_visible() -> void:
+	# Владелец: окно появляется позади других или вне видимой области, а Кара
+	# при этом говорит «показала». Возвращаем в рабочую область экрана, поднимаем
+	# и даём фокус (кроме паузы «поверх всех» — пока открыто меню трея).
+	if chat_win == null:
+		return
+	var screens := DisplayServer.get_screen_count()
+	if screens > 0:
+		var pos := chat_win.position
+		var size := chat_win.size
+		var screen := DisplayServer.window_get_current_screen()
+		if screen < 0 or screen >= screens:
+			screen = 0
+		for i in screens:
+			if DisplayServer.screen_get_usable_rect(i).has_point(pos + size / 2):
+				screen = i
+				break
+		var bounds := DisplayServer.screen_get_usable_rect(screen)
+		var max_x := maxi(bounds.position.x, bounds.end.x - size.x)
+		var max_y := maxi(bounds.position.y, bounds.end.y - size.y)
+		chat_win.position = Vector2i(
+			clampi(pos.x, bounds.position.x, max_x),
+			clampi(pos.y, bounds.position.y, max_y)
+		)
+	chat_win.always_on_top = not topmost_paused
+	chat_win.move_to_foreground()
+
+func _report_chat_shown(id: String) -> void:
+	# Подтверждаем показ ТОЛЬКО после того, как кадр реально нарисован: иначе
+	# Кара скажет «показала», а окна на экране нет. Без поля id не отвечаем
+	# вовсе (старый вызов ядра).
+	await RenderingServer.frame_post_draw
+	var ok := false
+	var rect := Rect2i()
+	if chat_win != null and chat_win.visible:
+		rect = Rect2i(chat_win.position, chat_win.size)
+		ok = chat_win.get_window_id() != 0 and rect.size.x > 0 and rect.size.y > 0
+	chat_shown_rect = rect
+	chat_shown_reports += 1
+	var payload := {
+		"type": "chat_shown",
+		"id": id,
+		"ok": ok,
+		"rect": [rect.position.x, rect.position.y, rect.size.x, rect.size.y],
+	}
+	if chat_shown_send_callable.is_valid():
+		chat_shown_send_callable.call(payload)
+	elif ws != null and ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		ws.send_text(JSON.stringify(payload))
 
 func _chat_meta_clicked(meta: Variant) -> void:
 	# Адрес берём из meta, а не из видимого текста подписи.
@@ -2539,6 +2786,10 @@ func _chat_open_external(url: String) -> void:
 
 func _chat_scroll_end() -> void:
 	if chat_log == null:
+		return
+	# Пока у владельца выделен текст, вид не уводим: иначе выделение «уезжает»
+	# вместе с прокруткой (жалоба на выделение мышью).
+	if _chat_has_selection():
 		return
 	chat_log.scroll_following = true
 	# Явная прокрутка: если пользователь листал вверх, одного scroll_following мало.

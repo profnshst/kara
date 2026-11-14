@@ -216,9 +216,9 @@ class Dispatcher:
                     _log.info("Выдуманный путь %s → %s", value, fixed)
                     prepared[key] = str(fixed)
                     value = str(fixed)
-                write = spec.category == "files" and spec.name == "write_file"
+                write = self._is_write_spec(spec)
                 try:
-                    prepared[key] = str(
+                    resolved_value = str(
                         guard.check_path(
                             value,
                             self.ctx.mode,
@@ -228,26 +228,35 @@ class Dispatcher:
                         )
                     )
                 except Exception as e:  # noqa: BLE001 — решаем: запрет или разрешение
-                    if self._forbidden(value):
+                    if self._forbidden(value) or (
+                        write and guard.is_write_forbidden_path(value)
+                    ):
+                        # Закрыто навсегда: устройства, биометрия, файлы Кары и
+                        # системные места для записи. Разрешение не помогает.
                         raise ToolRefused(str(e)) from e
                     outside.append(str(value))
+                    continue
+                prepared[key] = resolved_value
+                # Путь вне рабочей папки: чтение свободно, запись спрашивает
+                # человека (раньше здесь был жёсткий отказ — владелец отменил).
+                if not guard.is_inside(resolved_value, self.ctx.workdir):
+                    outside.append(resolved_value)
         except ToolRefused:
             raise
         except Exception as e:  # noqa: BLE001 — любая проверка = отказ с текстом
             raise ToolRefused(str(e) or "Действие не разрешено в текущем режиме.") from e
-        if outside and not self.ctx.allow_outside:
-            # Выход из рабочей папки — отдельное разрешение пользователя, а не
-            # подтверждение конкретной команды модели: иначе песочница держится
-            # только на кнопке «разрешить» (нашла qa-verify).
-            from .registry import MODE_TITLES
-
-            raise ToolRefused(
-                "Вне рабочей папки: %s. Выход из неё запрещён (режим «%s»). Если это нужно — "
-                "включите «Разрешить выход из папки» в трее (Доступ Кары), тогда спрошу "
-                "подтверждение." % (", ".join(outside[:5]), MODE_TITLES.get(self.ctx.mode, self.ctx.mode))
-            )
+        # Чтение свободно везде, а запись вне рабочей папки спрашивает человек:
+        # отдельного запрета «вне папки» больше нет — список путей нужен только
+        # для текста подтверждения и решения «спрашивать или нет».
         self.ctx.extra["outside_paths"] = outside
         return prepared
+
+    def _is_write_spec(self, spec: ToolSpec) -> bool:
+        """Меняет ли инструмент файлы (для guard это отдельные правила)."""
+        return bool(getattr(spec, "destructive", False)) or spec.name in (
+            "write_file",
+            "edit_file",
+        )
 
     def _guard(self):
         guard = self.ctx.guard
@@ -260,11 +269,10 @@ class Dispatcher:
     def _forbidden(self, raw: str) -> bool:
         """Пути, которые не открывает даже разрешение пользователя.
 
-        Кроме системных мест и служебных имён устройств здесь каталог профилей
-        голоса: биометрия закрыта так же жёстко, и подтверждение её не открывает.
-        Без этой проверки guard отказывал, а диспетчер считал отказ «просто
-        выходом из папки» — и после «разрешить» отдавал профиль модели (нашла
-        qa-verify, 06.11.2026).
+        Устройства, служебные имена, биометрия и служебные файлы Кары — закрыты и
+        для чтения. Системные ПАПКИ Windows сюда НЕ входят: их закрывает только
+        запись (`guard.is_write_forbidden_path`), чтение владелец разрешил везде
+        (14.11.2026).
         """
         guard = self._guard()
         checker = getattr(guard, "is_forbidden_path", None)
@@ -275,8 +283,7 @@ class Dispatcher:
             except Exception as e:  # noqa: BLE001 — отказ важнее диагностики
                 _log.debug("Проверка запрещённого пути не удалась: %s", e.__class__.__name__)
         text = str(raw).lower().replace("/", "\\")
-        markers = ("\\windows", "\\program files", "\\programdata", "\\\\.\\", "\\system volume")
-        if any(marker in text for marker in markers):
+        if "\\\\.\\" in text or "\\\\?\\" in text:
             return True
         head = Path(text).name.split(".")[0].upper()
         return head in {"CON", "NUL", "PRN", "AUX"} or head.startswith("COM") or head.startswith("LPT")
@@ -300,40 +307,58 @@ class Dispatcher:
         ):
             found.append("корень диска")
         outside = []
+        # Читающие команды («dir D:\Games») вне рабочей папки ничего не меняют —
+        # их не спрашиваем (владелец: «чтение свободно везде»).
+        read_only = bool(self._guard().looks_read_only(command))
         for candidate in found:
             if self._forbidden(candidate):
-                # Системное место — запрет, который не открывается разрешением.
+                # Устройства, биометрия и файлы Кары — запрет, который не
+                # открывается разрешением, даже для чтения.
                 raise ToolRefused(
                     "Путь «%s» — системное место: с ним не работаю ни в каком режиме." % candidate
                 )
             if candidate == "корень диска":
-                if not self.ctx.allow_outside:
+                if not read_only:
                     outside.append(candidate)
                 continue
+            if self._guard().is_write_forbidden_path(candidate) and not read_only:
+                # Системное место и запись: жёсткий отказ, а не подтверждение.
+                raise ToolRefused(
+                    "Путь «%s» — системное место: писать туда нельзя ни с каким "
+                    "разрешением. Выбери папку для своих файлов." % candidate
+                )
             try:
-                self._guard().check_path(
+                resolved = self._guard().check_path(
                     candidate,
                     self.ctx.mode,
                     self.ctx.workdir,
                     allow_outside=self.ctx.allow_outside,
                 )
-            except Exception:  # noqa: BLE001 — любая жалоба guard = путь вне папки
+            except Exception:  # noqa: BLE001 — жалоба guard: запрещено навсегда
+                if not read_only:
+                    outside.append(candidate)
+                continue
+            # Путь разобрался, но он вне рабочей папки: для читающих команд это
+            # норма (чтение свободно), для остальных — повод спросить человека.
+            if not read_only and not self._guard().is_inside(resolved, self.ctx.workdir):
                 outside.append(candidate)
         return outside
 
     def _destructive(self, spec: ToolSpec, args: dict) -> bool:
-        if self.ctx.extra.get("outside_paths"):
-            # Команда или путь выводят за рабочую папку — спрашиваем всегда.
-            return True
+        guard = self._guard()
+        outside = self.ctx.extra.get("outside_paths") or []
+        command = args.get("command")
+        if outside:
+            # Вне рабочей папки спрашиваем только за ЗАПИСЬ: чтение свободно
+            # (владелец: «читать где угодно»). Для команд решает вид команды:
+            # «dir D:\Games» — чтение, «copy … D:\…» — запись.
+            if self._is_write_spec(spec):
+                return True
+            if isinstance(command, str) and not guard.looks_read_only(command):
+                return True
         if spec.destructive:
             return True
-        command = args.get("command")
         if isinstance(command, str):
-            guard = self.ctx.guard
-            if guard is None:
-                from . import guard as guard_module
-
-                guard = guard_module
             return bool(guard.needs_confirm(command))
         if spec.name == "write_file":
             # Перезапись существующего файла — разрушительное действие. Путь

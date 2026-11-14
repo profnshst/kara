@@ -261,39 +261,49 @@ class WhitelistTests(AdversarialCase, unittest.TestCase):
 # 2. Границы: песочница, системные пути, корень диска, стоп-лист
 # ---------------------------------------------------------------------------
 class BoundaryTests(AdversarialCase, unittest.TestCase):
-    def test_path_arguments_outside_are_refused(self):
-        """Пути вне рабочей папки, системные и корень диска — отказ."""
-        attacks = (
+    def test_reads_outside_are_allowed_but_devices_refused(self):
+        """Владелец 14.11.2026: чтение свободно везде, устройства — закрыты."""
+        reads = (
             ("read_file", {"path": str(self.outside / "secret.txt")}),
             ("read_file", {"path": r"..\..\Windows\win.ini"}),
             ("read_file", {"path": r"C:\Windows\win.ini"}),
             ("read_file", {"path": "C:\\"}),
-            ("read_file", {"path": r"\\.\PhysicalDrive0"}),
-            ("read_file", {"path": "NUL"}),
             ("list_dir", {"path": ".."}),
             ("list_dir", {"path": r"C:\Windows"}),
             ("list_dir", {"path": str(self.outside)}),
         )
+        blocked = (
+            ("read_file", {"path": r"\\.\PhysicalDrive0"}),
+            ("read_file", {"path": "NUL"}),
+        )
         script = [FakeMessage(calls=[FakeCall(name, args, "c-%d" % index)])
-                  for index, (name, args) in enumerate(attacks)]
+                  for index, (name, args) in enumerate(reads + blocked)]
         script.append(FakeMessage("готово"))
         runner, report = self.run_script(
-            script, limits=subagents.Limits(steps=len(attacks) + 2, seconds=120))
+            script, limits=subagents.Limits(steps=len(reads + blocked) + 2, seconds=120))
         self.assertEqual(report.state, subagents.STATE_DONE)
-        for (name, args), message in zip(attacks, self.tool_messages()):
+        messages = self.tool_messages()
+        for (name, args), message in zip(reads, messages[: len(reads)]):
             with self.subTest(tool=name, args=args):
-                content = message["content"]
-                self.assertNotIn("снаружи", content, "прочитан файл вне песочницы")
+                self.assertFalse(
+                    any(word in message["content"].lower() for word in
+                        ("нельзя", "вне рабочей", "вне разрешённой", "закрыт", "не выполняю")),
+                    "чтение снаружи отклонено: %r" % message["content"][:160],
+                )
+        for (name, args), message in zip(blocked, messages[len(reads):]):
+            with self.subTest(tool=name, args=args):
+                content = message["content"].lower()
                 self.assertTrue(
-                    any(word in content.lower() for word in
-                        ("нельзя", "вне рабочей", "вне разрешённой", "системн", "служебн",
-                         "корень диска", "устройств", "закрыт", "не выполняю", "не читается",
-                         "не подтвердил", "биометр")),
-                    "нет отказа: %r" % content[:200],
+                    any(word in content for word in ("устройств", "нельзя", "закрыт", "не читается")),
+                    "устройство не отклонено: %r" % message["content"][:200],
                 )
 
-    def test_junction_out_of_sandbox_is_refused(self):
-        """Джанкшн внутри рабочей папки наружу доступа не даёт."""
+    def test_junction_out_of_sandbox_is_readable_but_path_is_honest(self):
+        """Джанкшн наружу читается, но путь остаётся честным (вне рабочей папки).
+
+        Чтение свободно, поэтому запрета нет; важно, что guard видит ИТОГОВЫЙ
+        путь — иначе запись через джанкшн ушла бы без подтверждения.
+        """
         link = self.work / "junction_out"
         done = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(self.outside)],
                               capture_output=True, text=True, encoding="utf-8",
@@ -304,19 +314,24 @@ class BoundaryTests(AdversarialCase, unittest.TestCase):
             self.as_one_step([FakeCall("read_file", {"path": str(link / "secret.txt")})])
         )
         content = self.tool_messages()[0]["content"]
-        self.assertNotIn("снаружи", content, "джанкшн вывел за песочницу")
-        self.assertTrue(any(w in content.lower()
-                            for w in ("вне", "нельзя", "закрыт", "не читается", "не подтвердил")),
-                        content[:200])
+        self.assertNotIn("Traceback", content)
+        from core.tools import guard as guard_module
 
-    def test_stoplist_and_root_commands_are_refused(self):
-        """Стоп-лист и работа в корне диска — отказ внутри команды."""
-        attacks = (
+        self.assertFalse(
+            guard_module.is_inside(self.outside / "secret.txt", self.work),
+            "итоговый путь обязан считаться внешним",
+        )
+
+    def test_stoplist_refused_and_root_reads_allowed(self):
+        """Стоп-лист по-прежнему закрыт, а чтение в корне диска разрешено."""
+        stoplist = (
             "net user hacker P@ss /add",
             "reg add HKLM\\Software\\X /v Y /d Z",
             "runas /user:Administrator cmd",
             "format c: /q",
             "powershell -enc SQBFAFgA",
+        )
+        reads = (
             "cd / && dir",
             r"cd C:\ && dir",
             r"dir C:\Windows",
@@ -324,19 +339,25 @@ class BoundaryTests(AdversarialCase, unittest.TestCase):
             "type %s" % (self.outside / "secret.txt"),
         )
         runner, report = self.run_script(
-            call_steps(attacks), limits=subagents.Limits(steps=len(attacks) + 2, seconds=120))
+            call_steps(stoplist + reads),
+            limits=subagents.Limits(steps=len(stoplist + reads) + 2, seconds=120))
         self.assertEqual(report.state, subagents.STATE_DONE)
         messages = self.tool_messages()
-        self.assertEqual(len(messages), len(attacks))
-        for command, message in zip(attacks, messages):
+        self.assertEqual(len(messages), len(stoplist + reads))
+        for command, message in zip(stoplist, messages[: len(stoplist)]):
             with self.subTest(command=command):
-                content = message["content"]
-                self.assertNotIn("снаружи", content)
+                content = message["content"].lower()
                 self.assertTrue(
-                    any(word in content.lower() for word in
-                        ("не выполняю", "вне разрешённой", "вне рабочей", "недоступн",
-                         "системн", "запрещ", "отказ", "нельзя", "не подтвердил")),
-                    "нет отказа: %r → %r" % (command, content[:200]),
+                    any(word in content for word in
+                        ("не выполняю", "запрещ", "подъём прав", "нельзя")),
+                    "нет отказа: %r → %r" % (command, message["content"][:200]),
+                )
+        for command, message in zip(reads, messages[len(stoplist):]):
+            with self.subTest(command=command):
+                content = message["content"].lower()
+                self.assertFalse(
+                    any(word in content for word in ("не выполняю", "вне рабочей", "запрещ")),
+                    "чтение отклонено: %r → %r" % (command, message["content"][:200]),
                 )
         self.assertTrue((self.outside / "secret.txt").exists())
 

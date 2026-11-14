@@ -34,7 +34,15 @@ CORE_TO_GUI = {
     "chat_user_echo",
 }
 # Сообщения окна, которые обязано понимать ядро.
-GUI_TO_CORE = {"chat_user", "get_settings", "chat_clipboard_paste", "confirm_result", "visibility"}
+GUI_TO_CORE = {
+    "chat_user",
+    "get_settings",
+    "chat_clipboard_paste",
+    "confirm_result",
+    "visibility",
+    # task-73/task-74: окно подтверждает, что блок chat_show действительно показан.
+    "chat_shown",
+}
 
 
 def _read(path: Path) -> str:

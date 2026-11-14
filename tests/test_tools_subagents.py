@@ -138,16 +138,32 @@ class LoopTests(SubagentTestCase, unittest.TestCase):
         self.assertIn("строка-маркер", tool_messages[0]["content"])
 
     def test_guard_still_applies_to_subagent(self):
+        """Читать субагент может и системный файл, а разрушать систему — нет."""
         runner = self.make_runner(
             [
                 FakeMessage(calls=[FakeCall("read_file", {"path": r"C:\Windows\win.ini"})]),
-                FakeMessage("Прочитать не удалось."),
+                FakeMessage(
+                    calls=[
+                        FakeCall(
+                            "run_command",
+                            {"command": r'del /q "C:\Windows\win.ini"'},
+                        )
+                    ]
+                ),
+                FakeMessage("Готово."),
             ]
         )
-        runner.wait(runner.submit("прочитай системный файл"), timeout=5)
+        runner.wait(runner.submit("проверь границы"), timeout=5)
         tool_messages = self.tool_messages()
         self.assertTrue(tool_messages)
-        self.assertIn("систем", tool_messages[0]["content"].lower())
+        self.assertNotIn("вне рабочей", tool_messages[0]["content"].lower(),
+                         "чтение свободно везде: %r" % tool_messages[0]["content"][:160])
+        refusal = tool_messages[-1]["content"].lower()
+        self.assertTrue(
+            any(word in refusal for word in
+                ("систем", "опасн", "читающие", "не выполняю", "запрещ", "нельзя")),
+            "разрушение системы не отклонено: %r" % tool_messages[-1]["content"][:160],
+        )
 
     def test_destructive_command_is_refused_without_asking_user(self):
         victim = Path(self.tmp) / "важное.txt"

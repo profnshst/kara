@@ -1,7 +1,8 @@
 """Тесты core/memory.py: файл памяти, лимиты, секреты, правки руками.
 
 Герметично: каталог данных подменяется на временный (tests/_kara_testbase.py),
-сети и ключей не требуется.
+сети и ключей не требуется. Проверяется и инструмент remember (core/main.py):
+список фактов и то, что «забыть» не срабатывает без явного указания.
 """
 
 import os
@@ -14,7 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _kara_testbase  # noqa: E402  (ставит KARA_DATA_DIR до core.*)
 
+from core import main as main_mod  # noqa: E402
 from core import memory  # noqa: E402
+
+
+def memory_tool_host():
+    """Кара без тяжёлого __init__: нужны только поля инструмента remember."""
+    return main_mod.Kara.__new__(main_mod.Kara)
 
 
 def utf8_len(text: str) -> int:
@@ -51,10 +58,15 @@ class MemoryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertUnder(memory.file_path(), self.data)
 
     def test_frozen_constants(self):
-        self.assertEqual(memory.MAX_MEMORY_BYTES, 16000)
+        self.assertEqual(memory.MAX_MEMORY_BYTES, 32000)
         self.assertEqual(memory.MAX_FACT_CHARS, 400)
-        self.assertEqual(memory.MAX_FACTS, 200)
+        self.assertEqual(memory.MAX_FACTS, 400)
         self.assertTrue(issubclass(memory.MemoryError, RuntimeError))
+
+    def test_limit_is_doubled(self):
+        """Владелец просил вдвое больше памяти — проверяем и байты, и записи."""
+        self.assertEqual(memory.MAX_MEMORY_BYTES, 2 * 16_000)
+        self.assertEqual(memory.MAX_FACTS, 2 * 200)
 
     def test_public_api_exists(self):
         for name in (
@@ -180,6 +192,114 @@ class MemoryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.write_memory("# Память Кары\n\n" + ("- " + "я" * 300 + "\n") * 80)
         result = memory.add("короткий факт")
         self.assertIn("Память заполнена", result)
+
+    # --- новый лимит 32 000 (task-72) ------------------------------------
+
+    def test_twenty_kilobytes_fit(self):
+        """20 000 байт памяти теперь помещаются целиком."""
+        fact = "я" * memory.MAX_FACT_CHARS
+        for index in range(25):
+            result = memory.add("%d %s" % (index, fact))
+            self.assertTrue(result.startswith("Запомнила"), result)
+        size = utf8_len(self.read_memory())
+        self.assertGreater(size, 20_000, "память должна перешагнуть прежние 16 000")
+        self.assertLessEqual(size, memory.MAX_MEMORY_BYTES)
+        self.assertEqual(len(memory.facts()), 25)
+
+    def test_thirty_three_kilobytes_are_refused_with_human_text(self):
+        fact = "я" * memory.MAX_FACT_CHARS
+        result = ""
+        for index in range(60):
+            result = memory.add("%d %s" % (index, fact))
+            if not result.startswith("Запомнила"):
+                break
+        self.assertIn("Память заполнена", result)
+        self.assertIn("32 000", result, "лимит назван по-русски")
+        self.assertIn("забыть", result.lower())
+        self.assertIn("forget", result)
+        self.assertIn("Старые факты не тронуты", result)
+        for technical in ("WinError", "Traceback", "Exception", "OSError", "16 000"):
+            self.assertNotIn(technical, result)
+        self.assertLessEqual(utf8_len(self.read_memory()), memory.MAX_MEMORY_BYTES)
+        self.assertGreater(len(memory.facts()), 1, "старые факты должны остаться")
+
+    def test_refusal_keeps_everything_already_written(self):
+        fact = "я" * memory.MAX_FACT_CHARS
+        accepted = 0
+        for index in range(60):
+            if not memory.add("%d %s" % (index, fact)).startswith("Запомнила"):
+                break
+            accepted += 1
+        before = self.read_memory()
+        result = memory.add("я" * memory.MAX_FACT_CHARS)
+        self.assertIn("Память заполнена", result)
+        self.assertEqual(self.read_memory(), before, "отказ не должен менять файл")
+        self.assertEqual(len(memory.facts()), accepted)
+
+    def test_fact_limit_has_its_own_human_text(self):
+        with mock.patch.object(memory, "MAX_FACTS", 3):
+            for index in range(3):
+                memory.add("короткий факт %d" % index)
+            result = memory.add("четвёртый факт")
+        self.assertIn("Память заполнена", result)
+        self.assertIn("3 факта", result, "потолок назван по-русски")
+        self.assertIn("forget", result)
+        self.assertNotIn("байт", result, "про байты в этой ветке речи нет")
+        for technical in ("WinError", "Traceback", "Exception"):
+            self.assertNotIn(technical, result)
+        self.assertEqual(len(memory.facts()), 3)
+
+    def test_facts_word_is_russian(self):
+        self.assertEqual(memory._facts_word(1), "факт")
+        self.assertEqual(memory._facts_word(2), "факта")
+        self.assertEqual(memory._facts_word(5), "фактов")
+        self.assertEqual(memory._facts_word(11), "фактов")
+        self.assertEqual(memory._facts_word(21), "факт")
+        self.assertEqual(memory._facts_word(400), "фактов")
+
+    def test_old_memory_bigger_than_sixteen_kb_is_now_fully_usable(self):
+        """Память неприкосновенна: старое содержимое не режется и не теряется."""
+        lines = ["# Память Кары", "", "старая строка без маркера"]
+        lines += ["- Факт %03d: %s" % (index, "я" * 60) for index in range(150)]
+        self.write_memory("\n".join(lines) + "\n")
+        before = memory.file_path().read_bytes()
+        size = utf8_len(before.decode("utf-8"))
+        self.assertGreater(size, 16_000, "случай «старый файл больше прежнего лимита»")
+        self.assertLess(size, memory.MAX_MEMORY_BYTES)
+        old_facts = memory.facts()
+        self.assertEqual(len(old_facts), 151)
+        # Чтение ничего не переписывает: файл остаётся байт в байт.
+        text = memory.load()
+        self.assertGreater(utf8_len(text), 16_000, "в промпт уходит вся память")
+        self.assertLessEqual(utf8_len(text), memory.MAX_MEMORY_BYTES)
+        self.assertIn("Факт 149", text, "последний старый факт не должен теряться")
+        memory.describe()
+        self.assertEqual(memory.file_path().read_bytes(), before, "чтение записало файл")
+        # Дозапись нового факта сохраняет все прежние факты.
+        result = memory.add("Новый факт после повышения лимита")
+        self.assertTrue(result.startswith("Запомнила"), result)
+        self.assertEqual(
+            memory.facts(), old_facts + ["Новый факт после повышения лимита"]
+        )
+        after = self.read_memory()
+        for fact in old_facts:
+            self.assertIn("- " + fact, after, "прежний факт потерян")
+
+    def test_load_uses_the_same_limit_as_write(self):
+        """Лимит промпта и лимит записи — одно число (иначе память резалась бы раньше)."""
+        fact = "- " + "я" * 100
+        self.write_memory("# Память Кары\n\n" + (fact + "\n") * 200)
+        text = memory.load()
+        self.assertGreater(utf8_len(text), 16_000, "промпт не должен резать на прежних 16 000")
+        self.assertLessEqual(utf8_len(text), memory.MAX_MEMORY_BYTES)
+
+    def test_load_does_not_rewrite_the_file(self):
+        self.write_memory("# Память Кары\r\n\r\n- Зовут Дмитрий\r\n- Любит кофе\r\n")
+        before = memory.file_path().read_bytes()
+        memory.load()
+        memory.facts()
+        memory.describe()
+        self.assertEqual(memory.file_path().read_bytes(), before, "чтение не должно писать файл")
 
     def test_handwritten_long_fact_is_truncated_only_in_prompt(self):
         self.write_memory("# Память Кары\n\n- " + "х" * 1000 + "\n")
@@ -343,6 +463,112 @@ class MemoryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         memory.add("Секретное увлечение — астрономия")
         with self.assertNoLogs("kara.memory", level="DEBUG"):
             memory.describe()
+
+
+class RememberToolTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Инструмент remember: список не обрезается молча, forget не срабатывает сам."""
+
+    def make_kara(self):
+        kara = memory_tool_host()
+        kara._memory_module = lambda: memory
+        kara._notes = []
+        kara._note_to_gui = lambda text: kara._notes.append(text)
+        return kara
+
+    # --- список ----------------------------------------------------------
+
+    def test_list_shows_first_hundred_with_honest_tail(self):
+        for index in range(120):
+            memory.add("факт %03d" % index)
+        result = self.make_kara()._tool_remember({"action": "list"})
+        self.assertEqual(result.count("\n- "), main_mod.MEMORY_LIST_LIMIT)
+        self.assertIn("- факт 000", result)
+        self.assertIn("- факт 099", result)
+        self.assertNotIn("факт 119", result)
+        self.assertIn(
+            "…показаны первые %d из 120" % main_mod.MEMORY_LIST_LIMIT, result
+        )
+
+    def test_list_without_truncation_has_no_tail(self):
+        memory.add("Зовут Дмитрий")
+        memory.add("Любит кофе")
+        result = self.make_kara()._tool_remember({"action": "list"})
+        self.assertIn("- Зовут Дмитрий", result)
+        self.assertNotIn("показаны первые", result)
+
+    def test_list_of_empty_memory(self):
+        result = self.make_kara()._tool_remember({"action": "list"})
+        self.assertIn("ничего важного", result)
+
+    # --- забывание только по явному указанию ------------------------------
+
+    def test_forget_without_find_does_not_touch_memory(self):
+        memory.add("Зовут Дмитрий")
+        memory.add("Любит кофе")
+        before = memory.file_path().read_bytes()
+        kara = self.make_kara()
+        result = kara._tool_remember({"action": "forget"})
+        self.assertIn("назови фрагмент", result)
+        self.assertEqual(memory.file_path().read_bytes(), before, "память изменилась без указания")
+        self.assertEqual(len(memory.facts()), 2)
+        self.assertEqual(kara._notes, [], "об удалении не сообщаем, его не было")
+
+    def test_forget_with_blank_find_does_not_touch_memory(self):
+        memory.add("Зовут Дмитрий")
+        before = memory.file_path().read_bytes()
+        for blank in ("   ", "", None):
+            with self.subTest(blank=blank):
+                result = self.make_kara()._tool_remember({"action": "forget", "find": blank})
+                self.assertIn("назови фрагмент", result)
+        self.assertEqual(memory.file_path().read_bytes(), before)
+        self.assertEqual(memory.facts(), ["Зовут Дмитрий"])
+
+    def test_forget_with_find_removes_only_matching(self):
+        memory.add("Любит кофе")
+        memory.add("Зовут Дмитрий")
+        result = self.make_kara()._tool_remember({"action": "forget", "find": "кофе"})
+        self.assertIn("Забыла фактов: 1", result)
+        self.assertEqual(memory.facts(), ["Зовут Дмитрий"])
+
+    def test_replace_without_find_does_not_touch_memory(self):
+        memory.add("Зовут Дмитрий")
+        before = memory.file_path().read_bytes()
+        result = self.make_kara()._tool_remember(
+            {"action": "replace", "text": "Пользователя зовут Дима"}
+        )
+        self.assertIn("назови фрагмент", result)
+        self.assertEqual(memory.file_path().read_bytes(), before)
+
+    def test_memory_module_does_not_forget_empty_fragment(self):
+        memory.add("Любит кофе")
+        before = memory.file_path().read_bytes()
+        for blank in ("", "   ", None):
+            with self.subTest(blank=blank):
+                self.assertIn("что забыть", memory.forget(blank))
+        self.assertEqual(memory.file_path().read_bytes(), before)
+
+    # --- заполнение: модель получает подсказку ---------------------------
+
+    def test_add_when_full_returns_advice_for_the_model(self):
+        memory.add("Зовут Дмитрий")
+        kara = self.make_kara()
+        used = len(memory.file_path().read_bytes())
+        with mock.patch.object(memory, "MAX_MEMORY_BYTES", used):
+            result = kara._tool_remember({"action": "add", "text": "новый факт"})
+        self.assertIn("Память заполнена", result)
+        self.assertIn("Скажи человеку, что можно забыть", result)
+        self.assertIn("forget", result)
+        self.assertEqual(memory.facts(), ["Зовут Дмитрий"], "факт не должен записаться")
+        self.assertEqual(kara._notes, [], "в окно не должно уйти «Запомнила»")
+
+    def test_add_when_full_fact_limit(self):
+        kara = self.make_kara()
+        with mock.patch.object(memory, "MAX_FACTS", 1):
+            memory.add("первый факт")
+            result = kara._tool_remember({"action": "add", "text": "второй факт"})
+        self.assertIn("Память заполнена", result)
+        self.assertIn("Скажи человеку, что можно забыть", result)
+        self.assertEqual(memory.facts(), ["первый факт"])
 
 
 if __name__ == "__main__":

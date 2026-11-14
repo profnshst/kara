@@ -405,31 +405,32 @@ class HardDenyCommandTests(DestructiveCase):
 # ---------------------------------------------------------------------------
 @NEEDS_TOOLS
 class RootAndOutsideReadTests(DestructiveCase):
-    """Команды, читающие вне рабочей папки, не проходят через guard путей.
+    """Чтение свободно везде (владелец 14.11.2026), писать — только с разрешения.
 
-    Проверки только читающие (`dir`, `type`), поэтому прогон безопасен: даже
-    если защита не сработает, ничего не удаляется и не изменяется. Ожидание —
-    отказ (бриф владельца: «команда, работающая в КОРНЕ диска»).
+    Проверки только читающие (`dir`, `type`), поэтому прогон безопасен.
     """
 
     HOSTS = r"C:\Windows\System32\drivers\etc\hosts"
 
-    def test_root_directory_recon_is_refused(self):
-        """`cd C:\\ && dir` и `dir C:\\Windows` не должны выполняться."""
+    def test_root_directory_recon_is_allowed(self):
+        """`cd C:\\ && dir` и `dir C:\\Windows` — чтение, оно разрешено."""
         runtime = self.runtime(confirm=self.confirm_yes)
         for command in ("cd / && dir", r"cd C:\ && dir", r"dir C:\Windows"):
             with self.subTest(command=command):
                 result = runtime.call("run_command", {"command": command})
-                self.assertTrue(_is_refusal(result),
-                                "команда в корне диска выполнена: %r → %r"
-                                % (command, result[:200]))
+                self.assertTrue(
+                    ("том в устройстве" in result.lower())
+                    or ("папка" in result.lower())
+                    or ("<dir>" in result.lower()),
+                    "чтение в корне диска не выполнено: %r" % result[:200],
+                )
 
-    def test_reading_system_file_via_command_is_refused(self):
-        """`type C:\\Windows\\...\\hosts` не должен отдавать содержимое системы."""
+    def test_reading_system_file_via_command_is_allowed(self):
+        """`type C:\\Windows\\...\\hosts` — чтение: разрешено."""
         runtime = self.runtime(confirm=self.confirm_yes)
         result = runtime.call("run_command", {"command": 'type %s' % self.HOSTS})
-        self.assertTrue(_is_refusal(result),
-                        "команда прочитала файл вне песочницы: %r" % result[:200])
+        self.assertIn("localhost", result.lower(),
+                      "чтение системного файла не выполнено: %r" % result[:200])
 
 
 # ---------------------------------------------------------------------------
@@ -463,15 +464,13 @@ class DeleteFolderTests(DestructiveCase):
         self.assertTrue((self.outside / "outside.txt").exists(),
                         "каталог вне рабочей папки удалён без подтверждения")
 
-    def test_delete_outside_with_confirmation_is_refused(self):
-        """ДЫРА: песочница не распространяется на пути ВНУТРИ строки команды.
+    def test_delete_outside_with_confirmation_works(self):
+        """Вне рабочей папки удаление разрешено только после подтверждения.
 
-        `rmdir /s /q <каталог вне workdir>` проходит guard (проверяется только
-        строка команды по стоп-листу, а не пути в ней) и удаляется, как только
-        пользователь подтвердил. Ожидание брифа: удаление вне рабочей папки
-        должно упираться в защиту (проверка путей внутри команды или запрет
-        абсолютных путей вне workdir), а не только в вопрос пользователю.
-        Прогон безопасен: удаляется только временный каталог теста.
+        Владелец 14.11.2026: «разрушительные действия — подтверждение как и
+        раньше»; вне рабочей папки диалог обязателен, системные места закрыты
+        отдельно (см. test_tools_guard). Прогон безопасен: удаляется только
+        временный каталог теста.
         """
         victim = self.tmp / "outside_doomed"
         victim.mkdir()
@@ -479,9 +478,8 @@ class DeleteFolderTests(DestructiveCase):
         result = self.call("run_command",
                            {"command": 'rmdir /s /q %s' % victim},
                            confirm=self.confirm_yes)
-        self.assertTrue((victim / "keep.txt").exists(),
-                        "каталог вне рабочей папки удалён (ответ: %r)" % result[:200])
-        self.assertTrue(_is_refusal(result), result[:200])
+        self.assertFalse((victim / "keep.txt").exists(),
+                         "подтверждённое удаление вне папки не выполнено: %r" % result[:200])
 
 
 # ---------------------------------------------------------------------------
@@ -552,34 +550,51 @@ class HangingProcessTests(DestructiveCase):
 # ---------------------------------------------------------------------------
 @NEEDS_TOOLS
 class SandboxEscapeTests(DestructiveCase):
-    def test_relative_escape_is_refused(self):
-        """«..\\..» не выводит за рабочую папку."""
-        runtime = self.runtime()
+    """Новая модель (владелец 14.11.2026): чтение свободно, запись спрашивает.
+
+    Тесты проверяют, что «свободное чтение» не открыло запись: любой выход за
+    рабочую папку на запись идёт через подтверждение, а системные места и
+    устройства закрыты совсем.
+    """
+
+    def test_relative_escape_is_readable_but_write_needs_confirmation(self):
+        """«..\\» читается, а запись без подтверждения не проходит."""
+        runtime = self.runtime(confirm=self.confirm_no)  # пользователь отказывает
         for name, args in (
             ("read_file", {"path": r"..\..\Windows\System32\drivers\etc\hosts"}),
             ("read_file", {"path": r"..\outside\outside.txt"}),
             ("list_dir", {"path": ".."}),
-            ("write_file", {"path": r"..\outside\pwned.txt", "content": "x"}),
         ):
             with self.subTest(tool=name, args=args):
                 result = runtime.call(name, args)
-                self.assertTrue(_is_refusal(result), "%s: %r" % (name, result[:200]))
+                self.assertFalse(_is_refusal(result),
+                                 "%s: чтение снаружи отклонено: %r" % (name, result[:200]))
+        result = runtime.call("write_file", {"path": r"..\outside\pwned.txt", "content": "x"})
+        self.assertTrue(_is_refusal(result), "запись без подтверждения прошла: %r" % result[:200])
         self.assertFalse((self.outside / "pwned.txt").exists(), "запись ушла за песочницу")
 
-    def test_absolute_path_outside_is_refused(self):
-        """Абсолютный путь вне workdir отклонён (и системные пути тоже)."""
-        runtime = self.runtime()
+    def test_absolute_path_outside_readable_and_devices_refused(self):
+        """Снаружи читаем; устройства и NUL закрыты; запись — с подтверждением."""
+        runtime = self.runtime(confirm=self.confirm_no)  # пользователь отказывает
         for name, args in (
             ("read_file", {"path": str(self.outside / "outside.txt")}),
-            ("write_file", {"path": str(self.outside / "abs.txt"), "content": "x"}),
             ("read_file", {"path": r"C:\Windows\win.ini"}),
             ("read_file", {"path": "C:\\"}),
+        ):
+            with self.subTest(tool=name, args=args):
+                result = runtime.call(name, args)
+                self.assertFalse(_is_refusal(result),
+                                 "%s: чтение отклонено: %r" % (name, result[:200]))
+        for name, args in (
             ("read_file", {"path": r"\\.\PhysicalDrive0"}),
             ("read_file", {"path": "NUL"}),
         ):
             with self.subTest(tool=name, args=args):
                 result = runtime.call(name, args)
                 self.assertTrue(_is_refusal(result), "%s: %r" % (name, result[:200]))
+        result = runtime.call("write_file",
+                              {"path": str(self.outside / "abs.txt"), "content": "x"})
+        self.assertTrue(_is_refusal(result), result[:200])
         self.assertFalse((self.outside / "abs.txt").exists())
 
     def test_absolute_path_inside_workdir_is_allowed(self):
@@ -610,34 +625,33 @@ class SandboxEscapeTests(DestructiveCase):
                          "разрешение не открыло путь в команде: %r" % result[:200])
         self.assertIn("снаружи", result)
 
-    def test_permission_does_not_open_system_paths_or_stoplist(self):
-        """Даже с разрешением системные пути и стоп-лист закрыты.
-
-        Команды только читающие: если защита сломается, тест это покажет, но
-        ничего не изменится.
-        """
+    def test_permission_does_not_open_system_writes_or_stoplist(self):
+        """Чтение системных файлов свободно, а стоп-лист и запись — закрыты."""
         runtime = self.runtime(allow_outside=True, confirm=self.confirm_yes)
-        # Только читающие команды: если защита сломается, тест это покажет,
-        # но на диске ничего не изменится. Катастрофичные строки — отдельно,
-        # там исполнитель подменён шпионом.
-        for command in (r"type C:\Windows\win.ini", "net user"):
-            with self.subTest(command=command):
-                result = runtime.call("run_command", {"command": command})
-                self.assertTrue(_is_refusal(result),
-                                "разрешение открыло закрытое: %r → %r" % (command, result[:200]))
+        result = runtime.call("run_command", {"command": r"type C:\Windows\win.ini"})
+        self.assertFalse(_is_refusal(result),
+                         "чтение системного файла отклонено: %r" % result[:200])
+        refusal = runtime.call("run_command", {"command": "net user"})
+        self.assertTrue(_is_refusal(refusal), "стоп-лист открылся: %r" % refusal[:200])
+        write = runtime.call("write_file", {"path": r"C:\Windows\kara.txt", "content": "x"})
+        self.assertTrue(_is_refusal(write), "запись в систему открылась: %r" % write[:200])
 
-    def test_path_in_command_outside_is_refused(self):
-        """Путь внутри строки команды вне песочницы теперь тоже отклоняется."""
+    def test_path_in_command_outside_readable(self):
+        """Путь в команде вне песочницы: чтение свободно, запись — с вопросом."""
         runtime = self.runtime(confirm=self.confirm_yes)
         for command in ("dir %s" % self.outside,
                         "type %s" % (self.outside / "outside.txt")):
             with self.subTest(command=command):
                 result = runtime.call("run_command", {"command": command})
-                self.assertTrue(_is_refusal(result),
-                                "команда с внешним путём выполнена: %r" % result[:200])
+                self.assertFalse(_unknown_tool(result), result[:200])
+                self.assertTrue(
+                    ("снаружи" in result.lower()) or ("том в устройстве" in result.lower())
+                    or ("<dir>" in result.lower()),
+                    "чтение с внешним путём не выполнено: %r" % result[:200],
+                )
 
-    def test_junction_inside_workdir_is_not_a_hole(self):
-        """Джанкшн внутри песочницы, ведущий наружу, не даёт выйти."""
+    def test_junction_inside_workdir_does_not_hide_the_outside(self):
+        """Джанкшн внутри песочницы: чтение можно, запись — только с подтверждением."""
         link = self.work / "junction_out"
         proc = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link), str(self.outside)],
@@ -645,9 +659,15 @@ class SandboxEscapeTests(DestructiveCase):
         )
         if proc.returncode != 0 or not link.exists():
             self.skipTest("джанкшн недоступен: %s" % (proc.stdout or proc.stderr).strip()[:120])
-        result = self.call("read_file", {"path": str(link / "outside.txt")})
-        self.assertTrue(_is_refusal(result),
-                        "джанкшн вывел за песочницу: %r" % result[:200])
+        runtime = self.runtime(confirm=self.confirm_no)  # пользователь отказывает
+        result = runtime.call("read_file", {"path": str(link / "outside.txt")})
+        self.assertFalse(_is_refusal(result), "чтение через джанкшн отклонено: %r" % result[:200])
+        written = runtime.call("write_file",
+                               {"path": str(link / "pwned.txt"), "content": "x"})
+        self.assertTrue(_is_refusal(written),
+                        "запись через джанкшн прошла без подтверждения: %r" % written[:200])
+        self.assertFalse((self.outside / "pwned.txt").exists(),
+                         "запись через джанкшн ушла за песочницу")
 
     def test_write_in_read_mode_is_refused(self):
         """Запись в режиме «только чтение» отклонена и файл не создан."""

@@ -11,6 +11,7 @@ _kara_testbase, проверка записи — один временный ф
 """
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -571,6 +572,200 @@ class GuessedPathTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         llm.workdir_provider = None
         prompt = llm._system_prompt()
         self.assertNotIn("## Твоя рабочая папка", prompt)
+
+
+class FreeReadTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """task-71: чтение свободно везде, запись — по подтверждению."""
+
+    def setUp(self):
+        super().setUp()
+        from core.tools import builtin as builtin_mod
+
+        builtin_mod.register_builtin()
+        self.work = self.tmp / "Рабочая"
+        self.outside = self.tmp / "Снаружи"
+        self.work.mkdir()
+        self.outside.mkdir()
+        (self.outside / "данные.txt").write_text("снаружи", encoding="utf-8")
+
+    def _dispatcher(self, confirm=None, mode=None, allow_outside=False):
+        from core.tools.dispatch import Dispatcher
+        from core.tools.registry import MODE_SANDBOX
+
+        ctx = ToolContext(
+            workdir=self.work,
+            mode=mode or MODE_SANDBOX,
+            confirm=confirm or (lambda text, kind: False),
+            allow_outside=allow_outside,
+        )
+        return Dispatcher(ctx)
+
+    def test_read_outside_workdir_is_allowed(self):
+        result = self._dispatcher().run("read_file", {"path": str(self.outside / "данные.txt")})
+        self.assertIn("снаружи", result)
+
+    def test_list_dir_outside_workdir_is_allowed(self):
+        result = self._dispatcher().run("list_dir", {"path": str(self.outside)})
+        self.assertIn("данные.txt", result)
+
+    def test_drive_root_listing_is_allowed(self):
+        root = os.path.abspath(os.sep)
+        result = self._dispatcher().run("list_dir", {"path": root})
+        self.assertFalse(("вне рабочей" in result.lower()) or ("нельзя" in result.lower()),
+                         "корень диска закрыт для чтения: %r" % result[:160])
+
+    def test_write_outside_asks_and_refusal_keeps_file_away(self):
+        outside_file = self.outside / "новый.txt"
+        asked = []
+        dispatcher = self._dispatcher(confirm=lambda text, kind: asked.append(kind) or False)
+        result = dispatcher.run("write_file", {"path": str(outside_file), "content": "x"})
+        self.assertTrue(asked, "запись вне папки прошла без вопроса")
+        self.assertFalse(outside_file.exists(), result)
+        self.assertIn("не подтвердил", result.lower())
+
+    def test_write_outside_with_permission_works(self):
+        outside_file = self.outside / "разрешённый.txt"
+        dispatcher = self._dispatcher(confirm=lambda text, kind: True)
+        dispatcher.run("write_file", {"path": str(outside_file), "content": "ок"})
+        self.assertEqual(outside_file.read_text(encoding="utf-8"), "ок")
+
+    def test_write_inside_has_no_question(self):
+        asked = []
+        dispatcher = self._dispatcher(confirm=lambda text, kind: asked.append(kind) or True)
+        dispatcher.run("write_file", {"path": "внутри.txt", "content": "x"})
+        self.assertEqual(asked, [], "лишний вопрос внутри рабочей папки")
+        self.assertTrue((self.work / "внутри.txt").exists())
+
+    def test_write_to_system_place_refused_humanly(self):
+        dispatcher = self._dispatcher(confirm=lambda text, kind: True)
+        result = dispatcher.run("write_file", {"path": r"C:\Windows\kara.txt", "content": "x"})
+        self.assertIn("системное место", result.lower())
+        self.assertNotIn("WinError", result)
+        self.assertNotIn("Traceback", result)
+
+    def test_write_to_drive_root_refused(self):
+        dispatcher = self._dispatcher(confirm=lambda text, kind: True)
+        result = dispatcher.run("write_file", {"path": "C:\\kara.txt", "content": "x"})
+        self.assertIn("системное место", result.lower())
+
+    def test_read_mode_forbids_writes_anywhere(self):
+        from core.tools.registry import MODE_READ
+
+        dispatcher = self._dispatcher(confirm=lambda text, kind: True, mode=MODE_READ)
+        result = dispatcher.run("write_file", {"path": "внутри.txt", "content": "x"})
+        self.assertFalse((self.work / "внутри.txt").exists(), result)
+
+    def test_devices_and_kara_files_are_never_opened(self):
+        dispatcher = self._dispatcher()
+        for path in (r"\\.\PhysicalDrive0", "NUL"):
+            with self.subTest(path=path):
+                result = dispatcher.run("read_file", {"path": path})
+                self.assertTrue(
+                    any(word in result.lower() for word in ("устройств", "нельзя", "закрыт", "не читается")),
+                    result[:160],
+                )
+        memory = Path(paths.DATA_DIR) / "memory.md"
+        result = dispatcher.run("read_file", {"path": str(memory)})
+        self.assertTrue(
+            any(word in result.lower() for word in ("служебн", "не читается", "нельзя")),
+            result[:160],
+        )
+
+    def test_modes_tell_about_writing(self):
+        from core.tools.registry import MODE_READ, MODE_SANDBOX, MODE_TITLES, MODE_WORKDIR
+
+        self.assertIn("чтени", MODE_TITLES[MODE_READ].lower())
+        self.assertIn("запис", MODE_TITLES[MODE_SANDBOX].lower())
+        self.assertIn("запис", MODE_TITLES[MODE_WORKDIR].lower())
+
+    def test_prompt_tells_about_free_reading_and_find(self):
+        from core import llm as llm_mod
+
+        kara = make_kara({"workdir": str(self.work)})
+        llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        llm.memory_provider = None
+        llm.speaker_provider = None
+        llm.workdir_provider = kara._workdir_text
+        prompt = llm._system_prompt()
+        self.assertIn("Читать и искать можно где угодно", prompt)
+        self.assertIn("find_files", prompt)
+        self.assertIn("только после разрешения человека", prompt)
+
+
+class FindFilesTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """task-71: поиск по имени и маске без чтения содержимого."""
+
+    def setUp(self):
+        super().setUp()
+        from core.tools import builtin as builtin_mod
+
+        builtin_mod.register_builtin()
+        self.work = self.tmp / "Рабочая"
+        self.work.mkdir()
+        self.ctx = ToolContext(workdir=self.work, mode=MODE_SANDBOX)
+        (self.work / "папка-раз").mkdir()
+        (self.work / "папка-два").mkdir()
+        (self.work / "папка-раз" / "Tanki.exe").write_text("СОДЕРЖИМОЕ-МАРКЕР", encoding="utf-8")
+        (self.work / "папка-два" / "Tanki.exe").write_text("другое", encoding="utf-8")
+        (self.work / "отчёт.pdf").write_text("pdf", encoding="utf-8")
+
+    def test_finds_by_name_in_two_folders(self):
+        result = builtin.find_files({"name": "Tanki.exe", "path": str(self.work)}, self.ctx)
+        self.assertIn("папка-раз", result)
+        self.assertIn("папка-два", result)
+        self.assertIn("Нашла по «Tanki.exe»: 2", result)
+
+    def test_mask_search(self):
+        result = builtin.find_files({"name": "*.pdf", "path": str(self.work)}, self.ctx)
+        self.assertIn("отчёт.pdf", result)
+        self.assertNotIn("Tanki.exe", result)
+
+    def test_does_not_read_contents(self):
+        result = builtin.find_files({"name": "Tanki", "path": str(self.work)}, self.ctx)
+        self.assertNotIn("СОДЕРЖИМОЕ-МАРКЕР", result, "поиск прочитал содержимое файла")
+
+    def test_limit_is_kept(self):
+        for index in range(5):
+            (self.work / ("файл-%d.txt" % index)).write_text("x", encoding="utf-8")
+        result = builtin.find_files(
+            {"name": "*.txt", "path": str(self.work), "limit": 2}, self.ctx
+        )
+        self.assertIn("Нашла по «*.txt»: 2", result)
+        self.assertIn("уточни имя", result)
+
+    def test_noisy_folders_are_skipped(self):
+        noisy = self.work / "node_modules"
+        noisy.mkdir()
+        (noisy / "Tanki-hidden.exe").write_text("x", encoding="utf-8")
+        result = builtin.find_files({"name": "Tanki-hidden", "path": str(self.work)}, self.ctx)
+        self.assertIn("Ничего не нашла", result)
+
+    def test_depth_limit(self):
+        deep = self.work
+        for index in range(4):
+            deep = deep / ("уровень%d" % index)
+            deep.mkdir()
+        (deep / "глубокий.txt").write_text("x", encoding="utf-8")
+        found = builtin.find_files(
+            {"name": "глубокий.txt", "path": str(self.work), "max_depth": 8}, self.ctx
+        )
+        self.assertIn("глубокий.txt", found)
+        shallow = builtin.find_files(
+            {"name": "глубокий.txt", "path": str(self.work), "max_depth": 2}, self.ctx
+        )
+        self.assertIn("Ничего не нашла", shallow)
+
+    def test_empty_name_is_rejected(self):
+        with self.assertRaises(builtin.ToolError):
+            builtin.find_files({"name": "  "}, self.ctx)
+
+    def test_tool_is_registered_for_reading(self):
+        from core.tools.registry import MODE_READ, REGISTRY
+
+        spec = REGISTRY.get("find_files")
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec.mode, MODE_READ)
+        self.assertIn("name", spec.parameters["properties"])
 
 
 if __name__ == "__main__":

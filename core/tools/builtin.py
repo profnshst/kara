@@ -7,9 +7,12 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
+import ntpath
 import re
 import shutil
+import string
 import subprocess
 import threading
 import time
@@ -549,6 +552,186 @@ def list_dir(args: dict, ctx: ToolContext) -> str:
     return "%s\n%s" % (path, "\n".join(lines) or "(пусто)")
 
 
+# --- поиск файлов по имени --------------------------------------------------
+
+#: Папки, которые при поиске не обходим: системный и просто шумный мусор.
+#: Владелец: «поиск по всем дискам, но без служебного хлама».
+SKIP_DIR_NAMES = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "$recycle.bin",
+        "system volume information",
+        "node_modules",
+        ".git",
+        ".svn",
+        ".hg",
+        "__pycache__",
+        "appdata",
+        "application data",
+        "onedrive",
+        "temp",
+        "tmp",
+        "cache",
+        "caches",
+        "packages",
+        "installer",
+        "recovery",
+        "msocache",
+        "windowsapps",
+        "driverstore",
+        "winsxs",
+        "karan",  # служебное имя не нужно, но оставим список читаемым
+    }
+)
+
+#: Потолки поиска: глубина 6–8, до 200 результатов, бюджет ~15 секунд.
+FIND_MAX_DEPTH = 8
+FIND_DEFAULT_DEPTH = 6
+FIND_MAX_RESULTS = 200
+FIND_TIME_BUDGET = 15.0
+
+
+def local_drives() -> list:
+    """Локальные фиксированные диски (сетевые и съёмные не трогаем)."""
+    drives = []
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        mask = kernel32.GetLogicalDrives()
+        for index, letter in enumerate(string.ascii_uppercase):
+            if not (mask >> index) & 1:
+                continue
+            root = "%s:\\" % letter
+            if kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)) == 3:  # DRIVE_FIXED
+                drives.append(root)
+    except Exception:  # noqa: BLE001 — не Windows или нет ctypes: ищем по факту
+        drives = []
+    if drives:
+        return drives
+    import os as _os
+
+    for letter in string.ascii_uppercase:
+        root = "%s:\\" % letter
+        try:
+            if _os.path.exists(root):
+                drives.append(root)
+        except OSError:
+            continue
+    return drives
+
+
+def _int_arg(value, default: int, low: int, high: int) -> int:
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, number))
+
+
+def _human_size(size: int) -> str:
+    if size >= 1024 * 1024:
+        return "%.1f МБ" % (size / (1024.0 * 1024.0))
+    if size >= 1024:
+        return "%.0f КБ" % (size / 1024.0)
+    return "%d Б" % size
+
+
+def find_files(args: dict, ctx: ToolContext) -> str:
+    """Ищет файлы по имени или маске. Содержимое файлов НЕ читает.
+
+    Обходит локальные фиксированные диски (или названную человеком папку),
+    ограничен по глубине, числу результатов и времени, шумные и системные папки
+    пропускает. Возвращает компактный список: путь, размер, дата.
+    """
+    raw_name = str(args.get("name") or args.get("mask") or "").strip().strip('"')
+    if not raw_name:
+        raise ToolError("Назови имя файла или маску — например, «отчёт.docx» или «*.pdf».")
+    if any(char in raw_name for char in ("\\", "/")):
+        # Модель прислала путь вместо имени: берём последний кусок как имя.
+        raw_name = ntpath.basename(raw_name.replace("/", "\\"))
+        if not raw_name:
+            raise ToolError("Назови имя файла или маску — например, «отчёт.docx».")
+    start = str(args.get("path") or "").strip().strip('"')
+    depth = _int_arg(args.get("max_depth"), FIND_DEFAULT_DEPTH, 1, FIND_MAX_DEPTH)
+    limit = _int_arg(args.get("limit"), FIND_MAX_RESULTS, 1, FIND_MAX_RESULTS)
+    pattern = raw_name.lower()
+    wildcard = "*" in pattern or "?" in pattern
+    roots = [start] if start else local_drives()
+    if not roots:
+        roots = [str(ctx.workdir)]
+    deadline = time.monotonic() + FIND_TIME_BUDGET
+    results: list = []
+    folders = 0
+    truncated = False
+    for root in roots:
+        base = Path(root)
+        if not base.is_dir():
+            continue
+        for current, dirs, files in os.walk(str(base), topdown=True, onerror=lambda error: None):
+            if time.monotonic() > deadline:
+                truncated = True
+                break
+            current_path = Path(current)
+            folders += 1
+            try:
+                level = len(current_path.relative_to(base).parts)
+            except ValueError:
+                level = depth
+            if level >= depth:
+                dirs[:] = []
+            else:
+                dirs[:] = [
+                    item
+                    for item in dirs
+                    if item.lower() not in SKIP_DIR_NAMES and not item.startswith("~$")
+                ]
+            for name in files:
+                if ctx.cancelled():
+                    raise ToolError("Остановлено пользователем — поиск прерван.")
+                low = name.lower()
+                hit = fnmatch.fnmatch(low, pattern) if wildcard else pattern in low
+                if not hit:
+                    continue
+                item = current_path / name
+                try:
+                    info = item.stat()
+                except OSError:
+                    continue
+                results.append((info.st_mtime, info.st_size, str(item)))
+                if len(results) >= limit:
+                    truncated = True
+                    break
+            if len(results) >= limit:
+                break
+        if len(results) >= limit:
+            break
+    if not results:
+        where = "по всей машине" if not start else "в «%s»" % start
+        return "Ничего не нашла по «%s» %s (глубина до %d)." % (raw_name, where, depth)
+    results.sort(key=lambda item: item[2].lower())
+    lines = ["Нашла по «%s»: %d" % (raw_name, len(results))]
+    for moment, size, path in results:
+        lines.append("%s (%s, %s)" % (path, _human_size(size), time.strftime("%d.%m.%Y", time.localtime(moment))))
+    if truncated:
+        lines.append("… (показала первые %d; уточни имя, маску или папку)" % limit)
+    lines.append(
+        "(поиск: %s; глубина до %d; просмотрено папок: %d)"
+        % (", ".join(roots) if start else "все локальные диски", depth, folders)
+    )
+    _log.info(
+        "Поиск «%s»: найдено %d, папок %d (%.1f с бюджета)",
+        raw_name,
+        len(results),
+        folders,
+        FIND_TIME_BUDGET,
+    )
+    return "\n".join(lines)
+
+
 def register_builtin() -> None:
     """Регистрирует инструменты этапа 1 (повторный вызов безопасен).
 
@@ -643,5 +826,43 @@ def register_builtin() -> None:
             mode=MODE_READ,
             max_output=6000,
             category="files",
+        )
+    )
+    register(
+        ToolSpec(
+            name="find_files",
+            description=(
+                "Найти файлы по имени или маске («tanki», «*.pdf») на всех локальных "
+                "дисках. Содержимое файлов не читает: возвращает пути, размер и дату. "
+                "Можно начать поиск с конкретной папки, если человек её назвал."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Имя файла или маска: «отчёт.docx», «*.pdf», «tanki»",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Папка, с которой начать (по умолчанию все локальные диски)",
+                    },
+                    "max_depth": {
+                        "type": "number",
+                        "description": "Глубина поиска, по умолчанию 6 (потолок 8)",
+                    },
+                    "limit": {
+                        "type": "number",
+                        "description": "Сколько результатов вернуть, по умолчанию 200",
+                    },
+                },
+                "required": ["name"],
+            },
+            handler=find_files,
+            mode=MODE_READ,
+            timeout=FIND_TIME_BUDGET + 10.0,
+            max_output=6000,
+            category="files",
+            examples=("find_files tanki", "find_files *.pdf"),
         )
     )

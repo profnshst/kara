@@ -89,16 +89,26 @@ class GuardStillAppliesTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
         register_builtin()
 
-    def test_escape_is_refused_by_dispatcher(self):
+    def test_outside_read_is_allowed_and_write_asks(self):
+        """Чтение снаружи свободно, а запись вне папки спрашивает человека."""
         from core.tools.dispatch import Dispatcher
 
         work = Path(self.tmp) / "рабочая"
         work.mkdir(parents=True, exist_ok=True)
-        ctx = ToolContext(workdir=work, mode=MODE_SANDBOX)
+        outside = Path(self.tmp) / "снаружи.txt"
+        outside.write_text("данные", encoding="utf-8")
+        asked = []
+        ctx = ToolContext(
+            workdir=work, mode=MODE_SANDBOX,
+            confirm=lambda text, kind: asked.append(kind) or False,
+        )
         dispatcher = Dispatcher(ctx)
-        result = dispatcher.run("read_file", {"path": str(Path(self.tmp) / "снаружи.txt")})
-        self.assertIn("вне рабочей папки", result.lower())
-        self.assertIn("выход из неё запрещён", result.lower())
+        self.assertIn("данные", dispatcher.run("read_file", {"path": str(outside)}))
+        result = dispatcher.run(
+            "write_file", {"path": str(Path(self.tmp) / "новый.txt"), "content": "x"}
+        )
+        self.assertTrue(asked, "запись вне папки без вопроса: %r" % result[:120])
+        self.assertFalse((Path(self.tmp) / "новый.txt").exists())
 
 
 if __name__ == "__main__":

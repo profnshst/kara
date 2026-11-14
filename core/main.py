@@ -146,8 +146,16 @@ SAVE_DIR_NAME = "Кара"
 #: сразу удаляется — в проверяемой папке и только он (память Кары и чужие файлы
 #: не трогаем).
 WORKDIR_PROBE_PREFIX = ".kara-write-check-"
+#: Сколько ждём подтверждения от окна, что блок действительно показан. Больше
+#: нельзя: показ идёт внутри хода, а речь не должна зависать (жалоба владельца
+#: 13.11.2026: «сказала, что показала, а окна не было»).
+CHAT_SHOWN_TIMEOUT = 2.5
 #: Сколько текста страницы отдаём модели из браузера.
 BROWSER_TEXT_CHARS = 9000
+#: Сколько фактов памяти отдаём модели списком. Память держит 400 фактов, но
+#: вываливать их все в промпт нельзя — показываем первые 100 и честно говорим,
+#: что список обрезан (иначе модель считает, что помнит только это).
+MEMORY_LIST_LIMIT = 100
 #: Какие расширения считаем таблицами Excel и документами Word.
 XLSX_EXTS = {".xlsx", ".xlsm"}
 DOCX_EXTS = {".docx"}
@@ -544,6 +552,26 @@ def confirm_beep() -> None:
         pass
 
 
+def chat_show_payload(title: str = "", text: str = "", links=None, note: str = "") -> dict:
+    """Единственный сборщик chat_show: с id, по которому окно подтвердит показ.
+
+    Модульная функция, а не метод: её зовут и пути, где Kara подменена лёгкой
+    заглушкой (проверки озвучки), — там лишних атрибутов нет. Без id окно
+    (task-73) молчит, и ядро не может отличить «показала» от «не показала» —
+    именно на этом владелец слышал неправду 13.11.2026.
+    """
+    payload = {
+        "type": "chat_show",
+        "id": uuid.uuid4().hex,
+        "title": title,
+        "text": text,
+        "links": list(links or []),
+    }
+    if note:
+        payload["note"] = note
+    return payload
+
+
 class ChatQueue:
     """Очередь реплик из окна: ход идёт — не теряем, отвечаем сразу после.
 
@@ -679,6 +707,8 @@ class Kara:
         # Ожидающие ответа запросы подтверждения: id → (событие, результат).
         # Инструменты модели работают в рабочем потоке и ждут ответа кнопок в окне.
         self._confirm_waiters: dict = {}
+        #: Ожидающие подтверждения показа: id → {"event", "ok", "rect"}.
+        self._shown_waiters: dict = {}
         self.settings = load_settings()
         # Настройки голоса применяем сразу: выключенный модуль не должен даже
         # поднимать движок, а пороги — расходиться с тем, что видит владелец.
@@ -702,6 +732,62 @@ class Kara:
             self.note_known_urls(search_text)
         return self._known_urls
 
+    def _chat_show_payload(self, title: str = "", text: str = "", links=None, note: str = "") -> dict:
+        """Сборщик chat_show для методов ядра (см. chat_show_payload выше)."""
+        return chat_show_payload(title, text, links, note)
+
+    def _send_chat_show(self, payload: dict, wait: bool = True) -> str:
+        """Отправляет блок в окно и (если нужно) ждёт подтверждения «показано».
+
+        Возвращает текст для модели — правду, а не обещание:
+        * окно ответило `ok:true` → «Показала в окне»;
+        * окно ответило `ok:false` → «не удалось» (окно скрыто или недоступно);
+        * ответа нет за CHAT_SHOWN_TIMEOUT → «не удалось» (окно не ответило).
+
+        Отправка планируется в цикле событий (мы можем быть в потоке модели), а
+        ожидание идёт на threading.Event с жёстким таймаутом: ход не зависает.
+        """
+        token = str(payload.get("id") or "")
+        waiters = getattr(self, "_shown_waiters", None)
+        if waiters is None:
+            # Объект собран вручную (тесты, встраивание): реестра ожиданий нет,
+            # подтверждать некому. Показываем как раньше, без ожидания — в
+            # настоящем ядре реестр есть всегда, и там ответ честный.
+            self._schedule_show(payload)
+            _log.debug("Показ в окне без ожидания подтверждения: нет реестра ожиданий")
+            return "Показала в окне"
+        waiter = None
+        if wait and token:
+            waiter = {"event": threading.Event(), "ok": False, "rect": None}
+            waiters[token] = waiter
+        self._schedule_show(payload)
+        if waiter is None:
+            return ""
+        try:
+            answered = waiter["event"].wait(CHAT_SHOWN_TIMEOUT)
+        finally:
+            waiters.pop(token, None)
+        if answered and waiter["ok"]:
+            _log.info("Окно подтвердило показ (id=%s)", token[:8])
+            return "Показала в окне"
+        if answered:
+            _log.info("Окно не показало блок (id=%s)", token[:8])
+            return "В окне показать не удалось: окно скрыто или недоступно"
+        _log.warning("Окно не ответило на показ за %.1f с", CHAT_SHOWN_TIMEOUT)
+        return "В окне показать не удалось: окно не ответило"
+
+    def note_chat_shown(self, payload: dict) -> None:
+        """Ответ окна «показано»: будим того, кто ждёт подтверждения."""
+        token = str(payload.get("id") or "")
+        waiter = (getattr(self, "_shown_waiters", None) or {}).get(token)
+        if waiter is None:
+            # Ответ на чужой или просроченный показ: молча игнорируем.
+            _log.debug("chat_shown без ожидающего показа")
+            return
+        waiter["ok"] = bool(payload.get("ok"))
+        waiter["rect"] = payload.get("rect")
+        waiter["event"].set()
+
     def show_in_chat(self, args: dict) -> str:
         """Инструмент show_in_chat: показывает текст и ссылки в окне диалога.
 
@@ -716,11 +802,20 @@ class Kara:
         links, unverified = self._collect_links(args.get("links"))
         if not (title or text or links):
             return "Показывать нечего: нет ни текста, ни ссылок."
-        payload = {"type": "chat_show", "title": title, "text": text, "links": links}
+        payload = self._chat_show_payload(title, text, links)
         if unverified:
             payload["note"] = "Не подтверждено источниками: %d" % unverified
         self._mark_shown(payload)
-        self._schedule_show(payload)
+        # Ждём подтверждения от окна: «показала» говорим только тогда, когда окно
+        # действительно показало блок (жалоба владельца 13.11.2026).
+        confirmed = self._send_chat_show(payload)
+        if confirmed != "Показала в окне":
+            _log.info(
+                "Показ в окне не подтверждён: ссылок %d, текста %d символов",
+                len(links),
+                len(text),
+            )
+            return "%s. Скажи человеку об этом словами." % confirmed
         _log.info(
             "Показываю в окне: ссылок %d, текста %d символов%s",
             len(links),
@@ -801,9 +896,11 @@ class Kara:
         if not fresh:
             return
         fresh = fresh[:SHOW_MAX_LINKS]
-        payload = {"type": "chat_show", "title": "Ссылки", "text": "", "links": fresh}
+        payload = self._chat_show_payload("Ссылки", "", fresh)
         self._mark_shown(payload)
-        self._schedule_show(payload)
+        # Страховка в конце хода: ждать подтверждения нельзя — иначе речь
+        # задержится; показ идёт «выстрелил и забыл».
+        self._send_chat_show(payload, wait=False)
         _log.info("Ссылки из ответа показаны в окне: %d", len(fresh))
 
     async def start(self) -> None:
@@ -1217,14 +1314,9 @@ class Kara:
         spoken, details = speech.speech_ready(text)
         if details and not self._details_shown:
             self._details_shown = True
-            await self._send(
-                {
-                    "type": "chat_show",
-                    "title": "Подробности",
-                    "text": details[:DETAILS_MAX_TEXT],
-                    "links": [],
-                }
-            )
+            # Подробности в окне: ждать подтверждения в озвучке нельзя — речь не
+            # должна ждать окно (это лишь дополнительный показ).
+            await self._send(chat_show_payload("Подробности", details[:DETAILS_MAX_TEXT], []))
         if not spoken:
             # Озвучивать нечего (пустой текст) — молча возвращаем покой.
             await self._idle()
@@ -1358,6 +1450,10 @@ class Kara:
             await self.bridge.send({"type": "settings", "settings": self.settings})
         elif kind == "confirm_result":
             self._resolve_confirm(payload)
+        elif kind == "chat_shown":
+            # Окно подтверждает, что блок действительно показан (task-73/task-74):
+            # без этого Кара могла сказать «показала», когда окна не было.
+            self.note_chat_shown(payload)
         elif kind == "visibility":
             # Окно сообщает о себе: показано, скрыто или свёрнуто (Win+D, панель
             # задач). Раньше ядро не знало этого вовсе, поэтому подпись трея была
@@ -2120,7 +2216,13 @@ class Kara:
             facts = memory_mod.facts()
             if not facts:
                 return "Пока ничего важного не запоминала."
-            return "Я помню:\n" + "\n".join("- %s" % fact for fact in facts[:50])
+            shown = facts[:MEMORY_LIST_LIMIT]
+            text = "Я помню:\n" + "\n".join("- %s" % fact for fact in shown)
+            if len(facts) > len(shown):
+                # Без этой строки список выглядел бы полным, и Кара решала бы,
+                # что помнит только показанное (память-то уже на 400 фактов).
+                text += "\n…показаны первые %d из %d" % (len(shown), len(facts))
+            return text
         if action == "add":
             text = str(args.get("text") or "").strip()
             if not text:
@@ -2636,10 +2738,8 @@ class Kara:
             _log.warning("Журнал недоступен: %s", e.__class__.__name__)
             text = "Журнал пока недоступен."
         self._note_to_gui("Журнал действий: см. окно чата")
-        asyncio.run_coroutine_threadsafe(
-            self.bridge.send({"type": "chat_show", "title": "Журнал действий Кары", "text": text, "links": []}),
-            self._loop,
-        )
+        payload = self._chat_show_payload("Журнал действий Кары", text, [])
+        asyncio.run_coroutine_threadsafe(self.bridge.send(payload), self._loop)
 
     def _tool_read_document(self, args: dict) -> str:
         docs_mod = self._docs_module()

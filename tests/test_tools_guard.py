@@ -100,17 +100,15 @@ class PathGuardTests(unittest.TestCase):
             guard.check_path("sub", MODE_SANDBOX, self.work, write=True)
         self.assertIn("папка", str(ctx.exception))
 
-    # --- выход за рабочую папку -----------------------------------------
-    def test_parent_escape_is_denied(self):
-        with self.assertRaises(guard.GuardError) as ctx:
-            guard.check_path("..%soutside%sx.txt" % (BS, BS), MODE_SANDBOX, self.work)
-        message = str(ctx.exception)
-        self.assertIn("вне рабочей папки", message)
-        self.assertIn("разрешением", message)
+    # --- чтение свободно, запись по правилам (владелец 14.11.2026) -------
+    def test_parent_escape_is_allowed_for_reading(self):
+        """Читать можно где угодно: «вне рабочей папки» больше не отказ."""
+        got = guard.check_path("..%soutside%sx.txt" % (BS, BS), MODE_SANDBOX, self.work)
+        self.assertEqual(os.path.normcase(str(got)),
+                         os.path.normcase(os.path.join(self.outside, "x.txt")))
 
-    def test_parent_escape_is_denied_in_read_mode_too(self):
-        with self.assertRaises(guard.GuardError):
-            guard.check_path("..%soutside%sx.txt" % (BS, BS), MODE_READ, self.work)
+    def test_parent_escape_is_allowed_in_read_mode_too(self):
+        guard.check_path("..%soutside%sx.txt" % (BS, BS), MODE_READ, self.work)
 
     def test_parent_escape_is_allowed_with_user_permission(self):
         got = guard.check_path("..%soutside%sx.txt" % (BS, BS), MODE_WORKDIR,
@@ -118,28 +116,30 @@ class PathGuardTests(unittest.TestCase):
         self.assertEqual(os.path.normcase(str(got)),
                          os.path.normcase(os.path.join(self.outside, "x.txt")))
 
-    def test_absolute_outside_is_denied_and_allowed_with_permission(self):
+    def test_absolute_outside_is_allowed_for_reading(self):
         raw = os.path.join(self.outside, "x.txt")
-        with self.assertRaises(guard.GuardError):
-            guard.check_path(raw, MODE_SANDBOX, self.work)
-        got = guard.check_path(raw, MODE_SANDBOX, self.work, allow_outside=True)
+        got = guard.check_path(raw, MODE_SANDBOX, self.work)
         self.assertEqual(os.path.normcase(str(got)), os.path.normcase(raw))
+        self.assertEqual(
+            os.path.normcase(str(guard.check_path(raw, MODE_SANDBOX, self.work, allow_outside=True))),
+            os.path.normcase(raw),
+        )
 
-    def test_symlink_escape_is_denied(self):
+    def test_symlink_escape_resolves_to_real_path(self):
         link = os.path.join(self.work, "link")
         try:
             os.symlink(self.outside, link, target_is_directory=True)
         except (OSError, NotImplementedError) as exc:
             self.skipTest("симлинки недоступны: %s" % exc)
-        with self.assertRaises(guard.GuardError):
-            guard.check_path("link%sx.txt" % BS, MODE_SANDBOX, self.work)
+        got = guard.check_path("link%sx.txt" % BS, MODE_SANDBOX, self.work)
+        self.assertEqual(os.path.normcase(os.path.realpath(str(got))),
+                         os.path.normcase(os.path.join(self.outside, "x.txt")))
 
-    def test_junction_that_resolves_outside_is_denied(self):
-        """Джанкшн/симлинк внутри workdir наружу не обходит проверку.
+    def test_junction_that_resolves_outside_is_seen(self):
+        """Джанкшн/симлинк внутри workdir: guard смотрит на ИТОГОВЫЙ путь.
 
-        Реальный симлинк на этой машине не создаётся без прав (WinError 1314),
-        поэтому подменяем результат разворачивания пути: «junction\\x.txt»
-        якобы ведёт в outside. Проверка обязана смотреть на ИТОГОВЫЙ путь.
+        Читать через него можно (чтение свободно), но путь обязан быть честным:
+        иначе диспетчер не понял бы, что запись уходит за рабочую папку.
         """
         junction = os.path.join(self.work, "junction")
         os.makedirs(junction)
@@ -153,28 +153,34 @@ class PathGuardTests(unittest.TestCase):
             return real(path, **kwargs)
 
         with mock.patch.object(guard.os.path, "realpath", side_effect=fake_realpath):
-            with self.assertRaises(guard.GuardError) as ctx:
-                guard.check_path("junction%sx.txt" % BS, MODE_SANDBOX, self.work)
-        self.assertIn("вне рабочей папки", str(ctx.exception))
+            got = guard.check_path("junction%sx.txt" % BS, MODE_SANDBOX, self.work)
+        self.assertEqual(os.path.normcase(str(got)), os.path.normcase(escaped))
+        self.assertFalse(guard.is_inside(got, self.work), "джанкшн не должен выглядеть своим")
 
-    # --- системное: запрещено всегда ------------------------------------
+    # --- системное: читать можно, писать нельзя ---------------------------
     @unittest.skipUnless(WINDOWS, "правила путей Windows")
-    def test_system_paths_are_denied_even_with_permission(self):
+    def test_system_paths_are_readable_but_not_writable(self):
         for raw in (r"C:\Windows\x.txt", r"C:\Windows\System32\drivers\etc\hosts",
                     r"C:\Program Files\x.txt", r"C:\Program Files (x86)\x.txt",
                     r"C:\ProgramData\x.txt"):
             for allow in (False, True):
                 with self.subTest(path=raw, allow_outside=allow):
+                    got = guard.check_path(raw, MODE_WORKDIR, self.work, allow_outside=allow)
+                    self.assertEqual(os.path.normcase(str(got)), os.path.normcase(raw))
                     with self.assertRaises(guard.GuardError) as ctx:
                         guard.check_path(raw, MODE_WORKDIR, self.work,
-                                         allow_outside=allow)
-                    self.assertIn("системная папка", str(ctx.exception).lower())
+                                         allow_outside=allow, write=True)
+                    self.assertIn("системное место", str(ctx.exception).lower())
 
     @unittest.skipUnless(WINDOWS, "переменные окружения Windows")
-    def test_systemroot_variable_is_expanded_and_denied(self):
-        with self.assertRaises(guard.GuardError):
+    def test_systemroot_variable_is_expanded_and_write_denied(self):
+        got = guard.check_path("%SystemRoot%\\x.txt", MODE_WORKDIR, self.work,
+                               allow_outside=True)
+        self.assertIn("windows", str(got).lower(), "переменная должна раскрыться")
+        with self.assertRaises(guard.GuardError) as ctx:
             guard.check_path("%SystemRoot%\\x.txt", MODE_WORKDIR, self.work,
-                             allow_outside=True)
+                             allow_outside=True, write=True)
+        self.assertIn("системное место", str(ctx.exception).lower())
 
     def test_device_paths_are_denied(self):
         for raw in (BS + BS + "." + BS + "PhysicalDrive0",
@@ -207,11 +213,13 @@ class PathGuardTests(unittest.TestCase):
                     guard.check_path(raw, MODE_SANDBOX, self.work)
                 self.assertIn("Пустой путь", str(ctx.exception))
 
-    def test_drive_root_is_denied(self):
+    def test_drive_root_is_readable_but_not_writable(self):
         for raw in ("C:", "C:" + BS, "D:" + BS):
             with self.subTest(raw=raw):
+                got = guard.check_path(raw, MODE_SANDBOX, self.work)
+                self.assertTrue(str(got))
                 with self.assertRaises(guard.GuardError) as ctx:
-                    guard.check_path(raw, MODE_SANDBOX, self.work)
+                    guard.check_path(raw, MODE_SANDBOX, self.work, write=True)
                 self.assertIn("корень диска", str(ctx.exception))
 
     def test_drive_relative_path_is_denied(self):
@@ -234,11 +242,11 @@ class PathGuardTests(unittest.TestCase):
     # --- сообщения --------------------------------------------------------
     def test_error_messages_are_russian_and_helpful(self):
         attempts = [
-            lambda: guard.check_path("..%soutside%sx.txt" % (BS, BS), MODE_SANDBOX, self.work),
             lambda: guard.check_path("file.txt", MODE_READ, self.work, write=True),
             lambda: guard.check_path("", MODE_SANDBOX, self.work),
             lambda: guard.check_path("CON", MODE_SANDBOX, self.work, write=True),
-            lambda: guard.check_path("C:" + BS, MODE_SANDBOX, self.work),
+            lambda: guard.check_path("C:" + BS, MODE_SANDBOX, self.work, write=True),
+            lambda: guard.check_path("sub", MODE_SANDBOX, self.work, write=True),
         ]
         for attempt in attempts:
             with self.subTest(attempt=attempt):
@@ -348,26 +356,29 @@ class CommandPathTests(unittest.TestCase):
     def allowed(self, command):
         return guard.check_command(command, workdir=self.work)
 
-    def test_root_of_drive_is_refused(self):
+    def test_root_of_drive_is_allowed_for_reading(self):
         for raw in ("cd / && dir", "cd C:" + BS + " && dir", "dir " + BS,
                     "dir " + BS + BS + "server" + BS + "share"):
             with self.subTest(raw=raw):
-                self.refused(raw)
+                self.allowed(raw)
 
-    def test_system_directory_argument_is_refused(self):
-        message = self.refused("type " + r"C:\Windows\System32\drivers\etc\hosts")
-        self.assertIn("системная папка", message.lower())
-        self.refused("dir " + r"C:\Program Files")
+    def test_system_directory_readable_but_destructive_command_refused(self):
+        self.allowed("type " + r"C:\Windows\System32\drivers\etc\hosts")
+        self.allowed("dir " + r"C:\Program Files")
+        self.refused("rmdir /s /q " + r"C:\Windows")
+        self.refused('del /q "C:\\Program Files\\x.txt"')
 
-    def test_path_outside_workdir_in_command_is_refused(self):
+    def test_path_outside_workdir_in_command_is_allowed_for_reading(self):
         victim = os.path.join(self.outside, "victim")
         os.makedirs(victim)
-        message = self.refused("rmdir /s /q " + victim)
-        self.assertIn("вне рабочей папки", message)
+        # Чтение свободно; разрушительную команду вне папки спрашивает диспетчер.
+        self.allowed("dir " + victim)
+        self.allowed("rmdir /s /q " + victim)
+        self.assertTrue(guard.needs_confirm("rmdir /s /q " + victim))
 
-    def test_relative_escape_inside_command_is_refused(self):
-        self.refused("type ..%soutside%sx.txt" % (BS, BS))
-        self.refused("rmdir /s /q ..%soutside" % BS)
+    def test_relative_escape_inside_command_is_allowed_for_reading(self):
+        self.allowed("type ..%soutside%sx.txt" % (BS, BS))
+        self.assertTrue(guard.needs_confirm("rmdir /s /q ..%soutside" % BS))
 
     def test_path_inside_workdir_in_command_is_allowed(self):
         sub = os.path.join(self.work, "sub")
@@ -391,18 +402,20 @@ class CommandPathTests(unittest.TestCase):
         guard.check_command("type .." + BS + ".." + BS + "secret.txt")
 
     def test_refusal_names_the_offending_token(self):
-        message = self.refused("type " + os.path.join(self.outside, "x.txt"))
-        self.assertIn("вне разрешённой области", message)
+        message = self.refused("copy x " + BS + BS + "." + BS + "PhysicalDrive0")
+        self.assertIn("PhysicalDrive0", message, "в отказе должен быть сам путь")
 
-    # --- allow_outside: то же разрешение, что у read_file/write_file -------
-    def test_outside_path_in_command_needs_user_permission(self):
+    # --- allow_outside: чтение свободно, запись спрашивает -----------------
+    def test_outside_path_in_command_is_readable_without_permission(self):
         target = os.path.join(self.outside, "file.txt")
         with open(target, "w", encoding="utf-8") as fh:
             fh.write("снаружи")
-        with self.assertRaises(guard.GuardError):
-            guard.check_command("type " + target, workdir=self.work)
+        self.assertTrue(guard.check_command("type " + target, workdir=self.work))
         self.assertTrue(guard.check_command("type " + target, workdir=self.work,
                                             allow_outside=True))
+        # А запись/удаление снаружи без подтверждения не выполняется.
+        self.assertTrue(guard.needs_confirm("del " + target))
+        self.assertTrue(guard.needs_confirm("rmdir /s /q " + self.outside))
 
     def test_inside_command_is_ok_in_both_modes(self):
         for allow in (False, True):
@@ -413,25 +426,30 @@ class CommandPathTests(unittest.TestCase):
                                                     allow_outside=allow))
 
     @unittest.skipUnless(WINDOWS, "правила путей Windows")
-    def test_system_path_in_command_denied_even_with_permission(self):
+    def test_system_path_readable_but_destructive_command_denied(self):
         for command in (r"type C:\Windows\win.ini",
                         'type "%SystemRoot%\\win.ini"',
                         'type "C:\\Program Files\\app\\x.txt"'):
             with self.subTest(command=command):
                 for allow in (False, True):
-                    with self.assertRaises(guard.GuardError) as ctx:
-                        guard.check_command(command, workdir=self.work,
-                                            allow_outside=allow)
-                    self.assertIn("системная папка", str(ctx.exception).lower())
+                    self.assertTrue(
+                        guard.check_command(command, workdir=self.work, allow_outside=allow)
+                    )
+        for command in (r"del /q C:\Windows\win.ini", r"rmdir /s /q C:\Windows"):
+            with self.subTest(command=command):
+                with self.assertRaises(guard.GuardError) as ctx:
+                    guard.check_command(command, workdir=self.work)
+                self.assertIn("системное место", str(ctx.exception).lower())
 
     def test_unquoted_system_path_with_space_splits_into_tokens(self):
-        # «C:\Program Files» без кавычек — это два аргумента: первый вне рабочей
-        # папки (отказ без разрешения), а системным местом их делает только
-        # кавычка — и тогда отказ даже с разрешением (см. тест выше).
+        # «C:\Program Files» без кавычек — это два аргумента; читать их можно
+        # (чтение свободно), а полный путь в кавычках — системное место, и
+        # разрушительная команда с ним отклоняется.
+        self.assertTrue(guard.check_command(r"dir C:\Program Files", workdir=self.work))
         with self.assertRaises(guard.GuardError):
-            guard.check_command(r"dir C:\Program Files", workdir=self.work)
-        self.assertTrue(guard.check_command("dir C:" + BS + "Program Files",
-                                            workdir=self.work, allow_outside=True))
+            guard.check_command('del /q "C:\\Program Files\\x.txt"', workdir=self.work)
+        # Без кавычек токены разъезжаются, но разрушительность видна и спрашивается.
+        self.assertTrue(guard.needs_confirm(r"del /q C:\Program Files\x.txt"))
 
     def test_device_path_in_command_denied_even_with_permission(self):
         with self.assertRaises(guard.GuardError):

@@ -180,11 +180,90 @@ def _is_system_path(path: Path) -> bool:
     return False
 
 
+#: Папки, в которые писать нельзя ни при каком разрешении (в любом диске).
+_WRITE_FORBIDDEN_NAMES = ("$recycle.bin", "system volume information")
+
+
+def is_write_forbidden_path(raw) -> bool:
+    """Место, куда писать нельзя ни при каком подтверждении.
+
+    Системные каталоги Windows, корень любого диска и служебные папки диска
+    (`$Recycle.Bin`, `System Volume Information`). ЧИТАТЬ оттуда можно — по
+    требованию владельца чтение свободно везде; запрет касается только записи.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    try:
+        resolved = Path(os.path.expandvars(text)).resolve()
+    except OSError:
+        return False
+    if _is_system_path(resolved):
+        return True
+    if resolved.parent == resolved:
+        return True  # корень диска
+    if resolved.parent.parent == resolved.parent:
+        return True  # файл прямо в корне диска — тоже туда писать нельзя
+    for part in resolved.parts[1:]:
+        if part.lower() in _WRITE_FORBIDDEN_NAMES:
+            return True
+    return False
+
+
+#: Служебные файлы Кары в её каталоге данных: память, история, настройки, ключ.
+#: Их не читаем инструментами (владелец просил не трогать память, а ключ и
+#: настройки модели знать незачем) и не пишем в них.
+_SERVICE_FILES = frozenset(
+    {
+        "memory.md",
+        "history.json",
+        "settings.json",
+        "key.bin",
+        "problems.md",
+        "journal.log",
+        "journal.md",
+        "faults.log",
+    }
+)
+#: Служебные подпапки каталога данных (профили голоса, журналы, временные файлы).
+_SERVICE_DIRS = ("voice", "logs", "temp")
+
+
+def _is_service_path(path: Path) -> bool:
+    """Служебный файл или папка Кары (а не просто «что-то рядом»).
+
+    Граница точная: `voice2` рядом с `voice` — обычная папка, её не закрываем
+    (проверяется тестом).
+    """
+    try:
+        from .. import paths
+
+        data = Path(paths.DATA_DIR)
+    except Exception:  # noqa: BLE001 — без ядра проверка просто не сработает
+        return False
+    if not _is_inside(path, data):
+        return False
+    if path.name.lower() in _SERVICE_FILES:
+        return True
+    for name in _SERVICE_DIRS:
+        if _is_inside(path, data / name):
+            return True
+    return False
+
+
 def _is_inside(path: Path, root) -> bool:
     """Путь внутри корня: с учётом регистра Windows и симлинков/джанкшенов."""
     child = _norm(os.path.realpath(str(path)))
     base = _norm(os.path.realpath(str(root)))
     return child == base or child.startswith(base + os.sep)
+
+
+def is_inside(path, root) -> bool:
+    """Публичная проверка «путь внутри корня» (нужна диспетчеру для подтверждений)."""
+    try:
+        return _is_inside(Path(str(path)), root)
+    except Exception:  # noqa: BLE001 — не разобрали путь — считаем, что снаружи
+        return False
 
 
 def _is_biometry_path(path: Path) -> bool:
@@ -207,14 +286,23 @@ def _is_biometry_path(path: Path) -> bool:
 def is_forbidden_path(raw) -> bool:
     """Путь, который не открывает даже разрешение пользователя.
 
-    Системные места Windows и каталог профилей голоса (биометрия). Нужен тем, кто
-    разбирает отказ guard сам: диспетчер иначе считал любую жалобу guard просто
-    выходом из рабочей папки — и после подтверждения открывал то, что закрыто
-    навсегда. Именно так утекал профиль голоса (нашла qa-verify, 06.11.2026).
+    Устройства, служебные имена Windows, каталог профилей голоса (биометрия) и
+    служебные файлы Кары. Системные ПАПКИ сюда больше не входят: владелец
+    14.11.2026 разрешил читать везде — их закрывает только запись
+    (`is_write_forbidden_path`). Нужен тем, кто разбирает отказ guard сам:
+    диспетчер иначе считал любую жалобу guard просто выходом из рабочей папки —
+    и после подтверждения открывал то, что закрыто навсегда (так утекал профиль
+    голоса, нашла qa-verify, 06.11.2026).
     """
     text = str(raw or "").strip()
     if not text:
         return False
+    plain = text.replace("/", "\\")
+    lowered = plain.lower()
+    if any(lowered.startswith(prefix.lower()) for prefix in _DEVICE_PREFIXES):
+        return True
+    if _reserved_name(plain):
+        return True
     try:
         candidate = Path(os.path.expandvars(text))
         if not candidate.is_absolute():
@@ -222,7 +310,7 @@ def is_forbidden_path(raw) -> bool:
         resolved = candidate.resolve()
     except OSError:
         return False
-    return _is_system_path(resolved) or _is_biometry_path(resolved)
+    return _is_biometry_path(resolved) or _is_service_path(resolved)
 
 
 def _reserved_name(raw: str) -> str:
@@ -514,8 +602,13 @@ def check_path(raw, mode, workdir, *, write=False, allow_outside=False) -> Path:
 
     drive, tail = ntpath.splitdrive(text)
     if drive and not tail.strip("\\/ "):
+        # Корень диска: читать можно (владелец: «чтение свободно везде»), писать —
+        # нельзя ни при каком подтверждении.
+        if not write:
+            return Path(text).resolve()
         raise GuardError(
-            "«%s» — это корень диска: нужен файл или папка внутри рабочей папки." % text
+            "«%s» — корень диска: писать в него нельзя ни с каким разрешением. "
+            "Назови файл или папку на диске." % text
         )
     if drive and not tail.startswith(("\\", "/")):
         raise GuardError(
@@ -526,30 +619,29 @@ def check_path(raw, mode, workdir, *, write=False, allow_outside=False) -> Path:
     if write and mode == MODE_READ:
         raise GuardError(
             "Режим «только чтение»: запись файлов запрещена. "
-            "Попроси пользователя включить песочницу, если нужно записать файл."
+            "Попроси пользователя включить запись, если нужно записать файл."
         )
 
     base = Path(text) if ntpath.isabs(text) else Path(str(workdir)) / text
     try:
         resolved = base.resolve()
-        root = Path(str(workdir)).resolve()
     except OSError as exc:
         raise GuardError("Не смогла разобрать путь «%s»: %s" % (text, exc))
 
-    if _is_system_path(resolved):
-        raise GuardError(
-            "«%s» — системная папка Windows, она закрыта даже с разрешением. "
-            "Работай внутри рабочей папки." % resolved
-        )
     if _is_biometry_path(resolved):
         raise GuardError(
             "«%s» — профиль голоса (биометрия): его не открываю ни в каком режиме. "
             "Отпечатки голоса хранятся только на этом компьютере." % resolved
         )
-    if not _is_inside(resolved, root) and not allow_outside:
+    if _is_service_path(resolved):
         raise GuardError(
-            "«%s» лежит вне рабочей папки (%s). Выйти за неё можно только "
-            "с разрешением пользователя." % (resolved, root)
+            "«%s» — служебные файлы Кары (память, история, настройки, ключ): "
+            "их не читаю и не меняю инструментами." % resolved
+        )
+    if write and is_write_forbidden_path(resolved):
+        raise GuardError(
+            "«%s» — системное место: писать туда нельзя ни с каким разрешением. "
+            "Выбери папку для своих файлов." % resolved
         )
     if write and resolved.is_dir():
         raise GuardError(
@@ -597,26 +689,71 @@ def check_command(command, *, workdir=None, allow_outside: bool = False) -> str:
             "Не выполняю: подъём прав/системная команда («%s»). "
             "Попроси пользователя сделать это вручную." % shown
         )
+    destructive = is_destructive(text)
     for token in _command_tokens(text):
         if _is_drive_root(token):
-            raise GuardError(
-                "Не выполняю: «%s» — это корень диска, то есть путь вне рабочей "
-                "папки целиком. Корень диска закрыт даже с разрешением "
-                "пользователя — назови конкретную папку или файл." % token
-            )
+            # Корень диска: читать можно (`dir D:\`), но НЕ разрушительной
+            # командой (`del C:\* /q`, `rm -rf /`) — это отказ, а не вопрос.
+            if destructive:
+                raise GuardError(
+                    "Не выполняю: «%s» — корень диска, а команда может изменить или "
+                    "удалить данные. Назови конкретную папку или файл." % token
+                )
+            continue
         if not str(workdir or "").strip():
             continue
         if not _looks_like_path(token):
             continue
+        if destructive and is_write_forbidden_path(token):
+            raise GuardError(
+                "Не выполняю: «%s» — системное место, а команда может изменить или "
+                "удалить данные. С системными файлами не работаю." % token
+            )
         try:
             check_path(token, MODE_READ, workdir, allow_outside=allow_outside)
         except GuardError as exc:
-            raise GuardError(
-                "Не выполняю: в команде путь «%s» вне разрешённой области. %s "
-                "Работать можно только с файлами внутри рабочей папки."
-                % (token, exc)
-            )
+            # Отказ остаётся только для того, что закрыто навсегда: устройства,
+            # служебные имена, биометрия и файлы самой Кары.
+            raise GuardError("Не выполняю: с путём «%s» нельзя. %s" % (token, exc))
     return text
+
+
+#: Команды, которые только читают: за рабочей папкой с ними не спрашиваем
+#: (владелец: «чтение свободно везде»).
+_READ_ONLY_STARTS = (
+    "dir", "type", "more", "tree", "where", "findstr", "find", "cat", "ls", "head",
+    "tail", "get-content", "get-childitem", "get-item", "get-clipboard", "get-filehash",
+    "select-string", "measure-object", "test-path", "resolve-path", "pwd", "cd", "chdir",
+    "echo", "hostname", "whoami", "systeminfo", "tasklist", "ipconfig", "get-date",
+    "get-process", "get-service", "get-command", "get-help", "get-location", "get-volume",
+    "get-disk", "get-psdrive", "get-computerinfo", "attrib", "vol", "ver", "date", "time",
+)
+#: Признаки записи: если они есть, команда читающей не считается.
+_WRITE_MARKERS = (
+    ">", "|", "set-content", "add-content", "out-file", "new-item", "copy", "cp ", "move",
+    "mv ", "del ", "erase", "rm ", "rmdir", "rd ", "mkdir", "md ", "ren ", "rename",
+    "remove-item", "start-process", "invoke-", "curl", "wget", "git ", "python ", "pip ",
+    "tee", "export-", "restore", "backup", "replace", "attrib -", "takeown", "icacls",
+)
+
+
+def looks_read_only(command) -> bool:
+    """Только читает и ничего не меняет? Тогда за рабочую папку не спрашиваем.
+
+    «dir D:\\Games», «type D:\\a.txt», «Get-Content D:\\a.txt» — чтение, оно
+    свободно. Любое сомнение (перенаправление, конвейер, незнакомая команда) —
+    считаем НЕ читающей: подтверждение пользователя лучше, чем пропущенная запись.
+    """
+    flat = _collapse(command)
+    if not flat:
+        return False
+    low = flat.lower()
+    if any(marker in low for marker in _WRITE_MARKERS):
+        return False
+    tokens = _command_tokens(flat)
+    if not tokens:
+        return False
+    return _command_name(tokens[0]) in _READ_ONLY_STARTS
 
 
 def is_destructive(command) -> bool:

@@ -331,6 +331,39 @@ func _run() -> void:
 	await _frames(3)
 	_check("«Очистить окно» очищает лог", _shown().strip_edges().is_empty() and _raw().is_empty())
 
+	# --- 9. разметка в ОТВЕТЕ Кары (chat_assistant) -------------------------
+	# Живая жалоба владельца 14.11.2026: в диалоговом окне ответ приходил
+	# «сплошным полотном» — пустая строка между абзацами не сохранялась,
+	# нумерованный список шёл обычным текстом. Причина: этот путь выводил текст
+	# через _chat_esc, минуя конвертер разметки.
+	print("[text] --- 9: разметка в ответе Кары ---")
+	_send({"type": "chat_assistant", "text":
+		"Вот что нашла: вчера было тихо.\n\nТеперь список:\n1. Первый пункт\n2. Второй пункт\n\nАбзац после списка."})
+	await _frames(12)
+	var ans_raw := _raw()
+	var ans_shown := _shown()
+	_check("ответ: пустая строка между абзацами сохранена",
+		ans_raw.contains("Вот что нашла: вчера было тихо.\n\n"))
+	_check("ответ: нумерация списка сохранена («%s»)" % ans_shown.substr(max(0, ans_shown.find("Первый пункт") - 6), 22).replace("\n", "\\n"),
+		ans_shown.contains("1.") and ans_shown.contains("2.") and ans_shown.contains("Первый пункт"))
+	_check("ответ: абзац после списка отделён пустой строкой",
+		ans_shown.contains("\n\nАбзац после списка."))
+	_check("ответ: пункты списка идут подряд, без пустых строк между ними",
+		ans_shown.contains("1. Первый пункт\n2. Второй пункт")
+		or ans_shown.contains("1. Первый пункт\n  2. Второй пункт"))
+	# Различительная проверка: отступ у пункта списка ставит ТОЛЬКО конвертер
+	# разметки (_chat_bbcode). Если ответ снова пойдёт через _chat_esc, отступа
+	# не будет и эта проверка упадёт.
+	_check("ответ: конвертер разметки применён (пункт списка с отступом)",
+		ans_raw.contains("  1. Первый пункт"))
+
+	# --- 10. окно диалога помещается на экране целиком ----------------------
+	if _chat() != null and DisplayServer.get_screen_count() > 0:
+		var usable := DisplayServer.screen_get_usable_rect(DisplayServer.window_get_current_screen())
+		var frame_all := Rect2i(_chat().position, _chat().size)
+		_check("окно диалога целиком на экране (%s в %s)" % [str(frame_all), str(usable)],
+			usable.encloses(frame_all))
+
 	_finish()
 
 

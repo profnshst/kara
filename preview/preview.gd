@@ -1754,7 +1754,11 @@ func _poll_bridge(delta: float) -> void:
 				# Разметка вызова инструмента — служебная: если модель прислала её
 				# текстом, в окне её показывать нельзя (живая проверка 04.11.2026).
 				var spoken := _chat_strip_markup(str((msg as Dictionary).get("text", "")))
-				_chat_append("[b][color=#ff9ed2]Кара:[/color][/b] " + _chat_esc(spoken))
+				# Абзацы, списки и заголовки — через конвертер, как в _chat_show:
+				# раньше здесь стоял _chat_esc, и ответ Кары выводился сплошным
+				# полотном (жалоба владельца 14.11.2026: пустая строка между
+				# абзацами не сохранялась, список шёл чёрточками как обычный текст).
+				_chat_append("[b][color=#ff9ed2]Кара:[/color][/b] " + _chat_bbcode(spoken))
 			elif msg is Dictionary and msg.get("type") == "chat_note":
 				_chat_append("[color=#8b93a2][i]" + _chat_esc(str((msg as Dictionary).get("text", ""))) + "[/i][/color]")
 			elif msg is Dictionary and msg.get("type") == "chat_show":
@@ -1981,6 +1985,9 @@ func _build_chat_window() -> void:
 	chat_log.bbcode_enabled = true
 	chat_log.scroll_following = true
 	chat_log.selection_enabled = true
+	# Перенос по словам, без обрезки правого края: длинная строка должна
+	# переноситься, а не уходить за границу окна (жалоба владельца 14.11.2026).
+	chat_log.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	# Ссылки видно как ссылки: подчёркивание, а курсор-руку над meta даёт движок.
 	chat_log.meta_underlined = true
 	chat_log.meta_clicked.connect(_chat_meta_clicked)
@@ -2143,19 +2150,42 @@ func _chat_open(grab_focus: bool) -> void:
 	chat_win.always_on_top = not topmost_paused
 	if not chat_win.visible:
 		chat_win.show()
-		if not chat_placed:
-			chat_placed = true
-			# В headless-прогоне экранов нет: без проверки индекса движок ругается.
-			var screen := DisplayServer.window_get_current_screen()
-			var bounds := Rect2i(Vector2i.ZERO, DisplayServer.window_get_size())
-			if screen >= 0 and screen < DisplayServer.get_screen_count():
-				bounds = DisplayServer.screen_get_usable_rect(screen)
-			chat_win.position = Vector2i(
-				bounds.end.x - chat_win.size.x - 24,
-				bounds.position.y + 48
-			)
+		_place_chat_window()
 	if grab_focus:
 		chat_input.grab_focus()
+
+func _place_chat_window() -> void:
+	# Окно диалога должно помещаться на экране ЦЕЛИКОМ и не липнуть к кромке:
+	# с запасом по краям и с подгонкой размера, если экран меньше окна
+	# (жалоба владельца 14.11.2026). Позицию, выбранную человеком, не сбрасываем
+	# на каждом показе — только подтягиваем внутрь видимой области.
+	if chat_win == null:
+		return
+	var margin := 32
+	var screen := DisplayServer.window_get_current_screen()
+	var bounds := Rect2i(Vector2i.ZERO, DisplayServer.window_get_size())
+	if screen >= 0 and screen < DisplayServer.get_screen_count():
+		bounds = DisplayServer.screen_get_usable_rect(screen)
+	if bounds.size.x > 2 * margin and bounds.size.y > 2 * margin:
+		var fit := Vector2i(
+			mini(chat_win.size.x, bounds.size.x - 2 * margin),
+			mini(chat_win.size.y, bounds.size.y - 2 * margin)
+		)
+		if fit != chat_win.size:
+			chat_win.size = fit
+		var pos := chat_win.position
+		if not chat_placed:
+			chat_placed = true
+			pos = Vector2i(
+				bounds.end.x - chat_win.size.x - margin,
+				bounds.position.y + margin + 16
+			)
+		var max_x := maxi(bounds.position.x + margin, bounds.end.x - chat_win.size.x - margin)
+		var max_y := maxi(bounds.position.y + margin, bounds.end.y - chat_win.size.y - margin)
+		chat_win.position = Vector2i(
+			clampi(pos.x, bounds.position.x + margin, max_x),
+			clampi(pos.y, bounds.position.y + margin, max_y)
+		)
 
 func _chat_hide() -> void:
 	if chat_win != null:
@@ -2613,24 +2643,33 @@ func _chat_inline(s: String) -> String:
 	return out
 
 func _chat_bbcode(text: String) -> String:
-	# Блоки (абзацы) разделяем пустой строкой; внутри абзаца перевод строки
-	# сохраняем. Списки и заголовки — каждый своей строкой.
+	# Абзацы разделяем ПУСТОЙ строкой, а строки одного абзаца — обычным
+	# переводом строки. Пункты списка идут ПОДРЯД, без пустых строк между ними
+	# (иначе список разваливается на отдельные абзацы и выглядит хуже, чем был).
+	# Заголовок — отдельный блок, жирным и крупнее.
 	var normalized := text.replace("\r\n", "\n").replace("\r", "\n")
 	var lines := normalized.split("\n")
 	var blocks: Array[String] = []
 	var para: Array[String] = []
+	var items: Array[String] = []
 	for raw: String in lines:
 		var line := raw.strip_edges(false, true)
 		if line.strip_edges().is_empty():
 			if not para.is_empty():
 				blocks.append("\n".join(para))
 				para = []
+			if not items.is_empty():
+				blocks.append("\n".join(items))
+				items = []
 			continue
 		var head := _chat_heading_regex().search(line)
 		if head != null:
 			if not para.is_empty():
 				blocks.append("\n".join(para))
 				para = []
+			if not items.is_empty():
+				blocks.append("\n".join(items))
+				items = []
 			var level := (head.get_string(1) as String).length()
 			var size := chat_font_size + clampi(4 - level, 1, 3)
 			blocks.append("[b][font_size=%d]%s[/font_size][/b]" % [size, _chat_inline(head.get_string(2))])
@@ -2643,11 +2682,17 @@ func _chat_bbcode(text: String) -> String:
 			var marker := item.get_string(2)
 			var body := _chat_inline(item.get_string(3))
 			# Отступ двумя пробелами + маркер: строка списка не сливается с текстом.
-			blocks.append("  %s %s" % [marker, body])
+			# Номер/маркер сохраняем как есть — «1.» остаётся «1.», «-» остаётся «-».
+			items.append("  %s %s" % [marker, body])
 			continue
+		if not items.is_empty():
+			blocks.append("\n".join(items))
+			items = []
 		para.append(_chat_inline(line))
 	if not para.is_empty():
 		blocks.append("\n".join(para))
+	if not items.is_empty():
+		blocks.append("\n".join(items))
 	return "\n\n".join(blocks)
 
 func _chat_url_regex() -> RegEx:

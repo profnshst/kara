@@ -2643,10 +2643,10 @@ func _chat_inline(s: String) -> String:
 	return out
 
 func _chat_bbcode(text: String) -> String:
-	# Абзацы разделяем ПУСТОЙ строкой, а строки одного абзаца — обычным
-	# переводом строки. Пункты списка идут ПОДРЯД, без пустых строк между ними
-	# (иначе список разваливается на отдельные абзацы и выглядит хуже, чем был).
-	# Заголовок — отдельный блок, жирным и крупнее.
+	# Абзацы разделяем ПУСТОЙ строкой, строки одного абзаца — обычным переводом
+	# строки. Список держим ПЛОТНЫМ: если модель поставила пустую строку между
+	# пунктами, список не должен разваливаться на отдельные абзацы (иначе
+	# нумерация теряет смысл). Заголовок — отдельный блок, жирным и крупнее.
 	var normalized := text.replace("\r\n", "\n").replace("\r", "\n")
 	var lines := normalized.split("\n")
 	var blocks: Array[String] = []
@@ -2658,9 +2658,7 @@ func _chat_bbcode(text: String) -> String:
 			if not para.is_empty():
 				blocks.append("\n".join(para))
 				para = []
-			if not items.is_empty():
-				blocks.append("\n".join(items))
-				items = []
+			# Список НЕ закрываем: после пустой строки может идти следующий пункт.
 			continue
 		var head := _chat_heading_regex().search(line)
 		if head != null:

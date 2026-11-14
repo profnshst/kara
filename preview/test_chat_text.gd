@@ -357,6 +357,15 @@ func _run() -> void:
 	_check("ответ: конвертер разметки применён (пункт списка с отступом)",
 		ans_raw.contains("  1. Первый пункт"))
 
+	# Модель иногда ставит ПУСТУЮ строку между пунктами списка. Список должен
+	# остаться плотным, а не развалиться на отдельные абзацы.
+	_send({"type": "chat_assistant", "text":
+		"Вступление ко списку.\n\n1. Альфа\n\n2. Бета\n\nВывод после списка."})
+	await _frames(12)
+	var tight := _shown()
+	_check("ответ: список плотный, даже если модель ставит пустые строки между пунктами («%s»)" % tight.substr(max(0, tight.find("Альфа") - 4), 30).replace("\n", "\\n"),
+		tight.contains("1. Альфа\n  2. Бета") or tight.contains("1. Альфа\n2. Бета"))
+
 	# --- 10. окно диалога помещается на экране целиком ----------------------
 	if _chat() != null and DisplayServer.get_screen_count() > 0:
 		var usable := DisplayServer.screen_get_usable_rect(DisplayServer.window_get_current_screen())

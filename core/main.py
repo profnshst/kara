@@ -514,7 +514,7 @@ def drop_tool_markup(text: str) -> str:
 
 
 def _clean_field(value, limit: int) -> str:
-    """Чистит строку от модели: тип, длина, разметка и переводы строк."""
+    """Чистит ОДНУ строку от модели: тип, длина, разметка и переводы строк."""
     if value is None:
         return ""
     if not isinstance(value, str):
@@ -523,6 +523,30 @@ def _clean_field(value, limit: int) -> str:
     value = re.sub(r"[\r\n\t]+", " ", value)
     value = re.sub(r"\s{2,}", " ", value).strip()
     return value[:limit]
+
+
+def _clean_text_block(value, limit: int) -> str:
+    """Чистит БЛОК текста от модели, СОХРАНЯЯ абзацы и строки списка.
+
+    Перевод строки и пустая строка здесь — разметка, а не мусор: по ним окно
+    строит абзацы, списки и заголовки. Поэтому вместо склейки в одну строку
+    (как делает `_clean_field` для заголовка и ссылок) нормализуем концы строк,
+    снимаем хвостовые пробелы и схлопываем три и более пустых строк в одну.
+    Жалоба владельца 14.11.2026: «абзацы не разделились» — текст склеивался
+    в одну строку ещё в ядре, до окна.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = str(value)
+    text = value.replace("[", "(").replace("]", ")")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\t", "  ")
+    # Хвостовые пробелы в каждой строке и схлопывание длинных простыней.
+    text = "\n".join(line.rstrip() for line in text.split("\n"))
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()[:limit]
 
 
 def _beep_now() -> None:
@@ -797,7 +821,10 @@ class Kara:
         if not isinstance(args, dict):
             return "Не поняла аргументы показа."
         title = _clean_field(args.get("title"), SHOW_MAX_TITLE)
-        text = _clean_field(args.get("text"), SHOW_MAX_TEXT)
+        # Текст — блочный: переводы строк и пустые строки здесь РАЗМЕТКА (абзацы,
+        # пункты списка). Склеивать их в одну строку нельзя — окно по ним строит
+        # абзацы и списки (жалоба владельца 14.11.2026: «абзацы не разделились»).
+        text = _clean_text_block(args.get("text"), SHOW_MAX_TEXT)
         self._known_sources()
         links, unverified = self._collect_links(args.get("links"))
         if not (title or text or links):

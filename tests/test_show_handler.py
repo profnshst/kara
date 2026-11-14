@@ -114,7 +114,10 @@ class ShowInChatTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         result = kara.show_in_chat({"title": "Список", "text": "раз\nдва\nтри"})
         payload = kara.shown[0]
         self.assertEqual(payload["links"], [])
-        self.assertNotIn("\n", payload["text"])
+        # Переводы строк — разметка окна (абзацы/список): доходят как есть.
+        # Раньше здесь ожидалась одна строка — это и была причина «абзацы не
+        # разделились» (жалоба владельца 14.11.2026).
+        self.assertEqual(payload["text"], "раз\nдва\nтри")
         self.assertIn("текст", result)
 
     def test_brackets_are_cleaned(self):
@@ -123,6 +126,38 @@ class ShowInChatTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         payload = kara.shown[0]
         self.assertNotIn("[", payload["title"])
         self.assertNotIn("[", payload["text"])
+
+    def test_paragraphs_and_list_lines_survive_cleanup(self):
+        """Абзацы и строки списка — разметка окна, а не мусор.
+
+        Живая жалоба владельца 14.11.2026: «абзацы не разделились». Причина была
+        здесь: текст шёл через _clean_field, который заменял переводы строк
+        пробелами, и в окно уходила одна длинная строка.
+        """
+        body = (
+            "Зарядка телефона — простая привычка.\n\n"
+            "Что делать:\n"
+            "1. Держи зарядку у рабочего места\n"
+            "2. Ставь телефон на зарядку вечером\n\n"
+            "Вот и всё."
+        )
+        kara = make_kara()
+        kara.show_in_chat({"title": "Зарядка", "text": body})
+        payload = kara.shown[0]
+        self.assertEqual(payload["text"], body)
+        self.assertEqual(payload["text"].count("\n\n"), 2)
+        self.assertIn("1. Держи зарядку", payload["text"])
+
+    def test_title_stays_one_line(self):
+        """Заголовок — одна строка: переводы строк в нём не нужны."""
+        kara = make_kara()
+        kara.show_in_chat({"title": "Первая\nвторая", "text": "тело"})
+        self.assertEqual(kara.shown[0]["title"], "Первая вторая")
+
+    def test_runs_of_blank_lines_collapse(self):
+        kara = make_kara()
+        kara.show_in_chat({"text": "раз\n\n\n\n\nдва"})
+        self.assertEqual(kara.shown[0]["text"], "раз\n\nдва")
 
     def test_long_fields_are_truncated(self):
         kara = make_kara()

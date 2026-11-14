@@ -2193,9 +2193,17 @@ func _chat_log_gui(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
-			# Правая кнопка в области лога → контекстное меню.
+			# Правая кнопка в области лога → контекстное меню рядом с курсором.
 			if chat_menu != null:
-				chat_menu.position = Vector2i(mb.position) + Vector2i(chat_log.global_position)
+				# Меню — отдельное окно: его position задаётся в ЭКРАННЫХ
+				# координатах. Складываем: место клика в логе + положение лога в
+				# окне чата + положение самого окна на экране. Раньше последнюю
+				# часть забывали, и меню уезжало в другой конец монитора
+				# (жалоба владельца 14.11.2026).
+				var at: Vector2i = Vector2i(chat_log.global_position + mb.position)
+				if chat_win != null and not chat_win.gui_embed_subwindows:
+					at += chat_win.position
+				chat_menu.position = at
 				chat_menu.popup()
 			chat_log.accept_event()
 			return

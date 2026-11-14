@@ -303,6 +303,18 @@ func _run() -> void:
 			chat.push_input(right)
 		await _frames(3)
 		_check("правая кнопка показывает меню", popup.visible)
+		# Место меню: окно чата — отдельное окно, и его position экранный.
+		# Раньше складывали только локальные координаты и меню уезжало в другой
+		# конец монитора (жалоба владельца 14.11.2026) — проверяем, что оно внутри
+		# прямоугольника окна чата, а не «где-то на экране».
+		var cw: Variant = preview.get("chat_win")
+		if cw != null:
+			var cw_node := cw as Window
+			var frame := Rect2i(Vector2i.ZERO, cw_node.size)
+			if not cw_node.gui_embed_subwindows:
+				frame = Rect2i(cw_node.position, cw_node.size)
+			_check("меню открывается у курсора, внутри окна чата (меню %s, окно %s)" % [str(popup.position), str(frame)],
+				frame.has_point(popup.position))
 		popup.hide()
 		# Пункты меню работают: «Выделить всё» → «Копировать».
 		log.deselect()

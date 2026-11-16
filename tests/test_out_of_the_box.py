@@ -30,7 +30,11 @@ from _kara_testbase import PROJECT_ROOT, KaraTestCase
 
 STAGE = PROJECT_ROOT / "installer" / "stage" / "Kara"
 STAGE_PY = STAGE / "python" / "python.exe"
-STAGE_READY = STAGE_PY.is_file()
+#: Стенд готов, только если в нём есть ВЕСЬ payload, а не один интерпретатор.
+#: Раньше проверялся лишь python.exe — а после чистки стенда там намеренно
+#: остаётся комплектный Python (чтобы не качать его заново), и тесты «из коробки»
+#: падали на отсутствующих core/ и preview/, хотя стенд просто не собран.
+STAGE_READY = STAGE_PY.is_file() and (STAGE / "preview" / "Kara.exe").is_file()
 
 CORE_MODULES = (
     "core.main", "core.llm", "core.docs", "core.browser", "core.memory",

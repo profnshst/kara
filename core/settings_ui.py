@@ -35,7 +35,9 @@ ACCESS_NOTE = (
     "пишет в рабочую папку, а вне неё каждый раз спрашивает разрешение.\n"
     "Закрыты навсегда (разрешение не помогает): устройства, профили голоса, служебные "
     "файлы Кары и запись в системные места — Windows, Program Files, корень диска.\n"
-    "Разрушительные действия всё равно спрашивают подтверждение."
+    "Вопрос подтверждения Кара показывает САМА: панель «Разрешить/Отмена» открывается "
+    "поверх всех окон и ждёт нажатия — искать её не надо. Кара не обещает этот вопрос "
+    "голосом и не может ни отменить его, ни выключить."
 )
 
 
@@ -718,6 +720,36 @@ def _build_general_tab(frame, kara, loop):
         text="Звук при запросе разрешения",
         variable=confirm_sound_var,
         command=_confirm_sound_changed,
+    ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    row += 1
+
+    # Курсор: по умолчанию выключен, включает ТОЛЬКО владелец (поэтапное
+    # внедрение). Пока галочка снята, инструмент курсора у модели отказывает.
+    cursor_var = tk.BooleanVar(value=str((kara.settings or {}).get("cursor_mode", "off")) == "on")
+
+    def _cursor_changed() -> None:
+        save_setting(kara, "cursor_mode", "on" if cursor_var.get() else "off")
+
+    ttk.Checkbutton(
+        frame,
+        text="Разрешить Каре двигать курсор и нажимать (без вопросов, «стоп» — двойной Esc)",
+        variable=cursor_var,
+        command=_cursor_changed,
+    ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    row += 1
+
+    # Чтение интерфейсов окон (ui_tree/ui_wait/ui_focus): как курсор, поэтапно
+    # и только владельцем. Пока галочка снята, инструменты у модели отказывают.
+    uia_var = tk.BooleanVar(value=str((kara.settings or {}).get("uia_mode", "off")) == "on")
+
+    def _uia_changed() -> None:
+        save_setting(kara, "uia_mode", "on" if uia_var.get() else "off")
+
+    ttk.Checkbutton(
+        frame,
+        text="Читать интерфейсы окон (дерево элементов, ожидание текста, подъём окна)",
+        variable=uia_var,
+        command=_uia_changed,
     ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
     row += 1
 

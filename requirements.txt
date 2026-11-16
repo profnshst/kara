@@ -38,3 +38,7 @@ numpy==2.5.4
 python-dotenv==1.2.4
 keyboard==0.13.5
 certifi==2026.10.23
+
+# --- чтение интерфейсов окон (core/uia_tree.py, core/tools/uia.py) ---
+# Чистый Python поверх UI Automation Windows (comtypes приходит транзитивно).
+uiautomation==2.0.29

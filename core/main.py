@@ -150,6 +150,10 @@ WORKDIR_PROBE_PREFIX = ".kara-write-check-"
 #: нельзя: показ идёт внутри хода, а речь не должна зависать (жалоба владельца
 #: 13.11.2026: «сказала, что показала, а окна не было»).
 CHAT_SHOWN_TIMEOUT = 2.5
+#: Сколько ждём ПОЯВЛЕНИЯ окна перед отправкой показа. bridge.send молча роняет
+#: блок при нуле клиентов: окно ещё поднимается — и без этого ожидания Kara
+#: сказала бы «окно не ответило», хотя правда «окна ещё нет».
+SHOW_CLIENT_WAIT = 3.0
 #: Сколько текста страницы отдаём модели из браузера.
 BROWSER_TEXT_CHARS = 9000
 #: Сколько фактов памяти отдаём модели списком. Память держит 400 фактов, но
@@ -651,6 +655,8 @@ class Kara:
         self.llm = Llm()
         self.llm.reminder_tool = self.reminder_tool
         self.llm.show_tool = self.show_in_chat
+        # Служебный взгляд на экран (look_screen): снимок без подтверждений.
+        self.llm.look_tool = self.look_screen_tool
         # Документы, Excel и браузер выполняет ядро: у него есть пути,
         # подтверждения и окно, а llm.py остаётся транспортом.
         self.llm.tool_handler = self.run_tool
@@ -711,6 +717,12 @@ class Kara:
 
             voice_tools.set_core(self)
             voice_tools.register_voice()
+            # Чтение интерфейсов окон (ui_tree/ui_wait/ui_focus): ядро отдаёт
+            # настройку uia_mode, драйвер UIA инструменты создают лениво.
+            from .tools import uia as uia_tools
+
+            uia_tools.set_core(self)
+            uia_tools.register_uia()
         except Exception as e:  # noqa: BLE001 — без реестра Кара всё равно работает
             _log.warning("Реестр инструментов не поднялся: %s", e.__class__.__name__)
         self._setup_background()
@@ -764,7 +776,11 @@ class Kara:
         """Отправляет блок в окно и (если нужно) ждёт подтверждения «показано».
 
         Возвращает текст для модели — правду, а не обещание:
-        * окно ответило `ok:true` → «Показала в окне»;
+        * окно ответило `ok:true` с фокусом → «Показала в окне»;
+        * окно ответило `ok:true` БЕЗ фокуса → «Отправила в окно, но оно сейчас
+          не на переднем плане…»: блок доставлен, но человек его ещё не видел;
+        * окна нет вовсе → «не удалось: окно не подключено к ядру»
+          (показ ждёт окно не дольше SHOW_CLIENT_WAIT и не тратит таймаут);
         * окно ответило `ok:false` → «не удалось» (окно скрыто или недоступно);
         * ответа нет за CHAT_SHOWN_TIMEOUT → «не удалось» (окно не ответило).
 
@@ -782,7 +798,7 @@ class Kara:
             return "Показала в окне"
         waiter = None
         if wait and token:
-            waiter = {"event": threading.Event(), "ok": False, "rect": None}
+            waiter = {"event": threading.Event(), "ok": False, "rect": None, "focused": None}
             waiters[token] = waiter
         self._schedule_show(payload)
         if waiter is None:
@@ -792,9 +808,25 @@ class Kara:
         finally:
             waiters.pop(token, None)
         if answered and waiter["ok"]:
+            if waiter.get("focused") is False:
+                # Окно показало блок, но без фокуса (свернуто, под другими
+                # окнами): честно различаем «отправила» и «видно» — человек
+                # блок ещё не видел, и Кара не должна говорить «показала».
+                _log.info("Окно показало блок без фокуса (id=%s)", token[:8])
+                return (
+                    "Отправила в окно, но оно сейчас не на переднем плане: "
+                    "блок увидят, когда откроют окно Кары"
+                )
             _log.info("Окно подтвердило показ (id=%s)", token[:8])
             return "Показала в окне"
         if answered:
+            reason = str(waiter.get("reason") or "")
+            if reason == "no_window":
+                _log.info("Окно не подключено, показ не доставлен (id=%s)", token[:8])
+                return "В окне показать не удалось: окно не подключено к ядру"
+            if reason == "send_failed":
+                _log.info("Доставка показа не прошла (id=%s)", token[:8])
+                return "В окне показать не удалось: отправка не прошла"
             _log.info("Окно не показало блок (id=%s)", token[:8])
             return "В окне показать не удалось: окно скрыто или недоступно"
         _log.warning("Окно не ответило на показ за %.1f с", CHAT_SHOWN_TIMEOUT)
@@ -810,6 +842,10 @@ class Kara:
             return
         waiter["ok"] = bool(payload.get("ok"))
         waiter["rect"] = payload.get("rect")
+        # focused/minimized: None = окно поле не прислало (старое окно) — тогда
+        # не различаем; False = явно «фокуса нет», и Кара скажет «отправила».
+        waiter["focused"] = payload.get("focused")
+        waiter["minimized"] = payload.get("minimized")
         waiter["event"].set()
 
     def show_in_chat(self, args: dict) -> str:
@@ -834,21 +870,10 @@ class Kara:
             payload["note"] = "Не подтверждено источниками: %d" % unverified
         self._mark_shown(payload)
         # Ждём подтверждения от окна: «показала» говорим только тогда, когда окно
-        # действительно показало блок (жалоба владельца 13.11.2026).
+        # действительно показало блок (жалоба владельца 13.11.2026). Ответ окна
+        # различает «отправила» и «видно»: без фокуса блок уже в окне, но
+        # человек его ещё не видел — и Кара обязана сказать именно это.
         confirmed = self._send_chat_show(payload)
-        if confirmed != "Показала в окне":
-            _log.info(
-                "Показ в окне не подтверждён: ссылок %d, текста %d символов",
-                len(links),
-                len(text),
-            )
-            return "%s. Скажи человеку об этом словами." % confirmed
-        _log.info(
-            "Показываю в окне: ссылок %d, текста %d символов%s",
-            len(links),
-            len(text),
-            " (часть не подтверждена)" if unverified else "",
-        )
         shown = []
         if links:
             shown.append("%d ссылк(и)" % len(links))
@@ -856,10 +881,211 @@ class Kara:
             shown.append("текст")
         if title and not shown:
             shown.append("заголовок")
-        answer = "Показала в окне: %s." % ", ".join(shown)
-        if unverified:
-            answer += " Часть ссылок не подтверждена источниками — скажи об этом словами."
-        return answer
+        detail = ", ".join(shown)
+        if confirmed.startswith("Показала в окне"):
+            _log.info(
+                "Показываю в окне: ссылок %d, текста %d символов%s",
+                len(links),
+                len(text),
+                " (часть не подтверждена)" if unverified else "",
+            )
+            answer = "Показала в окне: %s." % detail
+            if unverified:
+                answer += " Часть ссылок не подтверждена источниками — скажи об этом словами."
+            return answer
+        if confirmed.startswith("Отправила в окно"):
+            _log.info(
+                "Показ в окне без фокуса: ссылок %d, текста %d символов",
+                len(links),
+                len(text),
+            )
+            return (
+                "Отправила в окно, но оно сейчас не на переднем плане (%s). "
+                "Скажи человеку правду: блок уже в окне, он увидит его, "
+                "когда откроет окно Кары." % detail
+            )
+        _log.info(
+            "Показ в окне не подтверждён: ссылок %d, текста %d символов",
+            len(links),
+            len(text),
+        )
+        return "%s. Скажи человеку об этом словами." % confirmed
+
+    def look_screen_tool(self, args: dict) -> str:
+        """Служебный взгляд на экран: снимок без вопросов и подтверждений.
+
+        Поручение владельца (15.11.2026, пункт про проверку действий): после
+        действий, меняющих экран, модель проверяет результат сама. Снимок
+        прикладывается к её следующему сообщению через tool_images — тем же
+        путём, что и скриншот браузера. Экран читать можно всегда: это не
+        запись и не чужая программа, поэтому подтверждение не нужно.
+        """
+        why = ""
+        if isinstance(args, dict):
+            why = str(args.get("why") or "").strip()[:200]
+        try:
+            shot = capture(VISION_MAX_WIDTH, VISION_JPEG_QUALITY)
+        except Exception as e:  # noqa: BLE001 — любая ошибка снимка честно наверх
+            _log.warning("Служебный снимок экрана не удался: %s", e.__class__.__name__)
+            return "Снимок экрана не удался (%s). Скажи об этом словами." % e.__class__.__name__
+        b64 = getattr(shot, "b64", "") or ""
+        if b64:
+            llm = getattr(self, "llm", None)
+            if llm is not None and getattr(llm, "tool_images", None) is not None:
+                llm.tool_images.append(b64)
+        _log.info(
+            "Служебный взгляд на экран: %s %dx%d (%d КБ)%s",
+            shot.title or "экран",
+            shot.width,
+            shot.height,
+            shot.size // 1024,
+            " — %s" % why if why else "",
+        )
+        return (
+            "Снимок сделан (%s). Посмотри на него и проверь результат."
+            % (shot.title or "экран")
+        )
+
+    # --- курсор (поэтапное внедрение, по умолчанию выключен) ----------------
+
+    def _cursor_driver(self):
+        """Драйвер курсора: настоящий — лениво, в тестах — двойник-подмена."""
+        drv = getattr(self, "_cursor_driver_obj", None)
+        if drv is None:
+            from . import cursor as cursor_mod
+
+            drv = cursor_mod.Driver()
+            self._cursor_driver_obj = drv
+        return drv
+
+    def _screen_watcher(self):
+        """Наблюдатель кадров: настоящий модуль — лениво, в тестах — двойник."""
+        watcher = getattr(self, "_screen_watcher_obj", None)
+        if watcher is None:
+            from . import screen_watch
+
+            watcher = screen_watch
+            self._screen_watcher_obj = watcher
+        return watcher
+
+    def cursor_tool(self, args: dict) -> str:
+        """Инструмент cursor: движение, нажатие, прокрутка (Windows).
+
+        Этапность (поручение 15.11.2026): включается ТОЛЬКО владельцем
+        галочкой в настройках (cursor_mode), по умолчанию — отказ. Пока
+        включено, клики идут без пошаговых вопросов: согласие уже дано
+        галочкой, а «стоп» (двойной Esc) глушит выполнение мгновенно. Перед
+        нажатием курсор наводится на точку и позиция видна в окне; после —
+        кадр диффится ЛОКАЛЬНО: в модель идут только слова об изменении.
+        """
+        if not isinstance(args, dict):
+            args = {}
+        settings = getattr(self, "settings", {}) or {}
+        if str(settings.get("cursor_mode", "off")) != "on":
+            return (
+                "Управление курсором выключено. Включить его может только "
+                "владелец — галочкой в настройках."
+            )
+        if getattr(self, "_tools_stopped", False):
+            return (
+                "Действует аварийный «стоп»: курсор не трогаю, пока работу "
+                "не разрешат заново."
+            )
+        action = str(args.get("action") or "").strip().lower()
+        try:
+            x = int(args.get("x"))
+            y = int(args.get("y"))
+        except (TypeError, ValueError):
+            x = y = None
+        driver = self._cursor_driver()
+        try:
+            if action == "move":
+                if x is None or y is None:
+                    return "Для move нужны координаты: x и y."
+                x, y = self._clamp_cursor(driver, x, y)
+                driver.move(x, y)
+                self._note_to_gui("Курсор: (%d, %d)" % (x, y))
+                _log.info("Курсор наведён: (%d, %d)", x, y)
+                return "Курсор навела на (%d, %d)." % (x, y)
+            if action in ("click", "right", "double"):
+                button = {"click": "left", "right": "right", "double": "left"}[action]
+                if x is None or y is None:
+                    x, y = driver.position()
+                    self._note_to_gui("Нажимаю там, где курсор: (%d, %d)" % (x, y))
+                x, y = self._clamp_cursor(driver, x, y)
+                driver.move(x, y)
+                self._note_to_gui(
+                    "Курсор на (%d, %d) — нажимаю%s" % (
+                        x, y, " дважды" if action == "double" else ""
+                    )
+                )
+                from . import cursor as cursor_mod
+
+                watcher = self._screen_watcher()
+                before = watcher.grab_frame()
+                time.sleep(cursor_mod.CURSOR_CLICK_PAUSE_S)
+                driver.click(button)
+                if action == "double":
+                    time.sleep(0.05)
+                    driver.click(button)
+                time.sleep(cursor_mod.CURSOR_SETTLE_S)
+                after = watcher.grab_frame()
+                share = watcher.changed_share(before, after)
+                _log.info(
+                    "Курсор: %s на (%d, %d), экран изменился на %.2f",
+                    action, x, y, share,
+                )
+                if share >= getattr(watcher, "CHANGED_SHARE_MIN", 0.03):
+                    return (
+                        "Нажала%s на (%d, %d): экран изменился — похоже, "
+                        "сработало. Проверь взглядом (look_screen), что "
+                        "получилось именно то, что нужно." % (
+                            " дважды" if action == "double" else "", x, y,
+                        )
+                    )
+                return (
+                    "Нажала на (%d, %d), но экран не изменился — возможно, мимо "
+                    "или элемент не отреагировал. То же самое не повторяй: "
+                    "посмотри look_screen и скажи человеку честно." % (x, y)
+                )
+            if action == "scroll":
+                try:
+                    steps = int(args.get("steps"))
+                except (TypeError, ValueError):
+                    return (
+                        "Для scroll нужен steps: сколько шагов прокрутить "
+                        "(плюс — вверх, минус — вниз)."
+                    )
+                from . import cursor as cursor_mod
+
+                watcher = self._screen_watcher()
+                before = watcher.grab_frame()
+                driver.scroll(steps)
+                time.sleep(cursor_mod.CURSOR_SETTLE_S)
+                after = watcher.grab_frame()
+                share = watcher.changed_share(before, after)
+                direction = "вверх" if steps > 0 else "вниз"
+                if share >= getattr(watcher, "CHANGED_SHARE_MIN", 0.03):
+                    return "Прокрутила %s на %d: экран изменился." % (direction, abs(steps))
+                return (
+                    "Прокрутила %s на %d, но экран не изменился — листать было "
+                    "некуда или элемент не отреагировал." % (direction, abs(steps))
+                )
+        except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
+            _log.warning("Курсорное действие не сработало: %s", e.__class__.__name__)
+            return "Действие курсора не удалось: %s." % e
+        return "Не поняла действие курсора: %s. Доступны move, click, right, double, scroll." % (
+            action or "(пусто)"
+        )
+
+    @staticmethod
+    def _clamp_cursor(driver, x: int, y: int) -> tuple:
+        """Координаты не выходят за экран: курсор нельзя «потерять» за краем."""
+        try:
+            cx, cy = driver.screen_size()
+        except Exception:  # noqa: BLE001 — без размера экрана не клампим
+            return int(x), int(y)
+        return max(0, min(int(x), cx - 1)), max(0, min(int(y), cy - 1))
 
     def _collect_links(self, raw) -> tuple:
         """Проверяет ссылки от модели: схема, дубли, лимит, известность."""
@@ -905,9 +1131,43 @@ class Kara:
         if loop is None:
             _log.debug("Показ в окне пропущен: цикл событий не готов")
             return
+        token = str(payload.get("id") or "")
         loop.call_soon_threadsafe(
-            lambda: asyncio.ensure_future(self._send(payload))
+            lambda: asyncio.ensure_future(self._send_show_now(payload, token))
         )
+
+    async def _send_show_now(self, payload: dict, token: str = "") -> None:
+        """Доставка chat_show с честным разбором «окна нет».
+
+        bridge.send молча роняет блок при нуле клиентов — окно ещё поднимается,
+        а Kara уже обещает «не ответило». Здесь недолгий SHOW_CLIENT_WAIT ждём
+        окно; если оно не появилось или отправка упала — сразу отвечаем
+        ожидающему с причиной (no_window / send_failed), не тратя таймаут.
+        """
+        waiter = (self._shown_waiters or {}).get(token) if token else None
+        has_clients = getattr(self.bridge, "has_clients", None)
+        wait_client = getattr(self.bridge, "wait_client", None)
+        try:
+            if callable(has_clients) and not has_clients():
+                if callable(wait_client):
+                    await wait_client(SHOW_CLIENT_WAIT)
+                if callable(has_clients) and not has_clients():
+                    self._fail_shown(waiter, "no_window")
+                    _log.warning("Показ в окне отменён: окно не подключено к ядру")
+                    return
+            await asyncio.shield(self.bridge.send(payload))
+        except Exception as e:  # noqa: BLE001 — доставка не должна ронять ход
+            _log.warning("Ошибка доставки показа: %s", e.__class__.__name__)
+            self._fail_shown(waiter, "send_failed")
+
+    @staticmethod
+    def _fail_shown(waiter, reason: str) -> None:
+        """Будит ожидающего показа с провалом и понятной причиной."""
+        if waiter is None:
+            return
+        waiter["ok"] = False
+        waiter["reason"] = reason
+        waiter["event"].set()
 
     def _auto_show_answer_links(self, answer: str) -> None:
         """Страховка: если в ответе есть известные адреса, а модель не показала их
@@ -1792,6 +2052,8 @@ class Kara:
                 return self._tool_browser(args)
             if name == "remember":
                 return self._tool_remember(args)
+            if name == "cursor":
+                return self.cursor_tool(args)
             if name == "list_capabilities":
                 from . import capabilities
 

@@ -246,12 +246,26 @@ var chat_send_btn: Button
 var chat_font_minus: Button
 var chat_font_plus: Button
 var chat_font_size := CHAT_FONT_DEFAULT
+#: Тема окна диалога: ключ CHAT_THEMES («dark»/«light»), хранится в settings.cfg.
+var chat_theme := "dark"
+#: Стильбоксы панели и поля ввода: их перекрашивает _apply_chat_theme.
+var chat_panel_sb: StyleBoxFlat
+var chat_input_sb: StyleBoxFlat
+#: Лёгкая тема как ресурс Theme: подписывается на chat_win в светлом режиме
+#: (в тёмной chat_win.theme = null — вид как до появления тем).
+var chat_light_theme: Theme
+#: Кнопка «Тема» рядом с A−/A+ и её обработчик.
+var chat_theme_btn: Button
 #: Кнопка «Добавить файл» и диалог выбора (нативный, системный).
 var chat_file_btn: Button
 var chat_file_dialog: FileDialog
 #: Панель подтверждения («Разрешить»/«Отмена») и её состояние.
 var confirm_panel: PanelContainer
 var confirm_label: Label
+#: Кнопки панели: нужны полями, чтобы вопрос ставил фокус на «Отмену»
+#: (случайный Enter тогда ничего не разрешает).
+var confirm_ok_btn: Button
+var confirm_no_btn: Button
 var confirm_id := ""
 var confirm_deadline := 0.0
 #: Пока висит вопрос, окно не отдаём автоскрытию (иначе вопрос исчезнет вместе
@@ -297,8 +311,41 @@ var chat_shown_reports := 0
 #: Последний отправленный/подготовленный прямоугольник показа (проверки).
 var chat_shown_rect := Rect2i()
 
-const CHAT_PANEL_BG := Color(0.13, 0.14, 0.18)
-const CHAT_INPUT_BG := Color(0.19, 0.2, 0.25)
+#: Темы окна диалога: «dark» (как было с первой версии) и «light». Роли:
+#: panel_bg/input_bg — фоны; text — основной текст; control — подписи и кнопки;
+#: accent — «Ты:»; assistant — «Кара:»; agent — другой клиент моста; muted —
+#: служебные заметки; title — заголовок блока и напоминание; stop — «Стоп!»;
+#: error — ошибки. Цвета для BBCode — строки-хексы, фоны — Color. Палитра
+#: светлой темы темнее: акценты обязаны читаться на светлом фоне. Старые строки
+#: лога не перекрашиваются — их цвета уже зашиты в BBCode-хвост (chat_log_raw).
+const CHAT_THEMES := {
+	"dark": {
+		"panel_bg": Color(0.13, 0.14, 0.18),
+		"input_bg": Color(0.19, 0.2, 0.25),
+		"text": Color(0.87, 0.89, 0.93),
+		"control": Color(0.87, 0.89, 0.93),
+		"accent": "7ab0ff",
+		"assistant": "ff9ed2",
+		"agent": "c9a0ff",
+		"muted": "8b93a2",
+		"title": "ffd350",
+		"stop": "ff9e4a",
+		"error": "ff7a7a",
+	},
+	"light": {
+		"panel_bg": Color(0.94, 0.95, 0.97),
+		"input_bg": Color(1.0, 1.0, 1.0),
+		"text": Color(0.15, 0.17, 0.22),
+		"control": Color(0.15, 0.17, 0.22),
+		"accent": "2b5fb8",
+		"assistant": "b03a86",
+		"agent": "6a3fb0",
+		"muted": "5f6b7a",
+		"title": "8a6a00",
+		"stop": "b05a1a",
+		"error": "b83232",
+	},
+}
 const CHAT_MAX_FILES := 8
 #: Фильтры диалога выбора файла. Порядок — как в core/chatcontent.py: сначала то,
 #: что Кара читает как документ, потом картинки, потом всё остальное.
@@ -517,7 +564,7 @@ func _process(delta: float) -> void:
 func _check_chat_timeout() -> void:
 	if chat_pending and chat_unlock_at > 0 and Time.get_ticks_msec() > chat_unlock_at:
 		_chat_unlock()
-		_chat_append("[color=#8b93a2][i]Ядро не ответило — проверь, что Kara core запущен.[/i][/color]")
+		_chat_append("[color=#%s][i]Ядро не ответило — проверь, что Kara core запущен.[/i][/color]" % _chat_hex("muted"))
 
 func _load_model(index: int) -> void:
 	if is_instance_valid(avatar):
@@ -646,7 +693,12 @@ func _load_settings() -> void:
 	var fs: Variant = cfg.get_value("view", "chat_font_size", chat_font_size)
 	if fs is float or fs is int:
 		chat_font_size = clampi(int(fs), CHAT_FONT_MIN, CHAT_FONT_MAX)
+	# Тема окна: только известные ключи, мусор — тёмная.
+	var th := str(cfg.get_value("view", "chat_theme", chat_theme))
+	if CHAT_THEMES.has(th):
+		chat_theme = th
 	_apply_chat_font()
+	_apply_chat_theme()
 	if cfg.has_section_key("view", "window_pos"):
 		_place_window(cfg.get_value("view", "window_pos", Vector2.ZERO))
 
@@ -660,6 +712,7 @@ func _save_settings() -> void:
 	cfg.set_value("view", "ui_mode", ui_mode)
 	cfg.set_value("view", "model", model_index)
 	cfg.set_value("view", "chat_font_size", chat_font_size)
+	cfg.set_value("view", "chat_theme", chat_theme)
 	# В headless-прогоне (оконные проверки запускают сцену без экрана) позиции у
 	# окна нет: писать туда (0,0) нельзя — это затирает настоящее место Кары.
 	if DisplayServer.get_screen_count() > 0:
@@ -791,6 +844,23 @@ func _restore_os_window() -> void:
 	# Разворачивание — это ShowWindow со своей сменой Z-порядка: без свежего
 	# SetWindowPos окно может остаться вне верхней полосы.
 	_ensure_on_top(true)
+
+func _chat_window_forward() -> void:
+	# Окно чата вытащить вперёд ЦЕЛИКОМ. Владелец (15.11.2026): вопрос показан,
+	# а окно чата осталось свёрнутым (Win+D, кнопка в панели задач) — кнопки
+	# «Разрешить»/«Отмена» в свёрнутом окне недостижимы. move_to_foreground
+	# свёрнутое окно не разворачивает, поэтому сначала window_set_mode, потом
+	# мигаем в панели задач (request_attention — когда Windows не отдал фокус
+	# сразу) и забираем фокус окну: последним шагом _confirm_show фокус получает
+	# уже не главное окно, а окно чата с вопросом.
+	if chat_win == null:
+		return
+	var wid := chat_win.get_window_id()
+	if DisplayServer.get_screen_count() > 0 and wid != 0 \
+			and DisplayServer.window_get_mode(wid) == DisplayServer.WINDOW_MODE_MINIMIZED:
+		DisplayServer.window_set_mode(wid, DisplayServer.WINDOW_MODE_WINDOWED)
+	chat_win.request_attention()
+	chat_win.grab_focus()
 
 func _undo_stray_minimize() -> void:
 	# Пока Кара скрыта, сворачивание (Win+D, кнопка в панели задач) не должно
@@ -1758,24 +1828,24 @@ func _poll_bridge(delta: float) -> void:
 				# раньше здесь стоял _chat_esc, и ответ Кары выводился сплошным
 				# полотном (жалоба владельца 14.11.2026: пустая строка между
 				# абзацами не сохранялась, список шёл чёрточками как обычный текст).
-				_chat_append("[b][color=#ff9ed2]Кара:[/color][/b] " + _chat_bbcode(spoken))
+				_chat_append("[b][color=#%s]Кара:[/color][/b] " % _chat_hex("assistant") + _chat_bbcode(spoken))
 			elif msg is Dictionary and msg.get("type") == "chat_note":
-				_chat_append("[color=#8b93a2][i]" + _chat_esc(str((msg as Dictionary).get("text", ""))) + "[/i][/color]")
+				_chat_append("[color=#%s][i]" % _chat_hex("muted") + _chat_esc(str((msg as Dictionary).get("text", ""))) + "[/i][/color]")
 			elif msg is Dictionary and msg.get("type") == "chat_show":
 				_chat_show(msg as Dictionary)
 			elif msg is Dictionary and msg.get("type") == "reminder":
 				_chat_open(false)
-				_chat_append("[b][color=#ffd350]Напоминание:[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
+				_chat_append("[b][color=#%s]Напоминание:[/color][/b] " % _chat_hex("title") + _chat_esc(str((msg as Dictionary).get("text", ""))))
 			elif msg is Dictionary and msg.get("type") == "chat_user_echo":
 				# Сообщение от другого клиента моста (например, агента-разработчика):
 				# без этой строки в окне видны ответы Кары, но не вопросы к ней.
 				_chat_open(false)
 				var who: String = str((msg as Dictionary).get("source", "агент"))
 				var label: String = "Агент" if who == "agent" else who.capitalize()
-				_chat_append("[b][color=#c9a0ff]" + _chat_esc(label) + ":[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
+				_chat_append("[b][color=#%s]" % _chat_hex("agent") + _chat_esc(label) + ":[/color][/b] " + _chat_esc(str((msg as Dictionary).get("text", ""))))
 				var names = (msg as Dictionary).get("files", [])
 				if names is Array and (names as Array).size() > 0:
-					_chat_append("[color=#8b93a2][i]Вложения: %s[/i][/color]" % _chat_esc(", ".join(names)))
+					_chat_append("[color=#%s][i]Вложения: %s[/i][/color]" % [_chat_hex("muted"), _chat_esc(", ".join(names))])
 			elif msg is Dictionary and msg.get("type") == "confirm_request":
 				_confirm_show(msg as Dictionary)
 		if got_packet:
@@ -1975,9 +2045,10 @@ func _build_chat_window() -> void:
 	var panel := PanelContainer.new()
 	panel.set_anchors_preset(Control.PRESET_FULL_RECT)
 	var panel_sb := StyleBoxFlat.new()
-	panel_sb.bg_color = CHAT_PANEL_BG
+	panel_sb.bg_color = _chat_color("panel_bg")
 	panel_sb.set_content_margin_all(10.0)
 	panel.add_theme_stylebox_override("panel", panel_sb)
+	chat_panel_sb = panel_sb
 	var vbox := VBoxContainer.new()
 	vbox.add_theme_constant_override("separation", 8)
 	panel.add_child(vbox)
@@ -2040,11 +2111,12 @@ func _build_chat_window() -> void:
 	chat_input.scroll_fit_content_height = true
 	chat_input.add_theme_font_size_override("font_size", chat_font_size)
 	var input_sb := StyleBoxFlat.new()
-	input_sb.bg_color = CHAT_INPUT_BG
+	input_sb.bg_color = _chat_color("input_bg")
 	input_sb.set_content_margin_all(8.0)
 	input_sb.set_corner_radius_all(6)
 	chat_input.add_theme_stylebox_override("normal", input_sb)
 	chat_input.add_theme_stylebox_override("focus", input_sb)
+	chat_input_sb = input_sb
 	chat_input.gui_input.connect(_chat_input_gui)
 	# «A−»/«A+» — рядом с полем ввода: компактно, без отдельной панели-рамки и
 	# без изменения высоты строки (поле ввода как было 64 px, так и осталось).
@@ -2054,6 +2126,15 @@ func _build_chat_window() -> void:
 	input_row.add_child(chat_input)
 	var font_row := HBoxContainer.new()
 	font_row.add_theme_constant_override("separation", 2)
+	# «Тема» — светлая/тёмная, выбор хранится в settings.cfg (просьба владельца
+	# 15.11.2026). Ставим перед A−/A+: рядом похожие служебные кнопки.
+	chat_theme_btn = Button.new()
+	chat_theme_btn.text = "Тема"
+	chat_theme_btn.flat = true
+	chat_theme_btn.add_theme_font_size_override("font_size", 13)
+	chat_theme_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	chat_theme_btn.pressed.connect(_chat_theme_toggle)
+	font_row.add_child(chat_theme_btn)
 	chat_font_minus = Button.new()
 	chat_font_minus.text = "A−"
 	chat_font_minus.flat = true
@@ -2108,6 +2189,8 @@ func _build_chat_window() -> void:
 	add_child(chat_win)
 	# Размеры и доступность кнопок размера — из сохранённого значения.
 	_apply_chat_font()
+	# Тема из настроек перекрашивает панель, ввод и подписи сразу при сборке.
+	_apply_chat_theme()
 
 func _chat_toggle() -> void:
 	if chat_win != null and chat_win.visible:
@@ -2122,11 +2205,11 @@ func _chat_paste_result(msg: Dictionary) -> void:
 		if p.is_empty():
 			return
 		if chat_files.size() >= CHAT_MAX_FILES:
-			_chat_append("[color=#8b93a2][i]Максимум файлов — %d[/i][/color]" % CHAT_MAX_FILES)
+			_chat_append("[color=#%s][i]Максимум файлов — %d[/i][/color]" % [_chat_hex("muted"), CHAT_MAX_FILES])
 			return
 		chat_files.append(p)
 		_chat_refresh_attach()
-		_chat_append("[color=#8b93a2][i]Вставлено изображение: %s[/i][/color]" % _chat_esc(String(p).get_file()))
+		_chat_append("[color=#%s][i]Вставлено изображение: %s[/i][/color]" % [_chat_hex("muted"), _chat_esc(String(p).get_file())])
 	elif kind == "text":
 		if chat_input == null:
 			return
@@ -2139,7 +2222,7 @@ func _request_emergency_stop() -> void:
 	if ws != null and ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
 		ws.send_text(JSON.stringify({"type": "emergency_stop"}))
 	_chat_open(false)
-	_chat_append("[b][color=#ff9e4a]Стоп![/color][/b] просила прекратить выполнение")
+	_chat_append("[b][color=#%s]Стоп![/color][/b] просила прекратить выполнение" % _chat_hex("stop"))
 
 
 func _chat_open(grab_focus: bool) -> void:
@@ -2300,6 +2383,73 @@ func _apply_chat_font() -> void:
 	if chat_font_plus != null:
 		chat_font_plus.disabled = size >= CHAT_FONT_MAX
 
+# --- тема окна диалога (светлая/тёмная) --------------------------------------
+
+func _chat_theme() -> Dictionary:
+	# Неизвестное значение из settings.cfg — тихо возвращаемся к тёмной.
+	if not CHAT_THEMES.has(chat_theme):
+		chat_theme = "dark"
+	return CHAT_THEMES[chat_theme]
+
+func _chat_color(key: String) -> Color:
+	return _chat_theme()[key]
+
+func _chat_hex(key: String) -> String:
+	return str(_chat_theme()[key])
+
+func _chat_theme_toggle() -> void:
+	chat_theme = "light" if chat_theme != "light" else "dark"
+	_apply_chat_theme()
+	_save_settings()
+
+func _build_light_theme() -> Theme:
+	# Отдельный ресурс Theme: в светлом режиме кнопки, подписи и поле ввода
+	# обязаны быть тёмными (дефолтная тема Godot — светло-серый текст на тёмном,
+	# на белом фоне он пропадает). Тёмный режим темы не трогает: там вид как
+	# до появления тем.
+	var t := Theme.new()
+	var ctrl := _chat_color("control")
+	var text := _chat_color("text")
+	for state in [
+		"font_color", "font_hover_color", "font_pressed_color",
+		"font_focus_color", "font_hover_pressed_color",
+	]:
+		t.set_color(state, "Button", ctrl)
+	t.set_color("font_disabled_color", "Button", Color(ctrl, 0.45))
+	for state in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color"]:
+		t.set_color(state, "CheckButton", ctrl)
+	t.set_color("font_disabled_color", "CheckButton", Color(ctrl, 0.45))
+	t.set_color("font_color", "Label", ctrl)
+	t.set_color("font_color", "TextEdit", text)
+	t.set_color("font_placeholder_color", "TextEdit", Color(text, 0.45))
+	t.set_color("caret_color", "TextEdit", text)
+	t.set_color("default_color", "RichTextLabel", text)
+	return t
+
+func _apply_chat_theme() -> void:
+	var t := _chat_theme()
+	if chat_panel_sb != null:
+		chat_panel_sb.bg_color = t["panel_bg"]
+	if chat_input_sb != null:
+		chat_input_sb.bg_color = t["input_bg"]
+	if chat_log != null:
+		chat_log.add_theme_color_override("default_color", t["text"])
+	if chat_input != null:
+		chat_input.add_theme_color_override("font_color", t["text"])
+		chat_input.add_theme_color_override("font_placeholder_color", Color(t["text"], 0.45))
+		chat_input.add_theme_color_override("caret_color", t["text"])
+	if chat_win != null:
+		if chat_theme == "light":
+			if chat_light_theme == null:
+				chat_light_theme = _build_light_theme()
+			chat_win.theme = chat_light_theme
+		else:
+			chat_win.theme = null
+	if chat_theme_btn != null:
+		chat_theme_btn.tooltip_text = "Сменить тему окна — сейчас %s" % (
+			"тёмная" if chat_theme == "dark" else "светлая"
+		)
+
 func _chat_input_gui(event: InputEvent) -> void:
 	if event is InputEventKey and (event as InputEventKey).pressed and not (event as InputEventKey).echo:
 		var key := (event as InputEventKey).keycode
@@ -2315,20 +2465,20 @@ func _chat_send() -> void:
 	if chat_pending:
 		return
 	if ws.get_ready_state() != WebSocketPeer.STATE_OPEN:
-		_chat_append("[color=#ff7a7a][i]Мост с ядром не подключён.[/i][/color]")
+		_chat_append("[color=#%s][i]Мост с ядром не подключён.[/i][/color]" % _chat_hex("error"))
 		return
 	var text := chat_input.text.strip_edges()
 	var files := chat_files.duplicate()
 	if text.is_empty() and files.is_empty():
 		return
-	_chat_append("[b][color=#7ab0ff]Ты:[/color][/b] " + _chat_esc(text))
+	_chat_append("[b][color=#%s]Ты:[/color][/b] " % _chat_hex("accent") + _chat_esc(text))
 	if files.size() > 0:
 		var names: Array[String] = []
 		for p in files:
 			names.append(String(p).get_file())
 		# Явно показываем, что приложено и ЖДЁМ подтверждения от ядра: раньше
 		# понять, ушло вложение или нет, можно было только опытным путём.
-		_chat_append("[color=#8b93a2][i]Приложено: %s — жду подтверждения от Кары[/i][/color]" % _chat_esc(", ".join(names)))
+		_chat_append("[color=#%s][i]Приложено: %s — жду подтверждения от Кары[/i][/color]" % [_chat_hex("muted"), _chat_esc(", ".join(names))])
 	chat_input.text = ""
 	chat_files = PackedStringArray()
 	_chat_refresh_attach()
@@ -2381,10 +2531,12 @@ func _build_confirm_panel(parent: Control) -> void:
 	var ok_btn := Button.new()
 	ok_btn.text = "Разрешить"
 	ok_btn.pressed.connect(func() -> void: _confirm_answer(true))
+	confirm_ok_btn = ok_btn
 	row.add_child(ok_btn)
 	var no_btn := Button.new()
 	no_btn.text = "Отмена"
 	no_btn.pressed.connect(func() -> void: _confirm_answer(false))
+	confirm_no_btn = no_btn
 	row.add_child(no_btn)
 	box.add_child(row)
 	confirm_panel.add_child(box)
@@ -2425,7 +2577,16 @@ func _confirm_show(msg: Dictionary) -> void:
 		chat_win.move_to_foreground()
 	_ensure_on_top(true)
 	if DisplayServer.has_method("window_move_to_foreground"):
+		# Поднимаем главное окно (аватар) — окно чата фокусируем ПОСЛЕ этого,
+		# чтобы вопрос остался с фокусом, а не аватар.
 		DisplayServer.window_move_to_foreground()
+		if chat_win != null:
+			_chat_window_forward()
+	# Клавиатуру отдаём безопасной кнопке «Отмена»: случайный Enter ничего не
+	# разрешит, а «взведение» первых CONFIRM_ARM_S секунд гасит клик, летевший
+	# в это место экрана, пока окно поднималось.
+	if confirm_no_btn != null:
+		confirm_no_btn.grab_focus()
 	confirm_deadline = Time.get_ticks_msec() / 1000.0 + CONFIRM_UI_TIMEOUT
 
 
@@ -2444,7 +2605,7 @@ func _confirm_answer(ok: bool) -> void:
 		confirm_send_callable.call(payload)
 	else:
 		ws.send_text(JSON.stringify(payload))
-	_chat_append("[color=#8b93a2][i]%s[/i][/color]" % ("Вы разрешили" if ok else "Вы отменили"))
+	_chat_append("[color=#%s][i]%s[/i][/color]" % [_chat_hex("muted"), "Вы разрешили" if ok else "Вы отменили"])
 
 
 func _confirm_hide() -> void:
@@ -2472,7 +2633,7 @@ func _confirm_tick() -> void:
 	if confirm_panel != null and confirm_panel.visible and confirm_deadline > 0.0:
 		if Time.get_ticks_msec() / 1000.0 > confirm_deadline:
 			_confirm_hide()
-			_chat_append("[color=#8b93a2][i]Ответа не было — отменила[/i][/color]")
+			_chat_append("[color=#%s][i]Ответа не было — отменила[/i][/color]" % _chat_hex("muted"))
 
 
 func _ensure_file_dialog() -> FileDialog:
@@ -2729,10 +2890,15 @@ func _chat_show(msg: Dictionary) -> void:
 	_chat_open(false)
 	if chat_win != null:
 		chat_win.always_on_top = not topmost_paused
+	# Считаем абзацы до и после: в chat_shown уходит честное «блок реально
+	# добавлен в лог», а не только «окно видно» (пустой показ не успех).
+	var paras_before := 0
+	if chat_log != null:
+		paras_before = chat_log.get_paragraph_count()
 	# Типы полей проверяем: null/число/объект вместо строки просто игнорируются.
 	var title: Variant = msg.get("title", "")
 	if title is String and not (title as String).strip_edges().is_empty():
-		_chat_append("[b][color=#ffd350]%s[/color][/b]" % _chat_esc((title as String).strip_edges()))
+		_chat_append("[b][color=#%s]%s[/color][/b]" % [_chat_hex("title"), _chat_esc((title as String).strip_edges())])
 	var text: Variant = msg.get("text", "")
 	if text is String and not (text as String).strip_edges().is_empty():
 		# Обычный текст → BBCode: абзацы отделяются пустой строкой, списки и
@@ -2756,8 +2922,10 @@ func _chat_show(msg: Dictionary) -> void:
 			_chat_append("• " + _chat_link_markup(raw_url as String, link_title))
 	var note: Variant = msg.get("note", "")
 	if note is String and not (note as String).strip_edges().is_empty():
-		_chat_append("[color=#8b93a2][i]%s[/i][/color]" % _chat_esc((note as String).strip_edges()))
-	_chat_scroll_end()
+		_chat_append("[color=#%s][i]%s[/i][/color]" % [_chat_hex("muted"), _chat_esc((note as String).strip_edges())])
+	# Показ по команде обязан быть виден немедленно: снимаем выделение и листаем
+	# к концу даже если владелец держал текст выделенным («текст не доехал»).
+	_chat_scroll_end(true)
 	# Показать ЧЕСТНО: окно должно быть в видимой области и поверх других, а если
 	# ядро дало id — подтверждаем показ после реальной отрисовки (см. ниже).
 	_chat_raise_visible()
@@ -2765,8 +2933,11 @@ func _chat_show(msg: Dictionary) -> void:
 	var raw_id: Variant = msg.get("id", "")
 	if raw_id is String:
 		show_id = (raw_id as String).strip_edges()
+	var appended := 0
+	if chat_log != null:
+		appended = chat_log.get_paragraph_count() - paras_before
 	if not show_id.is_empty():
-		_report_chat_shown(show_id)
+		_report_chat_shown(show_id, appended)
 
 func _chat_raise_visible() -> void:
 	# Владелец: окно появляется позади других или вне видимой области, а Кара
@@ -2795,16 +2966,31 @@ func _chat_raise_visible() -> void:
 	chat_win.always_on_top = not topmost_paused
 	chat_win.move_to_foreground()
 
-func _report_chat_shown(id: String) -> void:
+func _report_chat_shown(id: String, appended: int = 0) -> void:
 	# Подтверждаем показ ТОЛЬКО после того, как кадр реально нарисован: иначе
 	# Кара скажет «показала», а окна на экране нет. Без поля id не отвечаем
-	# вовсе (старый вызов ядра).
+	# вовсе (старый вызов ядра). ok — это «окно видно И блок попал в лог»:
+	# appended считает добавленные абзацы (_chat_show), поэтому пустой показ
+	# честно вернёт ok=false, и ядро не пообещает того, чего нет на экране.
+	# Свёрнутое окно тоже НЕ «видно»: ok=false, а факт (focused/minimized) ядро
+	# различает — «отправила» и «на экране перед человеком» не одно и то же.
 	await RenderingServer.frame_post_draw
 	var ok := false
 	var rect := Rect2i()
+	var focused := false
+	var minimized := false
 	if chat_win != null and chat_win.visible:
 		rect = Rect2i(chat_win.position, chat_win.size)
-		ok = chat_win.get_window_id() != 0 and rect.size.x > 0 and rect.size.y > 0
+		var wid := chat_win.get_window_id()
+		if DisplayServer.get_screen_count() > 0 and wid != 0:
+			focused = DisplayServer.window_is_focused(wid)
+			minimized = DisplayServer.window_get_mode(wid) == DisplayServer.WINDOW_MODE_MINIMIZED
+		ok = (
+			wid != 0
+			and rect.size.x > 0 and rect.size.y > 0
+			and appended > 0
+			and not minimized
+		)
 	chat_shown_rect = rect
 	chat_shown_reports += 1
 	var payload := {
@@ -2812,6 +2998,9 @@ func _report_chat_shown(id: String) -> void:
 		"id": id,
 		"ok": ok,
 		"rect": [rect.position.x, rect.position.y, rect.size.x, rect.size.y],
+		"appended": appended,
+		"focused": focused,
+		"minimized": minimized,
 	}
 	if chat_shown_send_callable.is_valid():
 		chat_shown_send_callable.call(payload)
@@ -2826,7 +3015,7 @@ func _chat_meta_clicked(meta: Variant) -> void:
 		return
 	# file:, javascript:, data:, mailto: и прочие схемы не открываем.
 	push_warning("[chat] ссылка отклонена (разрешены только http/https): " + url)
-	_chat_append("[color=#ff7a7a][i]Ссылка не открыта (разрешены только http/https): %s[/i][/color]" % _chat_esc(url))
+	_chat_append("[color=#%s][i]Ссылка не открыта (разрешены только http/https): %s[/i][/color]" % [_chat_hex("error"), _chat_esc(url)])
 	_chat_scroll_end()
 
 func _chat_open_external(url: String) -> void:
@@ -2835,13 +3024,16 @@ func _chat_open_external(url: String) -> void:
 	else:
 		OS.shell_open(url)
 
-func _chat_scroll_end() -> void:
+func _chat_scroll_end(force: bool = false) -> void:
 	if chat_log == null:
 		return
 	# Пока у владельца выделен текст, вид не уводим: иначе выделение «уезжает»
-	# вместе с прокруткой (жалоба на выделение мышью).
+	# вместе с прокруткой (жалоба на выделение мышью). Явный показ (force) —
+	# исключение: новый блок обязан быть виден, выделение снимаем.
 	if _chat_has_selection():
-		return
+		if not force:
+			return
+		chat_log.deselect()
 	chat_log.scroll_following = true
 	# Явная прокрутка: если пользователь листал вверх, одного scroll_following мало.
 	var last_line := chat_log.get_line_count() - 1

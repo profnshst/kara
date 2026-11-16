@@ -213,6 +213,25 @@ func _run() -> void:
 		not bool(preview._os_window_minimized()) and bool(preview.get("win_visible")))
 	_check("панель видна в развёрнутом окне", panel.visible)
 
+	# Окно чата свёрнуто отдельно: вопрос обязан развернуть и ЕГО (кнопки
+	# вопроса живут в окне чата — в свёрнутом окне они недостижимы), а фокус
+	# встать на «Отмену»: случайный Enter тогда ничего не разрешает.
+	print("[confirm] --- окно чата свёрнуто ---")
+	var chat_min_before := false
+	if DisplayServer.get_screen_count() > 0:
+		DisplayServer.window_set_mode(chat_win.get_window_id(), DisplayServer.WINDOW_MODE_MINIMIZED)
+		await _frames(5)
+		chat_min_before = DisplayServer.window_get_mode(chat_win.get_window_id()) == DisplayServer.WINDOW_MODE_MINIMIZED
+	_request("Отправить форму в свёрнутом чате?", "id-7")
+	await _frames(10)
+	var chat_min_now := false
+	if DisplayServer.get_screen_count() > 0:
+		chat_min_now = DisplayServer.window_get_mode(chat_win.get_window_id()) == DisplayServer.WINDOW_MODE_MINIMIZED
+	_check("окно чата развёрнуто (до запроса свёрнуто: %s)" % str(chat_min_before),
+		not chat_min_now and chat_win.visible)
+	var no_btn: Button = preview.get("confirm_no_btn")
+	_check("кнопка «Отмена» с фокусом (случайный Enter безопасен)", no_btn != null and no_btn.has_focus())
+
 	# Таймаут: панель снимается, состояние не «залипает».
 	print("[confirm] --- таймаут подтверждения ---")
 	preview.set("confirm_deadline", Time.get_ticks_msec() / 1000.0 - 1.0)

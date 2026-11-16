@@ -32,11 +32,33 @@ class FakeBridge:
         self.sent = []
         self.answer = "ok"  # "ok" | "hidden" | "silent"
         self.kara = None
+        #: Есть ли сейчас подключённое окно (для честного «окна нет»).
+        self.clients = True
+        #: Сколько раз показ ждал появления окна (проверки и диагностика).
+        self.client_waits = 0
+        #: Заставить send упасть — проверка честного «отправка не прошла».
+        self.fail_send = False
+        #: Фокус окна в ответе: None = поле не слать (старое окно), False = без фокуса.
+        self.focused = None
 
     def has_clients(self) -> bool:
-        return True
+        return self.clients
+
+    async def wait_client(self, timeout: float = 45.0) -> bool:
+        """Ждёт окно; тест-сценарий «окно появилось с задержкой» включает его."""
+        self.client_waits += 1
+        if self.late_window:
+            self.clients = True
+            self.late_window = False
+            return True
+        return self.clients
+
+    #: Сценарий «окно подключилось только во время ожидания».
+    late_window = False
 
     async def send(self, payload: dict) -> None:
+        if self.fail_send:
+            raise RuntimeError("мост закрылся")
         self.sent.append(payload)
         if payload.get("type") != "chat_show" or self.answer == "silent":
             return
@@ -45,8 +67,12 @@ class FakeBridge:
             return  # окно молчит без id — ровно как настоящий preview.gd
         ok = self.answer == "ok"
         if self.kara is not None:
-            self.kara.note_chat_shown({"type": "chat_shown", "id": token, "ok": ok,
-                                       "rect": [0, 0, 100, 100] if ok else []})
+            ack = {"type": "chat_shown", "id": token, "ok": ok,
+                   "rect": [0, 0, 100, 100] if ok else []}
+            if self.focused is not None:
+                ack["focused"] = self.focused
+                ack["minimized"] = not self.focused
+            self.kara.note_chat_shown(ack)
 
     def shows(self) -> list:
         return [item for item in self.sent if item.get("type") == "chat_show"]
@@ -96,6 +122,20 @@ class ChatShownTests(AsyncCase):
         self.assertIn("не удалось", result)
         self.assertIn("скрыто", result)
 
+    async def test_shown_without_focus_is_sent_not_shown(self):
+        """ok:true без фокуса — «отправила», а не «показала»: человек блок ещё не видел."""
+        self.bridge.focused = False
+        result = await asyncio.to_thread(self.show, title="Отчёт", text="текст")
+        self.assertNotIn("Показала в окне", result)
+        self.assertIn("Отправила в окно", result)
+        self.assertIn("не на переднем плане", result)
+
+    async def test_shown_with_focus_stays_shown(self):
+        """ok:true с фокусом — прежний честный «показала» (поле пришло, фокус есть)."""
+        self.bridge.focused = True
+        result = await asyncio.to_thread(self.show, title="Отчёт", text="текст")
+        self.assertIn("Показала в окне", result)
+
     async def test_no_answer_is_honest_and_fast(self):
         """Окно молчит: ход не виснет, а ответ честный."""
         self.bridge.answer = "silent"
@@ -113,6 +153,37 @@ class ChatShownTests(AsyncCase):
         with mock.patch.object(main_mod, "CHAT_SHOWN_TIMEOUT", 0.1):
             await asyncio.to_thread(self.show, text="подробности")
         self.assertEqual(self.kara._shown_waiters, {}, "ожидание осталось висеть")
+
+    async def test_no_window_is_honest_and_fast(self):
+        """Окна нет вовсе: показ ждёт его недолго и не обещает «показала»."""
+        self.bridge.clients = False
+        with mock.patch.object(main_mod, "SHOW_CLIENT_WAIT", 0.2):
+            started = time.monotonic()
+            result = await asyncio.to_thread(self.show, text="подробности")
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5, "ожидание окна затянулось: %.2f с" % elapsed)
+        self.assertNotIn("Показала в окне", result)
+        self.assertIn("не удалось", result)
+        self.assertIn("не подключено", result)
+        self.assertEqual(self.kara._shown_waiters, {})
+
+    async def test_window_appearing_late_still_shows(self):
+        """Окно подключилось во время ожидания — показ доставлен и подтверждён."""
+        self.bridge.clients = False
+        self.bridge.late_window = True
+        result = await asyncio.to_thread(self.show, title="Ссылки", text="вот что нашла")
+        self.assertEqual(self.bridge.client_waits, 1, "показ не ждал появления окна")
+        self.assertEqual(len(self.bridge.shows()), 1)
+        self.assertIn("Показала в окне", result)
+
+    async def test_send_failure_is_honest(self):
+        """Отправка упала (мост закрылся) — честный провал вместо «показала»."""
+        self.bridge.fail_send = True
+        result = await asyncio.to_thread(self.show, text="подробности")
+        self.assertNotIn("Показала в окне", result)
+        self.assertIn("не удалось", result)
+        self.assertIn("отправка не прошла", result)
+        self.assertEqual(self.kara._shown_waiters, {})
 
     async def test_unknown_chat_shown_is_ignored(self):
         """Ответ на неизвестный id не должен ломать ядро."""
@@ -179,6 +250,40 @@ class SingleBuilderTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_timeout_is_reasonable(self):
         self.assertGreaterEqual(main_mod.CHAT_SHOWN_TIMEOUT, 1.0)
         self.assertLessEqual(main_mod.CHAT_SHOWN_TIMEOUT, 3.0)
+        self.assertGreaterEqual(main_mod.SHOW_CLIENT_WAIT, 1.0)
+        self.assertLessEqual(main_mod.SHOW_CLIENT_WAIT, 5.0)
+
+
+class PreviewHonestyTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Окно: ok подтверждения — это «видно И блок добавлен», плюс виден конец."""
+
+    PREVIEW = (
+        Path(main_mod.__file__).resolve().parent.parent / "preview" / "preview.gd"
+    )
+
+    def _src(self) -> str:
+        return self.PREVIEW.read_text(encoding="utf-8")
+
+    def test_shown_ack_counts_appended(self):
+        src = self._src()
+        self.assertRegex(src, r"func _report_chat_shown\(id: String, appended: int = 0\)")
+        self.assertIn('"appended": appended', src)
+        self.assertIn(
+            "appended = chat_log.get_paragraph_count() - paras_before", src
+        )
+
+    def test_explicit_show_forces_scroll(self):
+        src = self._src()
+        self.assertIn("_chat_scroll_end(true)", src)
+        self.assertRegex(src, r"func _chat_scroll_end\(force: bool = false\)")
+
+    def test_shown_ack_reports_focus(self):
+        """Окно различает «отправила» и «видно»: в ack есть focused/minimized."""
+        src = self._src()
+        self.assertIn('"focused": focused', src)
+        self.assertIn('"minimized": minimized', src)
+        self.assertIn("window_is_focused(wid)", src)
+        self.assertIn("and not minimized", src)
 
 
 if __name__ == "__main__":

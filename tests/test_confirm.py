@@ -147,5 +147,28 @@ class ConfirmThreadingTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(bridge.sent, [], "некому спрашивать — запрос слать не нужно")
 
 
+class ConfirmHonestyTextTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """П.3: Кара не обещает вопрос словами — вопрос показывает система.
+
+    Правило живёт в промпте, явный текст — на вкладке «Доступ»: человек должен
+    знать, что панель «Разрешить/Отмена» открывается сама и её нельзя отключить.
+    """
+
+    def test_prompt_never_promises_the_question(self):
+        from core import llm
+
+        prompt = llm.SYSTEM_PROMPT
+        self.assertIn("панель «Разрешить/Отмена» открывается сама", prompt)
+        self.assertIn("Не обещай спросить разрешение", prompt)
+
+    def test_access_tab_explains_the_question(self):
+        from core import settings_ui
+
+        note = settings_ui.ACCESS_NOTE
+        self.assertIn("панель «Разрешить/Отмена» открывается", note)
+        self.assertIn("поверх всех окон", note)
+        self.assertIn("не обещает этот вопрос", note)
+
+
 if __name__ == "__main__":
     unittest.main()

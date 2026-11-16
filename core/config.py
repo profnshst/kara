@@ -140,6 +140,8 @@ FIELD_NAMES = {
     "workdir": "Рабочая папка",
     "allow_outside_paths": "Выход из папки",
     "confirm_sound": "Звук при запросе разрешения",
+    "cursor_mode": "Управление курсором",
+    "uia_mode": "Чтение интерфейсов окон",
 }
 
 
@@ -252,6 +254,13 @@ DEFAULTS = {
     # Короткий системный сигнал, когда Кара показывает панель подтверждения:
     # без него запрос легко пропустить, если окно скрыто или смотришь в другое.
     "confirm_sound": True,
+    # Управление курсором (move/click/scroll). Включает ТОЛЬКО пользователь:
+    # у модели переключателя нет. Поэтапное внедрение — по умолчанию «off»,
+    # и только после включения владельцем клики идут без пошаговых вопросов.
+    "cursor_mode": "off",
+    # Чтение интерфейсов окон (ui_tree/ui_wait/ui_focus). Включает ТОЛЬКО
+    # пользователь: поэтапное внедрение, по умолчанию «off».
+    "uia_mode": "off",
 }
 
 
@@ -319,6 +328,12 @@ def apply_settings(patch, base=None):
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]
             else:
                 s[field] = v
+        elif field in ("cursor_mode", "uia_mode"):
+            v = str(raw).strip().lower() if isinstance(raw, str) else ""
+            if v in ("off", "on"):
+                s[field] = v
+            else:
+                errors[field] = "%s: выкл или вкл" % FIELD_NAMES[field]
         elif field in ("voice_threshold_low", "voice_threshold_high"):
             try:
                 v = float(raw)

@@ -160,6 +160,8 @@ func _run() -> void:
 		var m: Dictionary = shown[0]
 		_check("id совпадает (%s)" % str(m.get("id", "")), str(m.get("id", "")) == "show-1")
 		_check("ok=true", bool(m.get("ok", false)))
+		_check("в ack есть focused/minimized (%s/%s)" % [str(m.get("focused")), str(m.get("minimized"))],
+			m.has("focused") and m.has("minimized"))
 		var rect: Variant = m.get("rect", [])
 		_check("rect — четыре числа (%s)" % str(rect), rect is Array and (rect as Array).size() == 4)
 		if rect is Array and (rect as Array).size() == 4:

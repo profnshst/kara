@@ -35,6 +35,8 @@ Name: "autostart"; Description: "Запускать Кара при входе �
 
 [Files]
 Source: "stage\Kara\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+; Помощник остановки живёт во временном каталоге установщика и в {app} не попадает.
+Source: "update_stop.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; IconFilename: "{app}\assets\icon\kara.ico"; Comment: "Кара — голосовой ассистент"
@@ -61,6 +63,129 @@ begin
   Result := ExpandConstant('{app}\python\pythonw.exe');
   if not FileExists(Result) then
     Result := ExpandConstant('{app}\python\python.exe');
+end;
+
+{ --- версия и обновление поверх работающей Кары -------------------------- }
+
+function VersionPart(var S: String): Integer;
+var
+  I: Integer;
+  Tok: String;
+begin
+  { Отрезает от S ведущее число и возвращает его (пустая позиция — 0). }
+  Result := 0;
+  Tok := '';
+  I := 1;
+  while (I <= Length(S)) and (Pos(S[I], '0123456789') > 0) do
+  begin
+    Tok := Tok + S[I];
+    Inc(I);
+  end;
+  if I <= Length(S) then
+    Delete(S, 1, I)
+  else
+    S := '';
+  { Разделитель между компонентами («.») пропускаем один за раз. }
+  if (S <> '') and (Pos(S[1], '0123456789') = 0) then
+    Delete(S, 1, 1);
+  if Tok <> '' then
+    Result := StrToIntDef(Tok, 0);
+end;
+
+function CompareVersions(const A, B: String): Integer;
+var
+  A1, B1: String;
+  I, PA, PB: Integer;
+begin
+  { <0 — A старее, 0 — равны, >0 — A новее. Первые 4 числовых компонента;
+    «1.9» против «1.9.0» считаются равными. }
+  Result := 0;
+  A1 := Trim(A);
+  B1 := Trim(B);
+  for I := 1 to 4 do
+  begin
+    PA := VersionPart(A1);
+    PB := VersionPart(B1);
+    if PA < PB then
+    begin
+      Result := -1;
+      Exit;
+    end;
+    if PA > PB then
+    begin
+      Result := 1;
+      Exit;
+    end;
+  end;
+end;
+
+function UninstallKey(): String;
+begin
+  Result := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' +
+    ExpandConstant('{#SetupSetting("AppId")}') + '_is1';
+end;
+
+function GetInstalledVersion(): String;
+var
+  Ver: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, UninstallKey(), 'DisplayVersion', Ver) then
+    Result := Trim(Ver);
+end;
+
+function GetAppDir(): String;
+var
+  Dir: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, UninstallKey(), 'InstallLocation', Dir) then
+    Result := Trim(Dir);
+  if Result = '' then
+    Result := ExpandConstant('{app}');
+end;
+
+procedure StopInstalledKara();
+var
+  ResultCode: Integer;
+  AppDir: String;
+begin
+  AppDir := GetAppDir();
+  if not DirExists(AppDir) then
+    Exit;
+  if not FileExists(ExpandConstant('{tmp}') + '\update_stop.ps1') then
+    try
+      ExtractTemporaryFile('update_stop.ps1');
+    except
+      Exit;  { Помощник не достался — установка всё равно продолжится. }
+    end;
+  Exec('powershell.exe',
+    '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}') +
+    '\update_stop.ps1" -InstallDir "' + AppDir + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function InitializeSetup(): Boolean;
+var
+  Installed: String;
+begin
+  Result := True;
+  Installed := GetInstalledVersion();
+  if Installed = '' then
+    Exit;  { Первой установки проверять нечего. }
+  if CompareVersions(Installed, '{#MyAppVersion}') >= 0 then
+  begin
+    { Та же или более новая версия уже стоит: ставить поверх нечего. }
+    MsgBox('Установлена версия Кары ' + Installed + '. Этот установщик — версия '
+      + '{#MyAppVersion}' + ': она не новее, обновлять нечего. '
+      + 'Если нужно переустановить, сначала удалите Кару («Параметры → Приложения»).',
+      mbCriticalError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+  { Обновление поверх работающей Кары: гасим только её процессы из папки
+    установки. Данные %LOCALAPPDATA%\Kara и ключ DPAPI не трогаем. }
+  StopInstalledKara();
 end;
 
 function KeyHelperScript(): String;

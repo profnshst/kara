@@ -65,10 +65,23 @@ class Stt:
                     pass
                 self._model = model
                 self.device = dev
-                _log.info("STT готов: %s/%s", dev, comp)
+                # Одна строка при старте: сразу видно, где считаем (решение
+                # владельца 16.11.2026 — распознавание остаётся на процессоре).
+                _log.info("Распознавание: %s/%s", dev, comp)
                 break
             except Exception as e:
-                _log.warning("STT %s/%s не работает (%s); пробую запасной вариант", dev, comp, e)
+                if dev != "cpu":
+                    # GPU-путь недоступен — это норма, а не поломка: на машине без
+                    # тензорных ядер (GTX 1070 Ti, Pascal) он и не заработает.
+                    # Раньше здесь был WARNING, и журнал выглядел как сбой.
+                    _log.info(
+                        "Видеокарта недоступна (%s/%s: %s) — работаю на процессоре",
+                        dev,
+                        comp,
+                        e,
+                    )
+                else:
+                    _log.warning("STT %s/%s не работает (%s)", dev, comp, e)
         if self._model is None:
             raise RuntimeError("STT не инициализирован")
 

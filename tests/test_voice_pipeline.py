@@ -241,17 +241,23 @@ class SttTests(KaraTestCase, unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_warmup_catches_lazy_failure(self):
-        """Регресс: без итерации генератора сбой CUDA не замечался."""
+        """Регресс: без итерации генератора сбой CUDA не замечался.
+
+        С 16.11.2026 отказ GPU пишется как INFO («работаю на процессоре»): это
+        нормальный запасной путь, а не поломка (решение владельца, task-89).
+        """
         self.patch_model(
             model_factory({("cuda", "float16"): RuntimeError("CUDA недоступна")})
         )
-        with self.assertLogs("kara.stt", level="WARNING") as logs:
+        with self.assertLogs("kara.stt", level="INFO") as logs:
             engine = stt.Stt("small", "cuda", "float16")
 
         self.assertEqual(engine.device, "cpu")
         text = "\n".join(logs.output)
         self.assertIn("cuda/float16", text)
         self.assertIn("CUDA недоступна", text)
+        self.assertIn("работаю на процессоре", text)
+        self.assertNotIn("WARNING", text, "это не сбой, а нормальный откат")
         self.assertEqual(
             [(m.device, m.compute_type) for m in FakeWhisperModel.created],
             [("cuda", "float16"), ("cpu", "int8")],
@@ -263,7 +269,7 @@ class SttTests(KaraTestCase, unittest.TestCase):
             engine = stt.Stt("small", "cuda", "float16")
         self.assertEqual(engine.device, "cuda")
         self.assertEqual(len(FakeWhisperModel.created), 1)
-        self.assertIn("STT готов: cuda/float16", "\n".join(logs.output))
+        self.assertIn("Распознавание: cuda/float16", "\n".join(logs.output))
 
     def test_all_candidates_failing_raises(self):
         self.patch_model(
@@ -274,10 +280,13 @@ class SttTests(KaraTestCase, unittest.TestCase):
                 }
             )
         )
-        with self.assertLogs("kara.stt", level="WARNING") as logs:
+        with self.assertLogs("kara.stt", level="INFO") as logs:
             with self.assertRaises(RuntimeError):
                 stt.Stt("small", "cuda", "float16")
+        # Отказ GPU — INFO (норма), отказ CPU — WARNING (поломка).
         self.assertEqual(len(logs.output), 2)
+        warnings = [line for line in logs.output if "WARNING" in line]
+        self.assertEqual(len(warnings), 1, "предупреждать надо только про CPU")
 
     def test_cpu_int8_candidate_is_not_duplicated(self):
         self.patch_model(model_factory())

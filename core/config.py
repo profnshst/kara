@@ -78,7 +78,12 @@ ZVENOAI_API_KEY = secret.load_key() or os.getenv("ZVENOAI_API_KEY", "")
 ZVENOAI_BASE_URL = os.getenv("ZVENOAI_BASE_URL", "https://api.zveno.ai/v1")
 ZVENOAI_MODEL = os.getenv("ZVENOAI_MODEL", "deepseek/deepseek-chat-v3.1")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
-WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto")
+#: Где считать распознавание. По умолчанию — ПРОЦЕССОР: решение владельца
+#: 16.11.2026 («у меня нет тензорных ядер»). Видеокарта GTX 1070 Ti (Pascal)
+#: не умеет int8/dp4a, а CUDA-библиотек в сборке нет — попытка GPU всё равно
+#: заканчивалась откатом на CPU, только писала в журнал пугающий WARNING.
+#: Кому GPU действительно нужен — задайте WHISPER_DEVICE=cuda в своём .env.
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "auto")
 TTS_VOICE = os.getenv("TTS_VOICE", "ru-RU-SvetlanaNeural")
 # Имена переменных моста должны совпадать с окном (preview.gd читает KARA_BRIDGE_*);

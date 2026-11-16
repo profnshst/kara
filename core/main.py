@@ -718,6 +718,11 @@ class Kara:
         self._turn_timer = None
         #: Фоновая задача прогрева синтеза — держим ссылку, чтобы не потерялась.
         self._warmup_task = None
+        #: Фоновая задача прогрева распознавания (создание модели Whisper).
+        self._stt_warmup_task = None
+        #: Замок создания модели распознавания: прогрев и первый голосовой ход
+        #: могут прийти одновременно — второго экземпляра модели быть не должно.
+        self._stt_lock = threading.Lock()
         #: Видно ли окно Кары: его выставляет окно сообщением visibility
         #: (shown / hidden / minimized). None — окно ещё не отчиталось, тогда
         #: трей опирается на своё последнее известное состояние.
@@ -1357,6 +1362,10 @@ class Kara:
         # Прогрев синтеза — фоном: он поднимает сеанс связи и заранее рендерит
         # заполняющую реакцию («Секунду…»), но запуск Кары задерживать не должен.
         self._warmup_task = asyncio.create_task(self._warm_tts())
+        # Распознавание греем так же заранее: создание модели Whisper стоит
+        # секунды, и первый голосовой ход не должен за них платить (живой замер
+        # 16.11.2026: первый ход 12,19 с, дальше 1,5–1,7 с). Фоном, без ожидания.
+        self._stt_warmup_task = asyncio.create_task(self._warm_stt())
         await asyncio.sleep(0.3)
         if self._serve.done():
             error = self._serve.exception()
@@ -1385,6 +1394,23 @@ class Kara:
             await warmup()
         except Exception as e:  # noqa: BLE001 — прогрев не важнее работы Кары
             _log.debug("Прогрев синтеза не удался: %s", e.__class__.__name__)
+
+    async def _warm_stt(self) -> None:
+        """Прогрев распознавания: создаёт модель Whisper заранее, в фоне.
+
+        Модель создаётся и один раз «вхолостую» распознаёт тишину — без этого
+        первый голосовой ход платил за неё 12 секунд (живой замер 16.11.2026).
+        Запуск Кары прогрев не задерживает и никогда не бросает: без него Кара
+        просто дольше ответит на первую фразу, а падать из-за этого нельзя.
+        """
+        ensure = getattr(self, "ensure_stt", None)
+        if not callable(ensure):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, ensure)
+        except Exception as e:  # noqa: BLE001 — прогрев не важнее работы Кары
+            _log.debug("Прогрев распознавания не удался: %s", e.__class__.__name__)
 
     async def stop(self) -> None:
         """Закрывает мост: сервер websockets и все подключённые окна."""
@@ -1507,9 +1533,24 @@ class Kara:
                 pass
 
     def ensure_stt(self) -> Stt:
-        if self.stt is None:
+        """Создаёт модель распознавания один раз (потокобезопасно).
+
+        Прогрев при старте идёт в отдельном потоке, и первый голосовой ход может
+        прийти, пока он ещё не закончился: без замка получилось бы два экземпляра
+        модели — двойная память и двойное время загрузки.
+        """
+        if self.stt is not None:
+            return self.stt
+        lock = getattr(self, "_stt_lock", None)
+        if lock is None:
+            # Лёгкая заглушка в проверках: замка нет, создаём разово.
             _log.info("Загружаю Whisper (%s)…", WHISPER_MODEL)
             self.stt = Stt(WHISPER_MODEL, WHISPER_DEVICE, WHISPER_COMPUTE)
+            return self.stt
+        with lock:
+            if self.stt is None:
+                _log.info("Загружаю Whisper (%s)…", WHISPER_MODEL)
+                self.stt = Stt(WHISPER_MODEL, WHISPER_DEVICE, WHISPER_COMPUTE)
         return self.stt
 
     async def transcribe(self, path: str) -> str:

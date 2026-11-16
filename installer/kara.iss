@@ -263,7 +263,7 @@ begin
   Result[2] := 'ZVENOAI_BASE_URL=https://api.zveno.ai/v1';
   Result[3] := 'ZVENOAI_MODEL=deepseek/deepseek-v4.1-flash';
   Result[4] := 'WHISPER_MODEL=small';
-  Result[5] := 'WHISPER_DEVICE=auto';
+  Result[5] := 'WHISPER_DEVICE=cpu';
   Result[6] := 'WHISPER_COMPUTE=int8';
   Result[7] := 'TTS_VOICE=ru-RU-SvetlanaNeural';
   Result[8] := 'BRIDGE_HOST=127.0.0.1';

@@ -47,8 +47,10 @@ class UiaTestCase(_kara_testbase.KaraTestCase, unittest.TestCase):
         super().setUp()
         uia_tools.set_core(None)
         uia_tools.set_driver(None)
+        uia_tools.set_cursor(None)
         self.addCleanup(uia_tools.set_core, None)
         self.addCleanup(uia_tools.set_driver, None)
+        self.addCleanup(uia_tools.set_cursor, None)
 
     def core_with(self, mode="on"):
         core = SimpleNamespace(settings=dict(config_mod.DEFAULTS))
@@ -307,15 +309,18 @@ class UiFocusTests(UiaTestCase):
 class UiaWiringTests(UiaTestCase):
     def test_registered_tools(self):
         uia_tools.register_uia()
-        for name in ("ui_tree", "ui_wait", "ui_focus"):
-            self.assertIsNotNone(REGISTRY.get(name))
+        uia_tools.register_uia_actions()
+        for name in ("ui_tree", "ui_wait", "ui_focus", "ui_click", "ui_text", "ui_scroll"):
+            self.assertIsNotNone(REGISTRY.get(name), name)
 
     def test_registration_is_idempotent(self):
         uia_tools.register_uia()
+        uia_tools.register_uia_actions()
         uia_tools.register_uia()
+        uia_tools.register_uia_actions()
         self.assertEqual(
             [name for name in REGISTRY.names() if name.startswith("ui_")],
-            ["ui_focus", "ui_tree", "ui_wait"],
+            ["ui_click", "ui_focus", "ui_scroll", "ui_text", "ui_tree", "ui_wait"],
         )
 
     def test_not_delegated_and_in_registry_schemas(self):
@@ -345,6 +350,241 @@ class UiaWiringTests(UiaTestCase):
         )
         self.assertIn("uia_tools.set_core(self)", source)
         self.assertIn("uia_tools.register_uia()", source)
+
+
+class FakeCursor:
+    """Двойник курсора: настоящая мышь в тестах не двигается."""
+
+    def __init__(self):
+        self.calls = []
+        self.moves = []
+        self.clicks = []
+        self.scrolls = []
+
+    def move(self, x, y):
+        self.calls.append(("move", x, y))
+        self.moves.append((x, y))
+
+    def click(self, button="left"):
+        self.calls.append(("click", button))
+        self.clicks.append(button)
+
+    def scroll(self, steps):
+        self.calls.append(("scroll", steps))
+        self.scrolls.append(steps)
+
+
+class UiaActionTests(UiaTestCase):
+    """Действия в окне: ui_click, ui_text, ui_scroll (task-88)."""
+
+    def setUp(self):
+        super().setUp()
+        self.root, self.dialog, self.edit, self.button = make_tree()
+        self.drv = uia_tree.FakeDriver(
+            windows=[("Блокнот — report.txt", self.root)], active=self.root
+        )
+        uia_tools.set_driver(self.drv)
+        self.cursor = FakeCursor()
+        uia_tools.set_cursor(self.cursor)
+        self.core_with("on")
+        self.ctx = make_ctx()
+
+    # --- ui_click --------------------------------------------------------
+
+    def test_click_by_name_uses_invoke_and_no_mouse(self):
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        self.assertIn("Нажала «Сохранить»", answer)
+        self.assertIn("паттерном Invoke", answer)
+        self.assertEqual(self.cursor.calls, [], "курсор трогать нельзя, если паттерн сработал")
+        self.assertEqual(self.drv.invoked, [("Invoke", "Сохранить")])
+
+    def test_click_reports_window_change(self):
+        def add_child(_control):
+            self.root.children.append(uia_tree.FakeNode("Text", "Готово"))
+
+        self.drv.on_invoke = add_child
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        self.assertIn("Окно отреагировало", answer)
+
+    def test_click_reports_no_visible_change(self):
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        self.assertIn("видимых изменений", answer)
+        self.assertIn("look_screen", answer)
+
+    def test_click_falls_back_to_cursor_center(self):
+        self.button.invoke_via = ""  # ни одного UIA-паттерна нет
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        # Кнопка (10, 40, 90, 64): центр (50, 52) в экранных координатах.
+        self.assertEqual(self.cursor.moves, [(50, 52)])
+        self.assertEqual(self.cursor.clicks, ["left"])
+        self.assertIn("курсором в (50, 52)", answer)
+
+    def test_cursor_fallback_can_double_click(self):
+        self.button.invoke_via = ""
+        uia_tools.ui_click({"name": "Сохранить", "double": True}, self.ctx)
+        self.assertEqual(self.cursor.clicks, ["left", "left"])
+
+    def test_no_element_lists_similar_and_does_not_click(self):
+        answer = uia_tools.ui_click({"name": "Сохранити"}, self.ctx)
+        self.assertIn("не нашла", answer)
+        self.assertIn("нажатия не было", answer)
+        self.assertIn("Сохранить", answer, "похожее название должно быть в подсказке")
+        self.assertEqual(self.drv.invoked, [])
+        self.assertEqual(self.cursor.calls, [])
+
+    def test_click_by_automation_id(self):
+        self.button.automation_id = "btnSave"
+        answer = uia_tools.ui_click({"automation_id": "btnSave"}, self.ctx)
+        self.assertIn("Нажала «Сохранить»", answer)
+
+    def test_click_by_role_only(self):
+        answer = uia_tools.ui_click({"role": "Edit", "window": "Блокнот"}, self.ctx)
+        self.assertIn("«Имя файла»", answer)
+
+    def test_click_needs_a_target(self):
+        answer = uia_tools.ui_click({}, self.ctx)
+        self.assertIn("что нажимать", answer)
+        self.assertEqual(self.drv.invoked, [])
+
+    def test_click_unknown_window_is_honest(self):
+        answer = uia_tools.ui_click({"name": "Сохранить", "window": "Калькулятор"}, self.ctx)
+        self.assertIn("не нашла", answer)
+        self.assertIn("Блокнот", answer, "показать открытые окна")
+
+    def test_click_without_coordinates_is_honest(self):
+        self.button.invoke_via = ""
+        self.button.rect = None
+        self.drv.props = lambda control: {
+            "type": getattr(control, "type", ""),
+            "name": getattr(control, "name", ""),
+            "rect": None,
+            "automation_id": "",
+        }
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        self.assertIn("координат у элемента нет", answer)
+        self.assertEqual(self.cursor.calls, [])
+
+    # --- ui_text ---------------------------------------------------------
+
+    def test_text_reads_window(self):
+        self.root.text = "Заказ 123 готов к выдаче"
+        answer = uia_tools.ui_text({"window": "Блокнот"}, self.ctx)
+        self.assertIn("Заказ 123 готов к выдаче", answer)
+
+    def test_text_of_element_by_name(self):
+        self.edit.text = "имя файла"
+        answer = uia_tools.ui_text({"window": "Блокнот", "name": "Имя файла"}, self.ctx)
+        self.assertIn("имя файла", answer)
+
+    def test_text_is_cut_with_honest_note(self):
+        self.root.text = "я" * 3000
+        answer = uia_tools.ui_text({"window": "Блокнот"}, self.ctx)
+        self.assertIn("текст окна обрезан", answer)
+        self.assertLessEqual(len(answer), uia_tools.TEXT_MAX_CHARS + 100)
+
+    def test_text_limit_respects_hard_ceiling(self):
+        self.assertEqual(uia_tools.text_limit(None), 2000)
+        self.assertEqual(uia_tools.text_limit(500), 500)
+        self.assertEqual(uia_tools.text_limit(10 ** 9), 2000)
+
+    def test_text_empty_is_honest(self):
+        self.root.text = "   "
+        self.root.name = ""
+        answer = uia_tools.ui_text({"window": "Блокнот"}, self.ctx)
+        self.assertIn("текста не видно", answer)
+        self.assertIn("look_screen", answer)
+
+    def test_text_error_is_honest(self):
+        self.drv.text_error = True
+        answer = uia_tools.ui_text({"window": "Блокнот"}, self.ctx)
+        self.assertIn("прочитать не вышло", answer)
+
+    # --- ui_scroll -------------------------------------------------------
+
+    def test_scroll_uses_pattern(self):
+        answer = uia_tools.ui_scroll({"window": "Блокнот", "direction": "down"}, self.ctx)
+        self.assertIn("Прокрутила окно", answer)
+        self.assertEqual(self.drv.scrolled, [(1, 0)])
+        self.assertEqual(self.cursor.scrolls, [], "колесо не нужно, если есть паттерн")
+
+    def test_scroll_falls_back_to_wheel(self):
+        self.root.no_scroll = True
+        answer = uia_tools.ui_scroll({"window": "Блокнот", "direction": "down",
+                                      "pages": 2}, self.ctx)
+        self.assertIn("колесом", answer)
+        self.assertEqual(self.cursor.scrolls, [-240])
+
+    def test_scroll_up_uses_positive_wheel(self):
+        self.root.no_scroll = True
+        uia_tools.ui_scroll({"window": "Блокнот", "direction": "up"}, self.ctx)
+        self.assertEqual(self.cursor.scrolls, [120])
+
+    def test_scroll_sideways_without_pattern_is_honest(self):
+        self.root.no_scroll = True
+        answer = uia_tools.ui_scroll({"window": "Блокнот", "direction": "left"}, self.ctx)
+        self.assertIn("влево/вправо", answer)
+        self.assertEqual(self.cursor.scrolls, [])
+
+    def test_scroll_bad_direction(self):
+        answer = uia_tools.ui_scroll({"direction": "вбок"}, self.ctx)
+        self.assertIn("direction", answer)
+
+    # --- галочка и «стоп» ------------------------------------------------
+
+    def test_actions_refuse_when_mode_is_off(self):
+        self.core_with("off")
+        for handler, args in (
+            (uia_tools.ui_click, {"name": "Сохранить"}),
+            (uia_tools.ui_text, {"window": "Блокнот"}),
+            (uia_tools.ui_scroll, {"window": "Блокнот"}),
+        ):
+            with self.subTest(handler=handler.__name__):
+                answer = handler(args, self.ctx)
+                self.assertIn("выключено", answer)
+        self.assertEqual(self.drv.invoked, [])
+        self.assertEqual(self.drv.scrolled, [])
+        self.assertEqual(self.cursor.calls, [])
+
+    def test_actions_refuse_on_emergency_stop(self):
+        stopped = make_ctx(stopped=True)
+        answer = uia_tools.ui_click({"name": "Сохранить"}, stopped)
+        self.assertIn("стоп", answer.lower())
+        self.assertEqual(self.drv.invoked, [])
+        self.assertEqual(self.cursor.calls, [])
+
+
+class UiaActionsWiringTests(UiaTestCase):
+    def test_tools_are_registered(self):
+        uia_tools.register_uia()
+        uia_tools.register_uia_actions()
+        names = {spec["function"]["name"] for spec in REGISTRY.schemas()}
+        for name in ("ui_click", "ui_text", "ui_scroll"):
+            self.assertIn(name, names, "инструмент не попал в список для модели")
+        for name in ("ui_click", "ui_text", "ui_scroll"):
+            spec = REGISTRY.get(name)
+            self.assertEqual(spec.mode, MODE_READ)
+            self.assertEqual(spec.category, "windows")
+
+    def test_registration_is_idempotent(self):
+        uia_tools.register_uia()
+        uia_tools.register_uia_actions()
+        before = len(REGISTRY.schemas())
+        uia_tools.register_uia()
+        uia_tools.register_uia_actions()
+        self.assertEqual(len(REGISTRY.schemas()), before)
+
+    def test_prompt_teaches_uia_path(self):
+        prompt = llm_mod.SYSTEM_PROMPT.lower()
+        self.assertIn("ui_click", prompt)
+        self.assertIn("ui_text", prompt)
+        self.assertIn("cdp", prompt)
+        self.assertIn("не проси перезапускать", prompt)
+        self.assertIn('units="image"', prompt)
+
+    def test_registry_schemas_reach_the_model(self):
+        llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        names = {item["function"]["name"] for item in llm._tool_schemas()}
+        self.assertIn("ui_click", names)
 
 
 if __name__ == "__main__":

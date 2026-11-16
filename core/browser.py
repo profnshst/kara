@@ -126,6 +126,55 @@ class BrowserError(RuntimeError):
     """Понятная ошибка работы с Edge/CDP."""
 
 
+class BrowserGone(BrowserError):
+    """Соединение с CDP порвано: сессию надо поднимать заново.
+
+    Отдельный класс нужен вызывающему (core/main.py), чтобы отличить «связь
+    умерла» от «CDP ответил отказом»: в первом случае помогает переподключение
+    и повтор операции, во втором — нет. Живая жалоба владельца 16.11.2026:
+    «no close frame received or sent» повторялось 15 раз, потому что мёртвая
+    сессия отдавалась из кеша и все ошибки выглядели одинаково.
+    """
+
+
+#: Признаки порванного соединения. websockets описывает обрыв по-разному в
+#: зависимости от версии и причины: «no close frame received or sent»,
+#: «keepalive ping timeout», ConnectionClosed (в имени класса), код 1011.
+DEAD_CONNECTION_MARKERS = (
+    "no close frame",
+    "keepalive ping timeout",
+    "connectionclosed",
+    "connection closed",
+    "connection is closed",
+    "socket is already closed",
+    "1011",
+    "соединение закрыто",
+    "соединение оборвано",
+)
+
+
+def _dead_text(error) -> bool:
+    """Похоже ли исключение на порванное соединение (имя класса + текст)."""
+    text = ("%s %s" % (type(error).__name__, error)).lower()
+    return any(marker in text for marker in DEAD_CONNECTION_MARKERS)
+
+
+def _ws_closed(websocket) -> bool:
+    """Закрыт ли WebSocket. Работает и с настоящим, и с двойником в тестах."""
+    if websocket is None:
+        return True
+    state = getattr(websocket, "state", None)
+    if state is not None:
+        name = getattr(state, "name", None) or str(state)
+        if str(name).upper() != "OPEN":
+            return True
+    if getattr(websocket, "close_code", None) is not None:
+        return True
+    if getattr(websocket, "closed", False):
+        return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Поиск и состояние Edge
 # ---------------------------------------------------------------------------
@@ -295,7 +344,12 @@ def headless_data_dir() -> str:
 
 
 def _launch_args(path: str, port: int, data_dir: str, profile: str, visible: bool) -> list:
-    """Командная строка запуска Edge. Видимость — единственное отличие."""
+    """Командная строка запуска Edge. Видимость — единственное отличие.
+
+    `--remote-allow-origins=*` нужен с Chrome/Edge 111+: без него WebSocket CDP
+    отбивает соединение (владелец, Edge 157). Профиль Кары (`edge-profile`) при
+    этом НЕ пересоздаётся: входы владельца в нём сохраняются между запусками.
+    """
     args = [
         path,
         "--remote-debugging-port=%d" % int(port),
@@ -303,6 +357,7 @@ def _launch_args(path: str, port: int, data_dir: str, profile: str, visible: boo
         "--profile-directory=%s" % (profile or "Default"),
         "--no-first-run",
         "--no-default-browser-check",
+        "--remote-allow-origins=*",
     ]
     if not visible:
         args.append("--headless=new")
@@ -718,10 +773,17 @@ class Browser:
         * ``restart=True`` — закрываем работающий Edge и запускаем свой
           (согласие пользователя спрашивает вызывающий).
 
-        Повторный вызов на работающем экземпляре ничего не делает.
+        Повторный вызов на работающем экземпляре ничего не делает. Но если
+        сохранённый канал УЖЕ закрыт (Edge закрыли, вкладку закрыли, Edge
+        перезапустился, сон/пробуждение) — сессия поднимается заново, а не
+        отдаётся мёртвой: именно из-за этого Кара «не могла открыть браузер»
+        до перезапуска приложения (16.11.2026).
         """
         if self._ws is not None:
-            return
+            if not _ws_closed(self._ws):
+                return
+            _log.info("Сохранённый CDP-канал закрыт — поднимаю сессию заново")
+            self._reset()
         path = edge_path()
         if not path:
             raise BrowserError("Microsoft Edge не найден (msedge.exe)")
@@ -1316,11 +1378,53 @@ class Browser:
 
     # --- CDP ----------------------------------------------------------------
 
+    #: Сколько ждём ответ на проверку живости: это проба, а не команда.
+    ALIVE_TIMEOUT = 1.5
+
+    def alive(self, timeout: float = None, probe: bool = True) -> bool:
+        """Живо ли соединение с CDP (дешёвая проверка перед использованием кеша).
+
+        Закрытый сокет виден сразу. Иначе — короткий ``Target.getTargets``:
+        ошибка уровня протокола (CDP ответил отказом) значит, что связь ЕСТЬ;
+        разрыв и таймаут — что её нет. После разрыва сессия помечается мёртвой.
+        """
+        if _ws_closed(self._ws):
+            # Закрытый сокет — уже не сессия: убираем, чтобы её не переиспользовали.
+            self._mark_gone()
+            return False
+        if not probe:
+            return True
+        try:
+            limit = min(self.timeout, self.ALIVE_TIMEOUT if timeout is None else float(timeout))
+        except (TypeError, ValueError):
+            limit = self.ALIVE_TIMEOUT
+        try:
+            self._call("Target.getTargets", timeout=limit)
+            return True
+        except BrowserGone:
+            _log.info("Проверка живости CDP: соединение порвано")
+            self._mark_gone()
+            return False
+        except BrowserError:
+            # Ответил ошибкой — значит, канал живой: переподключаться незачем.
+            return True
+
+    def _mark_gone(self) -> None:
+        """Помечает сессию мёртвой: остатки не должны переиспользоваться."""
+        self._ws = None
+        self._session_id = None
+        self._target_id = None
+        self._enabled.clear()
+
     def _call(self, method: str, params: dict = None, session_id: str = None, timeout: float = None) -> dict:
-        """Одна CDP-команда с таймаутом; события по пути игнорируются."""
+        """Одна CDP-команда с таймаутом; события по пути игнорируются.
+
+        Разрыв связи поднимается как ``BrowserGone`` (отдельно от ошибок
+        протокола): вызывающий по нему решает, переподключаться ли.
+        """
         websocket = self._ws
         if websocket is None:
-            raise BrowserError("Edge не запущен: сначала start()")
+            raise BrowserGone("CDP: соединение с Edge не открыто — нужен start()")
         limit = self.timeout if timeout is None else timeout
         self._next_id += 1
         message_id = self._next_id
@@ -1330,20 +1434,33 @@ class Browser:
         try:
             websocket.send(json.dumps(payload))
         except Exception as e:
-            raise BrowserError("CDP: не удалось отправить %s: %s" % (method, _short(e)))
+            self._mark_gone()
+            text = "CDP: не удалось отправить %s: %s" % (method, _short(e))
+            if _dead_text(e) or _ws_closed(websocket):
+                raise BrowserGone(text) from e
+            raise BrowserError(text) from e
         deadline = time.monotonic() + limit
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise BrowserError("CDP не ответил на %s за %.1f с" % (method, limit))
+                # Молчание дольше таймаута — сессию доверять нельзя: пусть
+                # вызывающий переподключится и повторит операцию один раз.
+                self._mark_gone()
+                raise BrowserGone("CDP не ответил на %s за %.1f с" % (method, limit))
             try:
                 raw = websocket.recv(timeout=remaining)
             except TimeoutError:
-                raise BrowserError("CDP не ответил на %s за %.1f с" % (method, limit))
+                self._mark_gone()
+                raise BrowserGone("CDP не ответил на %s за %.1f с" % (method, limit)) from None
             except Exception as e:
-                raise BrowserError("CDP: соединение оборвано на %s: %s" % (method, _short(e)))
+                self._mark_gone()
+                text = "CDP: соединение оборвано на %s: %s" % (method, _short(e))
+                if _dead_text(e) or _ws_closed(websocket):
+                    raise BrowserGone(text) from e
+                raise BrowserError(text) from e
             if raw is None:
-                raise BrowserError("CDP: соединение закрыто на %s" % method)
+                self._mark_gone()
+                raise BrowserGone("CDP: соединение закрыто на %s" % method)
             try:
                 data = json.loads(raw)
             except ValueError:
@@ -1437,7 +1554,7 @@ class Browser:
     def _ensure_session(self) -> str:
         """Наша вкладка: существующая или новая. Возвращает sessionId."""
         if self._ws is None:
-            raise BrowserError("Edge не запущен: сначала start()")
+            raise BrowserGone("CDP: соединение с Edge не открыто — нужен start()")
         alive = {page.get("targetId") for page in self._pages()}
         target_id = self._target_id if self._target_id in alive else None
         if target_id is None:
@@ -1519,3 +1636,4 @@ class Browser:
         self._enabled.clear()
         self._started_by_us = False
         self._proc = None
+        self._data_dir = None

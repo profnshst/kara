@@ -153,6 +153,7 @@ FIELD_NAMES = {
     "confirm_sound": "Звук при запросе разрешения",
     "cursor_mode": "Управление курсором",
     "uia_mode": "Чтение интерфейсов окон",
+    "browser_attach_user_edge": "Работать в Edge владельца (с перезапуском)",
 }
 
 
@@ -269,9 +270,14 @@ DEFAULTS = {
     # у модели переключателя нет. Поэтапное внедрение — по умолчанию «off»,
     # и только после включения владельцем клики идут без пошаговых вопросов.
     "cursor_mode": "off",
-    # Чтение интерфейсов окон (ui_tree/ui_wait/ui_focus). Включает ТОЛЬКО
-    # пользователь: поэтапное внедрение, по умолчанию «off».
+    # Чтение интерфейсов окон (ui_tree/ui_wait/ui_focus) и действия в них
+    # (ui_click/ui_text/ui_scroll). Включает ТОЛЬКО пользователь: поэтапное
+    # внедрение, по умолчанию «off».
     "uia_mode": "off",
+    # Явная опция «работать в Edge владельца, перезапустив его»: по умолчанию
+    # «off», потому что Edge 136+ блокирует отладку на основном профиле и
+    # перезапуск ничего не даёт. Обычный путь — своё окно Кары с её профилем.
+    "browser_attach_user_edge": "off",
 }
 
 
@@ -339,7 +345,7 @@ def apply_settings(patch, base=None):
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]
             else:
                 s[field] = v
-        elif field in ("cursor_mode", "uia_mode"):
+        elif field in ("cursor_mode", "uia_mode", "browser_attach_user_edge"):
             v = str(raw).strip().lower() if isinstance(raw, str) else ""
             if v in ("off", "on"):
                 s[field] = v

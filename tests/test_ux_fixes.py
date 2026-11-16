@@ -322,9 +322,39 @@ class BrowserSessionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             self.assertTrue(hasattr(kara, field), "нет поля %s после __init__" % field)
         self.assertIsNone(kara._browser_restart_ok, "разрешение ещё не спрашивали")
 
-    def test_restart_declined_falls_back_to_own_window(self):
-        """Edge занят, перезапуск не разрешён — работаем в своём окне, а не падаем."""
+    def test_own_window_is_raised_without_asking(self):
+        """Edge занят, CDP недоступен — сразу своё окно, без вопроса (task-88)."""
         kara = self.make_kara()
+        tries = []
+        asked = []
+
+        class Browser:
+            def __init__(self, **kw):
+                pass
+
+            def start(self, restart=False):
+                tries.append(restart)
+                if not restart and len(tries) == 1:
+                    raise BrowserSessionTests.FakeBrowserError(
+                        "Edge уже запущен, но его CDP-порт недоступен. Нужен перезапуск (restart=True)"
+                    )
+
+        kara._browser_classes = lambda: (Browser, self.FakeBrowserError)
+        kara.request_confirm = (
+            lambda text, kind="action", timeout=None: asked.append(kind) or False
+        )
+        kara._note_to_gui = lambda text: None
+
+        browser, err = kara._browser_session()
+        self.assertIsNotNone(browser, err)
+        self.assertEqual(asked, [], "вопрос про перезапуск задавать не нужно")
+        self.assertEqual(tries, [False, False], "его Edge не перезапускаем — поднимаем своё окно")
+        self.assertIsNone(kara._browser_restart_ok, "не спрашивали — ответ не выдумываем")
+
+    def test_restart_declined_falls_back_to_own_window(self):
+        """Явная опция включена, человек отказал — работаем в своём окне, а не падаем."""
+        kara = self.make_kara()
+        kara.settings["browser_attach_user_edge"] = "on"
         tries = []
 
         class Browser:
@@ -333,7 +363,7 @@ class BrowserSessionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
             def start(self, restart=False):
                 tries.append(restart)
-                if not restart:
+                if not restart and len(tries) == 1:
                     raise BrowserSessionTests.FakeBrowserError(
                         "Edge уже запущен, но его CDP-порт недоступен. Нужен перезапуск (restart=True)"
                     )
@@ -343,13 +373,14 @@ class BrowserSessionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara._note_to_gui = lambda text: None
 
         browser, err = kara._browser_session()
-        self.assertIsNone(browser)
-        self.assertIn("отдельное окно", err, err)
+        self.assertIsNotNone(browser, err)
         self.assertIs(kara._browser_restart_ok, False, "ответ пользователя не запомнен")
-        self.assertIn(False, tries, "попытка запуска была")
+        self.assertEqual(tries, [False, False], "перезапуск не делаем, поднимаем своё окно")
 
     def test_restart_asked_only_once_per_session(self):
+        """Опция включена: про перезапуск спрашивают один раз за сессию."""
         kara = self.make_kara()
+        kara.settings["browser_attach_user_edge"] = "on"
         asks = []
 
         class Browser:
@@ -367,7 +398,7 @@ class BrowserSessionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         browser, err = kara._browser_session()
         self.assertIsNotNone(browser, err)
         self.assertEqual(asks, ["browser_restart"])
-        # Второй вызов: браузер уже поднят — вопроса быть не должно.
+        # Второй вызов: ответ уже помнится — вопроса быть не должно.
         kara._browser = None
         kara._browser_session()
         self.assertEqual(asks, ["browser_restart"], "перезапуск спрашивается один раз за сессию")

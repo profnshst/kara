@@ -698,7 +698,15 @@ class Kara:
         #: Разрешение на перезапуск Edge: None — ещё не спрашивали, True/False — ответ.
         #: (Забытая инициализация этой переменной роняла инструмент browser с
         #: AttributeError ещё до действия — так и случилось в 1.3.2/1.3.3.)
+        #: При переподключении НЕ сбрасывается: это ответ человека, а не состояние связи.
         self._browser_restart_ok = None
+        #: Об обрыве CDP уже сообщено: одна запись в журнал проблем на серию,
+        #: а не строка на каждый вызов (жалоба владельца 16.11.2026).
+        self._browser_problem_noted = False
+        #: True, когда работаем в своём окне Edge (профиль Кары), а не в окне владельца.
+        self._browser_fell_back = False
+        #: Про своё окно уже сказали в окно Кары — второй раз не повторяем.
+        self._browser_fallback_told = False
         #: True, пока идёт ход, начатый просьбой пользователя (голос/текст/буфер).
         self._user_asked = False
         #: Предупредили ли, что говорим запасным голосом Windows.
@@ -732,12 +740,14 @@ class Kara:
 
             voice_tools.set_core(self)
             voice_tools.register_voice()
-            # Чтение интерфейсов окон (ui_tree/ui_wait/ui_focus): ядро отдаёт
-            # настройку uia_mode, драйвер UIA инструменты создают лениво.
+            # Чтение и действия в интерфейсах окон (ui_tree/ui_wait/ui_focus и
+            # ui_click/ui_text/ui_scroll): ядро отдаёт настройку uia_mode, драйверы
+            # UIA и курсора инструменты создают лениво.
             from .tools import uia as uia_tools
 
             uia_tools.set_core(self)
             uia_tools.register_uia()
+            uia_tools.register_uia_actions()
             # Душа: инструмент `soul` (add/read/replace) — обработчик у ядра.
             soul.register_soul(self.soul_tool)
         except Exception as e:  # noqa: BLE001 — без реестра Кара всё равно работает
@@ -3543,10 +3553,25 @@ class Kara:
             return "Записала в %s (лист «%s»); для отката рядом: %s" % (target, sheet, backup.name)
         return "Записала в %s (лист «%s»)" % (target, sheet)
 
-    def _browser_session(self):
-        """Поднимает браузер по требованию. Возвращает (browser, текст_ошибки)."""
-        if self._browser is not None:
-            return self._browser, ""
+    def _browser_session(self, reconnect: bool = False):
+        """Поднимает браузер по требованию. Возвращает (browser, текст_ошибки).
+
+        Кеш больше НЕ отдаётся вслепую: когда Edge закрыли, вкладку закрыли или
+        Edge перезапустился, соединение CDP мертво, и раньше Кара билась в него
+        на каждом вызове до перезапуска приложения (живая жалоба 16.11.2026,
+        «no close frame received or sent» 15 раз в журнале проблем). Теперь
+        мёртвая сессия тихо закрывается и поднимается заново; при
+        ``reconnect=True`` сессия пересоздаётся безусловно (повтор после обрыва).
+        """
+        cached = self._browser
+        if cached is not None:
+            if reconnect or not self._browser_alive(cached):
+                if not reconnect:
+                    self._note_browser_gone()
+                    _log.info("Кеш браузера мёртв — поднимаю сессию заново")
+                self._drop_browser(cached)
+            else:
+                return cached, ""
         try:
             Browser, BrowserError = self._browser_classes()
         except Exception:
@@ -3557,44 +3582,166 @@ class Kara:
         except BrowserError as e:
             if "restart" not in str(e).lower():
                 return None, "Браузер недоступен: %s" % e
-            # Владелец разрешил работать в своём профиле и перезапускать Edge.
-            # Спрашиваем один раз за сессию и запоминаем ответ, чтобы не дёргать
-            # его на каждой странице.
-            if self._browser_restart_ok is None:
-                self._browser_restart_ok = self.request_confirm(
-                    "Чтобы работать в ваших вкладках и с вашими входами, нужно перезапустить Edge "
-                    "(текущие окна закроются и восстановятся). Перезапустить?",
-                    "browser_restart",
-                )
-            if not self._browser_restart_ok:
-                # Запасной путь: свой экземпляр Edge с профилем Кары. Ваши входы
-                # там не появятся, зато браузер работает и ничего не закрывает.
-                isolated = str(paths.resolve("edge-profile"))
-                os.environ["KARA_EDGE_USER_DATA_DIR"] = isolated
-                _log.info("Перезапуск Edge не разрешён — поднимаю отдельное окно с профилем Кары")
-                browser = Browser(profile="Default", visible=True)
-                try:
-                    browser.start()
-                except BrowserError as e2:
-                    return None, (
-                        "Перезапуск Edge не разрешён, и отдельное окно не поднялось (%s). "
-                        "Можно прочитать страницу по ссылке: скажите адрес." % e2
-                    )
-                self._browser = browser
-                self._note_to_gui("Работаю в отдельном окне Edge (без ваших входов)")
-                return browser, ""
-            try:
-                browser.start(restart=True)
-            except BrowserError as e2:
-                return None, "Не удалось запустить Edge: %s" % e2
+            # Его Edge запущен, но отладочного порта нет. С 1.12.1 (решение
+            # владельца 16.11.2026) перезапуск его браузера не предлагаем: Edge
+            # 136+ блокирует remote-debugging на основном профиле, и перезапуск
+            # ничего не даст. Сразу поднимаем СВОЁ окно с профилем Кары — там
+            # живут его входы (профиль сохраняется, мы его не пересоздаём).
+            if self._attach_user_edge_wanted():
+                return self._rise_user_edge(Browser, BrowserError)
+            return self._rise_own_window(Browser, BrowserError)
         self._browser = browser
+        self._browser_fell_back = False
         return browser, ""
 
+    def _attach_user_edge_wanted(self) -> bool:
+        """Включал ли владелец явную опцию «работать в его Edge через отладку».
+
+        По умолчанию выключена: вопрос о перезапуске его браузера раздражал и был
+        бесполезен. Опция остаётся на случай, если он сам запустит Edge с портом.
+        """
+        settings = getattr(self, "settings", None)
+        value = ""
+        if isinstance(settings, dict):
+            value = str(settings.get("browser_attach_user_edge", "") or "")
+        if not value:
+            value = str(os.environ.get("KARA_BROWSER_ATTACH_USER_EDGE") or "")
+        return value.strip().lower() in ("on", "1", "true", "да", "вкл")
+
+    def _rise_user_edge(self, Browser, BrowserError):
+        """Явная опция: перезапустить Edge владельца и работать в его профиле."""
+        if self._browser_restart_ok is None:
+            self._browser_restart_ok = self.request_confirm(
+                "Чтобы работать в ваших вкладках и с вашими входами, нужно перезапустить Edge "
+                "(текущие окна закроются и восстановятся). Перезапустить?",
+                "browser_restart",
+            )
+        if not self._browser_restart_ok:
+            return self._rise_own_window(Browser, BrowserError)
+        browser = Browser(profile="Default", visible=True)
+        try:
+            browser.start(restart=True)
+        except BrowserError as e:
+            return None, "Не удалось запустить Edge: %s" % e
+        self._browser = browser
+        self._browser_fell_back = False
+        return browser, ""
+
+    def _rise_own_window(self, Browser, BrowserError):
+        """Своё окно Edge с профилем Кары (в нём — его входы в сайты).
+
+        Профиль `edge-profile` НЕ пересоздаём и не чистим: это входы владельца.
+        """
+        isolated = str(paths.resolve("edge-profile"))
+        os.environ["KARA_EDGE_USER_DATA_DIR"] = isolated
+        _log.info("Поднимаю своё окно Edge (профиль Кары), вопрос про перезапуск не задаю")
+        browser = Browser(profile="Default", visible=True)
+        try:
+            browser.start()
+        except BrowserError as e:
+            return None, (
+                "Своё окно Edge поднять не удалось (%s). Можно прочитать страницу "
+                "по ссылке: скажите адрес." % e
+            )
+        self._browser = browser
+        self._browser_fell_back = True
+        if not getattr(self, "_browser_fallback_told", False):
+            # Одна заметка за сессию: владельцу важно знать, где он работает и куда
+            # входить. На каждый вызов — нельзя, это мусор в окне.
+            self._browser_fallback_told = True
+            self._note_to_gui(
+                "Работаю в своём окне Edge. Войдите здесь один раз в нужные сайты — "
+                "входы сохранятся."
+            )
+        return browser, ""
+
+    @staticmethod
+    def _browser_alive(browser) -> bool:
+        """Жива ли закешированная сессия браузера.
+
+        У двойников в тестах метода ``alive`` может не быть — тогда считаем
+        сессию живой (прежнее поведение), чтобы не ломать чужие проверки.
+        """
+        check = getattr(browser, "alive", None)
+        if check is None:
+            return True
+        try:
+            return bool(check())
+        except Exception as e:  # noqa: BLE001 — непонятная проверка = сессия не годится
+            _log.debug("Проверка живости браузера не удалась: %s", e.__class__.__name__)
+            return False
+
+    def _drop_browser(self, browser) -> None:
+        """Тихо закрывает сессию: мёртвое соединение не должно шуметь."""
+        self._browser = None
+        try:
+            browser.close()
+        except Exception as e:  # noqa: BLE001 — закрытие мёртвого соединения не повод падать
+            _log.debug("Закрытие мёртвой сессии браузера: %s", e.__class__.__name__)
+
+    def _note_browser_gone(self) -> None:
+        """Одна запись в журнал проблем на серию обрывов, а не на каждый вызов.
+
+        Живая жалоба 16.11.2026: одна и та же строка про «no close frame»
+        попадала в problems.md пятнадцать раз. Серия закрывается успешной
+        операцией — тогда следующий обрыв снова попадёт в журнал.
+        """
+        if getattr(self, "_browser_problem_noted", False):
+            return
+        self._browser_problem_noted = True
+        self.note_problem("Браузер: соединение с CDP оборвалось — переподключаюсь заново")
+
+    @staticmethod
+    def _browser_gone_class():
+        """Класс «соединение с CDP порвано» (загрузка ленивая: websockets тяжёл)."""
+        from . import browser as browser_mod
+
+        return getattr(browser_mod, "BrowserGone", browser_mod.BrowserError)
+
+    @staticmethod
+    def _browser_lost_text(detail: str = "") -> str:
+        """Честный текст, когда переподключиться не удалось (без «открыла»)."""
+        text = (
+            "Соединение с браузером потеряно, переподключиться не удалось. "
+            "Скажи человеку честно: страница не открыта — пусть проверит, запущен ли Edge."
+        )
+        if detail:
+            text += " (%s)" % detail
+        return text
+
     def _tool_browser(self, args: dict) -> str:
+        """Инструмент browser. При обрыве CDP — одно переподключение и один повтор.
+
+        Больше одной попытки не делаем: если связь не поднялась, честно говорим
+        модели, что не вышло, — вместо вранья «открыла» и вместо бесконечных
+        повторов в мёртвый сокет.
+        """
         action = str(args.get("action") or "").strip().lower()
         browser, err = self._browser_session()
         if browser is None:
             return err
+        gone = self._browser_gone_class()
+        try:
+            answer = self._browser_action(browser, action, args)
+        except gone as e:
+            _log.info("CDP оборвался на действии «%s» — переподключаюсь", action)
+            self._note_browser_gone()
+            browser, err = self._browser_session(reconnect=True)
+            if browser is None:
+                return self._browser_lost_text(err)
+            try:
+                answer = self._browser_action(browser, action, args)
+            except gone as e2:
+                _log.warning("Повтор после переподключения не удался: %s", e2.__class__.__name__)
+                self._drop_browser(browser)
+                return self._browser_lost_text(str(e2))
+        # Операция прошла — серия обрывов закрыта: следующий обрыв снова попадёт
+        # в журнал проблем.
+        self._browser_problem_noted = False
+        return answer
+
+    def _browser_action(self, browser, action: str, args: dict) -> str:
+        """Одно действие браузера (тело инструмента browser)."""
         if action == "open":
             url = str(args.get("url") or "").strip()
             if not url:

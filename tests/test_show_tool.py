@@ -252,9 +252,14 @@ class PromptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
     def test_prompt_keeps_character_and_brevity(self):
         self.assertIn("Ты — Кара", self.prompt)
-        self.assertIn("женском роде", self.prompt)
-        self.assertIn("Коротко и по существу", self.prompt)
         self.assertIn("Ты не выходишь из роли Кары", self.prompt)
+        # С task-86 характер живёт в душе (core/soul.py) и подставляется блоком
+        # «Кто я (моя душа)». Без души там короткая запасная строка — и в ней
+        # по-прежнему есть женский род и краткость.
+        full = self.llm._system_prompt()
+        self.assertIn("## Кто я (моя душа)", full)
+        self.assertIn("Я — Кара, голосовой ассистент", full)
+        self.assertIn("женском роде", full)
 
     def test_system_prompt_keeps_rules_and_adds_time(self):
         full = self.llm._system_prompt()

@@ -145,5 +145,155 @@ class ToolImagesFlowTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn('self.tool_images = []', src)
 
 
+class LookScreenGeometryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Ответ модели должен содержать числа для пересчёта координат (task-85)."""
+
+    def shot(self, **kw):
+        return vision.Snapshot(
+            "aGVsbG8=",
+            kw.get("title", vision.SCREEN_TITLE),
+            kw.get("width", 1280),
+            kw.get("height", 720),
+            kw.get("size", 12345),
+            origin=kw.get("origin", (0, 0)),
+            screen_width=kw.get("screen_width", 2560),
+            screen_height=kw.get("screen_height", 1440),
+        )
+
+    def test_full_screen_report_has_numbers(self):
+        kara = make_kara()
+        with mock.patch.object(main_mod, "capture", create=True, return_value=self.shot()):
+            answer = kara.look_screen_tool({})
+        self.assertIn("экран 2560×1440", answer)
+        self.assertIn("картинка 1280×720", answer)
+        self.assertIn("коэффициент 2.00", answer)
+        self.assertIn("область от (0, 0)", answer)
+        self.assertIn('units="image"', answer)
+
+    def test_window_report_has_origin(self):
+        kara = make_kara()
+        shot = self.shot(title="Блокнот", width=800, height=600,
+                         origin=(100, 50), screen_width=800, screen_height=600)
+        with mock.patch.object(main_mod, "capture", create=True, return_value=shot):
+            answer = kara.look_screen_tool({})
+        self.assertIn("область «Блокнот» 800×600", answer)
+        self.assertIn("коэффициент 1.00", answer)
+        self.assertIn("область от (100, 50)", answer)
+
+    def test_region_is_passed_to_capture_region(self):
+        kara = make_kara()
+        fragment = self.shot(title=vision.FRAGMENT_TITLE, width=300, height=80,
+                             origin=(1000, 700), screen_width=300, screen_height=80)
+        region = {"x": 1000, "y": 700, "w": 300, "h": 80}
+        with mock.patch.object(main_mod, "capture_region", create=True,
+                               return_value=fragment) as grab, \
+                mock.patch.object(main_mod, "capture", create=True) as full:
+            answer = kara.look_screen_tool({"region": region, "why": "мелкий текст"})
+        grab.assert_called_once()
+        self.assertEqual(grab.call_args[0][0], region)
+        full.assert_not_called()
+        self.assertIn("фрагмент", answer)
+        self.assertIn("область от (1000, 700)", answer)
+
+    def test_region_failure_is_honest(self):
+        kara = make_kara()
+        with mock.patch.object(main_mod, "capture_region", create=True,
+                               side_effect=vision.RegionError("слишком маленькая область")):
+            answer = kara.look_screen_tool({"region": {"x": 0, "y": 0, "w": 2, "h": 2}})
+        self.assertIn("Не вижу", answer)
+        self.assertNotIn("Снимок сделан", answer)
+        self.assertEqual(kara.llm.tool_images, [])
+
+    def test_upscaled_fragment_report_mentions_zoom(self):
+        kara = make_kara()
+        fragment = self.shot(title=vision.FRAGMENT_TITLE, width=600, height=160,
+                             origin=(1000, 700), screen_width=300, screen_height=80)
+        with mock.patch.object(main_mod, "capture_region", create=True, return_value=fragment):
+            answer = kara.look_screen_tool({"region": {"x": 1000, "y": 700, "w": 300, "h": 80}})
+        self.assertIn("увеличена ×2", answer)
+        self.assertIn("коэффициент 0.50", answer)
+
+    def test_tiny_fragment_suggests_more_zoom(self):
+        kara = make_kara()
+        fragment = self.shot(title=vision.FRAGMENT_TITLE, width=300, height=80,
+                             origin=(1000, 700), screen_width=150, screen_height=40)
+        with mock.patch.object(main_mod, "capture_region", create=True, return_value=fragment):
+            answer = kara.look_screen_tool({"region": {"x": 1000, "y": 700, "w": 150, "h": 40}})
+        self.assertIn("увеличена ×2", answer)
+        self.assertIn("zoom=", answer)
+
+    def test_flat_fragment_report_suggests_zoom(self):
+        """Явный zoom=1 на мелком участке: подсказать, что можно увеличить."""
+        kara = make_kara()
+        fragment = self.shot(title=vision.FRAGMENT_TITLE, width=300, height=80,
+                             origin=(1000, 700), screen_width=300, screen_height=80)
+        with mock.patch.object(main_mod, "capture_region", create=True, return_value=fragment):
+            answer = kara.look_screen_tool({"region": {"x": 1000, "y": 700, "w": 300, "h": 80,
+                                                       "zoom": 1}})
+        self.assertIn("zoom=2", answer)
+        self.assertNotIn("увеличена", answer)
+
+    def test_wide_fragment_has_no_zoom_talk(self):
+        kara = make_kara()
+        fragment = self.shot(title=vision.FRAGMENT_TITLE, width=800, height=300,
+                             origin=(1000, 700), screen_width=800, screen_height=300)
+        with mock.patch.object(main_mod, "capture_region", create=True, return_value=fragment):
+            answer = kara.look_screen_tool({"region": {"x": 1000, "y": 700, "w": 800, "h": 300}})
+        self.assertIn("коэффициент 1.00", answer)
+        self.assertNotIn("увеличена", answer)
+        self.assertNotIn("zoom=", answer)
+
+    def test_auto_zoom_settings_are_passed_to_capture_region(self):
+        """Без явного zoom решение об увеличении принимает capture_region по конфигу."""
+        kara = make_kara()
+        fragment = self.shot(title=vision.FRAGMENT_TITLE, width=600, height=160,
+                             origin=(1000, 700), screen_width=300, screen_height=80)
+        with mock.patch.object(main_mod, "capture_region", create=True,
+                               return_value=fragment) as grab:
+            kara.look_screen_tool({"region": {"x": 1000, "y": 700, "w": 300, "h": 80}})
+        kwargs = grab.call_args[1]
+        self.assertEqual(kwargs["max_zoom"], main_mod.VISION_FRAGMENT_MAX_ZOOM)
+        self.assertEqual(kwargs["small_width"], main_mod.VISION_FRAGMENT_SMALL_WIDTH)
+
+    def test_region_and_capture_are_separate_tools(self):
+        """Без region снимается обычный снимок — фрагмент не выпрашивается."""
+        kara = make_kara()
+        with mock.patch.object(main_mod, "capture_region", create=True) as grab, \
+                mock.patch.object(main_mod, "capture", create=True, return_value=self.shot()):
+            kara.look_screen_tool({})
+        grab.assert_not_called()
+
+
+class ScreenSharePromptTests(unittest.TestCase):
+    def setUp(self):
+        self.prompt = llm_mod.SYSTEM_PROMPT
+
+    def test_prompt_explains_units(self):
+        self.assertIn('units="image"', self.prompt)
+        self.assertIn('units="screen"', self.prompt)
+        self.assertIn("ui_tree", self.prompt)
+
+    def test_prompt_explains_fragment(self):
+        self.assertIn("region", self.prompt)
+        self.assertIn("zoom", self.prompt)
+        self.assertIn("увеличивает вдвое", self.prompt)
+        self.assertIn("мелкий текст", self.prompt.lower())
+
+    def test_schemas_have_new_arguments(self):
+        look = next(i for i in llm_mod.TOOLS if i["function"]["name"] == "look_screen")
+        self.assertIn("region", look["function"]["parameters"]["properties"])
+        self.assertEqual(look["function"]["parameters"]["required"], [])
+        cursor = next(i for i in llm_mod.TOOLS if i["function"]["name"] == "cursor")
+        units = cursor["function"]["parameters"]["properties"]["units"]
+        self.assertEqual(units["enum"], ["image", "screen"])
+
+    def test_config_has_fragment_limits(self):
+        from core import config as config_mod
+
+        self.assertGreaterEqual(config_mod.VISION_FRAGMENT_MAX_ZOOM, 2)
+        self.assertLessEqual(config_mod.VISION_FRAGMENT_MAX_ZOOM, 3)
+        self.assertEqual(config_mod.VISION_FRAGMENT_SMALL_WIDTH, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

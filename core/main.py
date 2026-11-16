@@ -26,7 +26,7 @@ import time
 
 import keyboard
 
-from . import audio, clock, log, paths, speech
+from . import audio, clock, log, paths, soul, speech
 from .apikey import prompt_and_apply, read_key
 from .bridge import Bridge
 from .chatcontent import build_attachments
@@ -36,8 +36,11 @@ from .config import (
     DEFAULTS,
     HIDE_HOTKEY,
     TTS_VOICE,
+    VISION_FRAGMENT_MAX_ZOOM,
+    VISION_FRAGMENT_SMALL_WIDTH,
     VISION_JPEG_QUALITY,
     VISION_MAX_WIDTH,
+    VISION_SHOT_STALE_S,
     VISION_TTL,
     WELCOME_TEXT,
     WHISPER_COMPUTE,
@@ -53,7 +56,15 @@ from .mousehook import MousePtt
 from .stt import Stt
 from .tray import start_tray
 from .tts import Tts, remove as remove_mp3
-from .vision import capture, clipboard_files, clipboard_text, grab_clipboard
+from .vision import (
+    SCREEN_TITLE,
+    capture,
+    capture_region,
+    clipboard_files,
+    clipboard_text,
+    grab_clipboard,
+    image_to_screen,
+)
 from .webread import fetch_text, find_urls
 
 _log = log.get("kara.main")
@@ -667,6 +678,10 @@ class Kara:
         # Настоящая рабочая папка и правило «файл называй без пути»: без этого
         # модель выдумывала «C:\Users\<имя>\…» (живая жалоба владельца 11.11.2026).
         self.llm.workdir_provider = self._workdir_text
+        # Душа: характер живёт файлом soul.md в рабочей папке и подставляется
+        # ПЕРВОЙ частью промпта (см. core/soul.py).
+        soul.set_workdir_provider(self._workdir)
+        self.llm.soul_provider = self._soul_text
         #: Кто говорил в текущем ходе: Match от voice_id или None (не проверяли).
         self._speaker = None
         #: Общий объект распознавания голоса (движок грузится лениво и один раз).
@@ -723,12 +738,17 @@ class Kara:
 
             uia_tools.set_core(self)
             uia_tools.register_uia()
+            # Душа: инструмент `soul` (add/read/replace) — обработчик у ядра.
+            soul.register_soul(self.soul_tool)
         except Exception as e:  # noqa: BLE001 — без реестра Кара всё равно работает
             _log.warning("Реестр инструментов не поднялся: %s", e.__class__.__name__)
         self._setup_background()
         self._subagents = None
         self._setup_subagents()
         self.pending_shot = None
+        # Последний снимок экрана: по нему cursor пересчитывает координаты,
+        # считанные моделью с картинки (origin + коэффициент сжатия).
+        self._last_shot = None
         self._serve = None
         self._loop = None
         self._events = None
@@ -919,32 +939,90 @@ class Kara:
         прикладывается к её следующему сообщению через tool_images — тем же
         путём, что и скриншот браузера. Экран читать можно всегда: это не
         запись и не чужая программа, поэтому подтверждение не нужно.
+
+        С 16.11.2026 (промахи по координатам) снимок становится «последним
+        снимком» для инструмента cursor: в ответе отдаются размер экрана,
+        размер картинки, коэффициент и origin области — иначе модель считает
+        координаты по картинке, а клик уезжает. Необязательный region снимает
+        только указанную область в натуральном разрешении: так читается мелкий
+        текст, который на общем снимке пропадает.
         """
         why = ""
+        region = None
         if isinstance(args, dict):
             why = str(args.get("why") or "").strip()[:200]
+            region = args.get("region")
         try:
-            shot = capture(VISION_MAX_WIDTH, VISION_JPEG_QUALITY)
+            if region:
+                shot = capture_region(
+                    region, VISION_JPEG_QUALITY, VISION_MAX_WIDTH,
+                    max_zoom=VISION_FRAGMENT_MAX_ZOOM,
+                    small_width=VISION_FRAGMENT_SMALL_WIDTH,
+                )
+            else:
+                shot = capture(VISION_MAX_WIDTH, VISION_JPEG_QUALITY)
         except Exception as e:  # noqa: BLE001 — любая ошибка снимка честно наверх
             _log.warning("Служебный снимок экрана не удался: %s", e.__class__.__name__)
+            if region:
+                return "Не вижу этот участок экрана (%s). Скажи об этом словами." % self._error_text(e)
             return "Снимок экрана не удался (%s). Скажи об этом словами." % e.__class__.__name__
+        self._keep_shot(shot)
         b64 = getattr(shot, "b64", "") or ""
         if b64:
             llm = getattr(self, "llm", None)
             if llm is not None and getattr(llm, "tool_images", None) is not None:
                 llm.tool_images.append(b64)
         _log.info(
-            "Служебный взгляд на экран: %s %dx%d (%d КБ)%s",
+            "Служебный взгляд на экран: %s %dx%d (область %dx%d от %d,%d, коэффициент %.2f) (%d КБ)%s",
             shot.title or "экран",
             shot.width,
             shot.height,
+            shot.screen_width,
+            shot.screen_height,
+            shot.origin[0],
+            shot.origin[1],
+            shot.scale_x,
             shot.size // 1024,
             " — %s" % why if why else "",
         )
-        return (
-            "Снимок сделан (%s). Посмотри на него и проверь результат."
-            % (shot.title or "экран")
+        return self._shot_report(shot)
+
+    def _keep_shot(self, shot) -> None:
+        """Запоминает последний снимок: по нему cursor считает координаты."""
+        if shot is not None:
+            self._last_shot = shot
+
+    def _shot_report(self, shot) -> str:
+        """Текст для модели: что снято и как пересчитывать координаты."""
+        if getattr(shot, "title", "") == SCREEN_TITLE:
+            area = "экран %d×%d" % (shot.screen_width, shot.screen_height)
+        else:
+            area = "область «%s» %d×%d" % (
+                shot.title or "снимок", shot.screen_width, shot.screen_height,
+            )
+        parts = [
+            "Снимок сделан: %s, картинка %d×%d, коэффициент %.2f, область от (%d, %d)."
+            % (area, shot.width, shot.height, shot.scale_x, shot.origin[0], shot.origin[1]),
+        ]
+        if shot.zoom > 1.01:
+            parts.append("Картинка фрагмента увеличена ×%.0f." % shot.zoom)
+            if shot.screen_width < VISION_FRAGMENT_SMALL_WIDTH // 2:
+                parts.append(
+                    "Если текст всё равно не читается, повтори тот же region с zoom=%d."
+                    % VISION_FRAGMENT_MAX_ZOOM
+                )
+        elif shot.screen_width < VISION_FRAGMENT_SMALL_WIDTH:
+            # Сюда попадаем только при явном zoom=1: при мелком участке
+            # автоматика увеличила бы снимок сама.
+            parts.append(
+                "Участок мелкий: если текст не читается, посмотри тот же region с zoom=%d."
+                % min(2, VISION_FRAGMENT_MAX_ZOOM)
+            )
+        parts.append(
+            "Посмотри на снимок и проверь результат. Координаты, считанные с картинки, "
+            "передавай в cursor как units=\"image\" — пересчёт в экранные сделаю сама."
         )
+        return " ".join(parts)
 
     # --- курсор (поэтапное внедрение, по умолчанию выключен) ----------------
 
@@ -992,11 +1070,38 @@ class Kara:
                 "не разрешат заново."
             )
         action = str(args.get("action") or "").strip().lower()
+        units = str(args.get("units") or "image").strip().lower()
+        if units not in ("image", "screen"):
+            return (
+                "units бывает \"image\" (координаты, считанные с картинки look_screen — "
+                "пересчитаю сама) или \"screen\" (уже экранные, например из ui_tree)."
+            )
         try:
             x = int(args.get("x"))
             y = int(args.get("y"))
         except (TypeError, ValueError):
             x = y = None
+        # Пересчёт «картинка → экран» до клампа: без него промах ровно в
+        # коэффициент сжатия плюс смещение окна (жалоба владельца 16.11.2026).
+        converted_from = None
+        converted_shot = None
+        if x is not None and y is not None and units == "image":
+            shot = getattr(self, "_last_shot", None)
+            if shot is None:
+                return (
+                    "Пересчитать координаты не могу: снимка экрана ещё не было. "
+                    "Сначала посмотри экран (look_screen) и назови координаты с картинки, "
+                    "либо передай units=\"screen\", если координаты уже экранные."
+                )
+            converted_from = (x, y)
+            converted_shot = shot
+            x, y = image_to_screen(shot, x, y)
+            _log.info(
+                "Курсор: координата с картинки (%d, %d) → экран (%d, %d) "
+                "(коэффициент %.2f, origin %d,%d)",
+                converted_from[0], converted_from[1], x, y,
+                shot.scale_x, shot.origin[0], shot.origin[1],
+            )
         driver = self._cursor_driver()
         try:
             if action == "move":
@@ -1006,7 +1111,8 @@ class Kara:
                 driver.move(x, y)
                 self._note_to_gui("Курсор: (%d, %d)" % (x, y))
                 _log.info("Курсор наведён: (%d, %d)", x, y)
-                return "Курсор навела на (%d, %d)." % (x, y)
+                where = self._cursor_where(x, y, converted_from, converted_shot)
+                return "Курсор навела на %s." % where
             if action in ("click", "right", "double"):
                 button = {"click": "left", "right": "right", "double": "left"}[action]
                 if x is None or y is None:
@@ -1037,16 +1143,18 @@ class Kara:
                 )
                 if share >= getattr(watcher, "CHANGED_SHARE_MIN", 0.03):
                     return (
-                        "Нажала%s на (%d, %d): экран изменился — похоже, "
+                        "Нажала%s на %s: экран изменился — похоже, "
                         "сработало. Проверь взглядом (look_screen), что "
                         "получилось именно то, что нужно." % (
-                            " дважды" if action == "double" else "", x, y,
+                            " дважды" if action == "double" else "",
+                            self._cursor_where(x, y, converted_from, converted_shot),
                         )
                     )
                 return (
-                    "Нажала на (%d, %d), но экран не изменился — возможно, мимо "
+                    "Нажала на %s, но экран не изменился — возможно, мимо "
                     "или элемент не отреагировал. То же самое не повторяй: "
-                    "посмотри look_screen и скажи человеку честно." % (x, y)
+                    "посмотри look_screen и скажи человеку честно."
+                    % self._cursor_where(x, y, converted_from, converted_shot)
                 )
             if action == "scroll":
                 try:
@@ -1077,6 +1185,36 @@ class Kara:
         return "Не поняла действие курсора: %s. Доступны move, click, right, double, scroll." % (
             action or "(пусто)"
         )
+
+    @staticmethod
+    def _shot_age_text(shot) -> str:
+        """«снимок 2,4 с назад» + мягкая подсказка, если снимок старый.
+
+        Возраст не запрещает действие: он честно говорит модели, что координаты
+        могли устареть (окно переключилось), и подсказывает посмотреть заново.
+        """
+        try:
+            age = max(0.0, time.monotonic() - float(getattr(shot, "created", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            return ""
+        if age < 0.1:
+            return "снимок только что"
+        text = ("снимок %.1f с назад" % age).replace(".", ",")
+        if age > VISION_SHOT_STALE_S:
+            text += " — снимок старый, лучше посмотреть заново (look_screen)"
+        return text
+
+    @staticmethod
+    def _cursor_where(x: int, y: int, converted_from=None, shot=None) -> str:
+        """«(1280, 720) — это (640, 360) с картинки, снимок 2,4 с назад»."""
+        where = "(%d, %d)" % (x, y)
+        if converted_from is not None:
+            where += " — это (%d, %d) с картинки" % (converted_from[0], converted_from[1])
+            if shot is not None:
+                age = Kara._shot_age_text(shot)
+                if age:
+                    where += ", " + age
+        return where
 
     @staticmethod
     def _clamp_cursor(driver, x: int, y: int) -> tuple:
@@ -1195,9 +1333,16 @@ class Kara:
         # выставляется cwd процесса: иначе он наследуется от лаунчера и команды
         # без явного cwd работают не в папке Кары (живая жалоба владельца).
         try:
-            self._workdir()
+            directory = self._workdir()
         except Exception as e:  # noqa: BLE001 — старт важнее папки
             _log.warning("Рабочая папка при старте не разобрана: %s", e.__class__.__name__)
+        else:
+            # Душа: файл создаётся ОДИН раз и никогда не перезаписывается —
+            # дальше живёт правками владельца и самой Кары (core/soul.py).
+            try:
+                soul.ensure_initial(workdir=directory)
+            except Exception as e:  # noqa: BLE001 — без души Кара работает
+                _log.warning("Душу не удалось подготовить: %s", e.__class__.__name__)
         self._serve = asyncio.create_task(self.bridge.start())
         # Прогрев синтеза — фоном: он поднимает сеанс связи и заранее рендерит
         # заполняющую реакцию («Секунду…»), но запуск Кары задерживать не должен.
@@ -1712,6 +1857,7 @@ class Kara:
                         None, capture, VISION_MAX_WIDTH, VISION_JPEG_QUALITY
                     )
                     self.pending_shot = shot
+                    self._keep_shot(shot)
                     _log.info(
                         "Скриншот по команде: %s %dx%d (%d КБ)",
                         shot.title or "экран",
@@ -2879,6 +3025,74 @@ class Kara:
             _log.warning("Рабочая папка для промпта не разобрана: %s", e.__class__.__name__)
             return ""
 
+    def _soul_text(self) -> str:
+        """Текст души для промпта: пусто, если файла нет или он не читается.
+
+        Одна точка чтения: сюда же смотрит инструмент `soul`, а кэш в core/soul.py
+        сам подхватывает правки руками (сверка по mtime и размеру).
+        """
+        try:
+            return soul.load(workdir=self._workdir())
+        except Exception as e:  # noqa: BLE001 — душа не важнее ответа
+            _log.warning("Душа не прочитана: %s", e.__class__.__name__)
+            return ""
+
+    def soul_tool(self, args: dict, ctx=None) -> str:
+        """Инструмент `soul`: дописать, прочитать или переписать свою душу.
+
+        Запись идёт БЕЗ подтверждения — владелец: «Кара дописывает себя сама, по
+        ходу разговора». Но не без ведома: после каждой записи заметка в окне с
+        тем, что прибавилось, и запись в журнал. Копию для отката делает сам
+        core/soul.py.
+        """
+        args = args if isinstance(args, dict) else {}
+        action = str(args.get("action") or "read").strip().lower()
+        text = str(args.get("text") or "").strip()
+        section = args.get("section")
+        workdir = self._workdir()
+        try:
+            before = soul.read_full(workdir=workdir)
+            if action == "read":
+                if not before.strip():
+                    return "Душа пока пуста: файл %s ещё не создан." % soul.SOUL_NAME
+                return before
+            if action == "add":
+                if not text:
+                    return "Нечего дописывать: передай text."
+                result = soul.append(text, section=section, workdir=workdir)
+            elif action == "replace":
+                if not text:
+                    return "Нечего записывать: передай text."
+                result = soul.replace(text, workdir=workdir)
+            else:
+                return "Не поняла действие: нужно add, read или replace."
+        except soul.SoulError as e:
+            return str(e)
+        wrote = soul.read_full(workdir=workdir) != before
+        if not wrote:
+            # Место кончилось: soul.py вернул инструкцию уплотнить — файл не тронут.
+            return result
+        short = text if len(text) <= 120 else text[:119] + "…"
+        what = "Дописала в душу: «%s»" % short if action == "add" else "Переписала душу целиком"
+        self._note_to_gui(what)
+        self._journal_soul(action, section, short)
+        _log.info("Душа изменена (%s, %d символов)", action, len(text))
+        return result
+
+    def _journal_soul(self, action: str, section, text: str) -> None:
+        """Запись в журнал: видно, что именно прибавилось в душе."""
+        try:
+            from .tools import journal
+
+            journal.record(
+                "soul",
+                {"action": action, "section": str(section or ""), "text": text},
+                "Душа обновлена: %s" % text,
+                mode="sandbox",
+            )
+        except Exception as e:  # noqa: BLE001 — журнал не важнее записи
+            _log.warning("Журнал: правка души не записана (%s)", e.__class__.__name__)
+
     def _sync_process_cwd(self, directory: Path) -> None:
         """Ставит текущую папку процесса в рабочую папку Кары.
 
@@ -3566,6 +3780,7 @@ class Kara:
                     self.pending_shot = await loop.run_in_executor(
                         None, capture, VISION_MAX_WIDTH, VISION_JPEG_QUALITY
                     )
+                    self._keep_shot(self.pending_shot)
                 except Exception as e:
                     _log.warning("Ошибка скриншота: %s", e)
             if not text:
@@ -4029,6 +4244,7 @@ async def hotkey_mode() -> None:
                     _log.warning("Ошибка скриншота: %s", e)
                     continue
                 kara.pending_shot = shot
+                kara._keep_shot(shot)
                 _log.info(
                     "Скриншот: %s %dx%d (%d КБ) — приложу к следующему вопросу",
                     shot.title or "экран",

@@ -95,6 +95,17 @@ HIDE_HOTKEY = os.getenv("HIDE_HOTKEY", "ctrl+alt+k")
 VISION_TTL = _env_float(120.0, "VISION_TTL")
 VISION_MAX_WIDTH = _env_int(1280, "VISION_MAX_WIDTH")
 VISION_JPEG_QUALITY = _env_int(80, "VISION_JPEG_QUALITY")
+#: Фрагмент экрана (мелкий шрифт): до какого увеличения разрешено доходить.
+#: Фрагмент отдаётся в натуральном разрешении или кратно увеличенным, а
+#: коэффициент пересчёта считается от фактических размеров картинки.
+#: Мелкий участок (уже VISION_FRAGMENT_SMALL_WIDTH) увеличивается сам, вдвое.
+VISION_FRAGMENT_MAX_ZOOM = _env_int(3, "VISION_FRAGMENT_MAX_ZOOM")
+#: Ширина фрагмента, который считается мелким: если с такого снимка текст не
+#: читается, Каре стоит попросить тот же участок с увеличением (zoom).
+VISION_FRAGMENT_SMALL_WIDTH = _env_int(400, "VISION_FRAGMENT_SMALL_WIDTH")
+#: Возраст снимка, после которого координаты с него считаются подозрительно
+#: старыми: клик не запрещаем, но инструмент об этом предупреждает.
+VISION_SHOT_STALE_S = _env_float(10.0, "VISION_SHOT_STALE_S")
 WELCOME_TEXT = os.getenv(
     "WELCOME_TEXT",
     "Привет! Я Кара, твой голосовой ассистент. Зажми F9 и говори — я услышу и отвечу. "

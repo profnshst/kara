@@ -7,6 +7,7 @@
 """
 
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,6 +20,7 @@ from core import config as config_mod  # noqa: E402
 from core import cursor as cursor_mod  # noqa: E402
 from core import main as main_mod  # noqa: E402
 from core import screen_watch  # noqa: E402
+from core import vision  # noqa: E402
 
 
 def make_kara(mode="on", stopped=False):
@@ -30,6 +32,7 @@ def make_kara(mode="on", stopped=False):
     kara._note_to_gui = lambda text: kara.notes.append(text)
     kara._cursor_driver_obj = cursor_mod.FakeDriver()
     kara._screen_watcher_obj = FakeWatcher()
+    kara._last_shot = None
     return kara
 
 
@@ -71,7 +74,7 @@ class CursorModeTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
     def test_off_mode_refuses(self):
         kara = make_kara(mode="off")
-        answer = kara.cursor_tool({"action": "click", "x": 10, "y": 10})
+        answer = kara.cursor_tool({"action": "click", "x": 10, "y": 10, "units": "screen"})
         self.assertIn("выключено", answer.lower())
         self.assertIn("владелец", answer.lower())
         self.assertEqual(kara._cursor_driver_obj.calls, [])
@@ -88,7 +91,7 @@ class CursorActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara = make_kara()
         kara._cursor_driver_obj.screen = (100, 80)
         with patched_sleep()[0]:
-            answer = kara.cursor_tool({"action": "move", "x": 5000, "y": -3})
+            answer = kara.cursor_tool({"action": "move", "x": 5000, "y": -3, "units": "screen"})
         self.assertIn("навела на (99, 0)", answer)
         self.assertEqual(kara._cursor_driver_obj.pos, (99, 0))
         self.assertTrue(any("Курсор: (99, 0)" in n for n in kara.notes))
@@ -103,7 +106,7 @@ class CursorActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara._screen_watcher_obj = FakeWatcher(share=0.4)
         p1, p2 = patched_sleep()
         with p1, p2:
-            answer = kara.cursor_tool({"action": "click", "x": 120, "y": 60})
+            answer = kara.cursor_tool({"action": "click", "x": 120, "y": 60, "units": "screen"})
         self.assertIn("экран изменился", answer)
         self.assertIn("(120, 60)", answer)
         self.assertIn(("click", "left"), kara._cursor_driver_obj.calls)
@@ -115,7 +118,7 @@ class CursorActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara._screen_watcher_obj = FakeWatcher(share=0.0)
         p1, p2 = patched_sleep()
         with p1, p2:
-            answer = kara.cursor_tool({"action": "click", "x": 10, "y": 10})
+            answer = kara.cursor_tool({"action": "click", "x": 10, "y": 10, "units": "screen"})
         self.assertIn("не изменился", answer)
         self.assertIn("не повторяй", answer.lower())
 
@@ -124,8 +127,8 @@ class CursorActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara._screen_watcher_obj = FakeWatcher(share=0.2)
         p1, p2 = patched_sleep()
         with p1, p2:
-            kara.cursor_tool({"action": "right", "x": 1, "y": 1})
-            answer = kara.cursor_tool({"action": "double", "x": 1, "y": 1})
+            kara.cursor_tool({"action": "right", "x": 1, "y": 1, "units": "screen"})
+            answer = kara.cursor_tool({"action": "double", "x": 1, "y": 1, "units": "screen"})
         self.assertIn(("click", "right"), kara._cursor_driver_obj.calls)
         self.assertEqual(
             [c for c in kara._cursor_driver_obj.calls if c[0] == "click" and c[1] == "left"],
@@ -167,7 +170,7 @@ class CursorActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara._cursor_driver_obj.move = mock.Mock(
             side_effect=cursor_mod.CursorError("SendInput не принял событие мыши")
         )
-        answer = kara.cursor_tool({"action": "move", "x": 1, "y": 1})
+        answer = kara.cursor_tool({"action": "move", "x": 1, "y": 1, "units": "screen"})
         self.assertIn("не удалось", answer)
 
 
@@ -236,6 +239,160 @@ class CursorWiringTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         )
         self.assertIn('save_setting(kara, "cursor_mode"', source)
         self.assertIn("cursor_mode", config_mod.DEFAULTS)
+
+
+class CursorUnitsTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Пересчёт координат: картинка look_screen → экран (task-85).
+
+    Владелец жаловался, что Кара «мажет» по кнопкам: картинка снимка вдвое
+    меньше экрана, а окно ещё и смещено. Здесь проверяются конкретные числа.
+    """
+
+    def shot(self, width=1280, height=720, origin=(0, 0),
+             screen_width=2560, screen_height=1440, title="экран"):
+        return vision.Snapshot("b64", title, width, height, 10,
+                               origin=origin, screen_width=screen_width,
+                               screen_height=screen_height)
+
+    def test_image_units_use_scale_and_origin(self):
+        kara = make_kara()
+        kara._last_shot = self.shot()
+        p1, p2 = patched_sleep()
+        with p1, p2:
+            answer = kara.cursor_tool({"action": "click", "x": 640, "y": 360})
+        self.assertIn(("move", 1280, 720), kara._cursor_driver_obj.calls)
+        self.assertIn("(1280, 720) — это (640, 360) с картинки", answer)
+
+    def test_window_origin_shift(self):
+        """Окно в (100, 50), клик по картинке (10, 10) → (120, 70)."""
+        kara = make_kara()
+        kara._last_shot = self.shot(width=400, height=300, origin=(100, 50),
+                                    screen_width=800, screen_height=600, title="Блокнот")
+        p1, p2 = patched_sleep()
+        with p1, p2:
+            kara.cursor_tool({"action": "click", "x": 10, "y": 10})
+        self.assertIn(("move", 120, 70), kara._cursor_driver_obj.calls)
+
+    def test_click_inside_upscaled_fragment(self):
+        """Фрагмент 300×80 от (1000, 700), zoom ×2: (300, 80) → (1150, 740)."""
+        kara = make_kara()
+        kara._last_shot = self.shot(width=600, height=160, origin=(1000, 700),
+                                    screen_width=300, screen_height=80,
+                                    title=vision.FRAGMENT_TITLE)
+        p1, p2 = patched_sleep()
+        with p1, p2:
+            kara.cursor_tool({"action": "click", "x": 300, "y": 80})
+        self.assertIn(("move", 1150, 740), kara._cursor_driver_obj.calls)
+
+    def test_move_is_converted_too(self):
+        kara = make_kara()
+        kara._last_shot = self.shot()
+        with patched_sleep()[0]:
+            answer = kara.cursor_tool({"action": "move", "x": 100, "y": 50})
+        self.assertIn(("move", 200, 100), kara._cursor_driver_obj.calls)
+        self.assertIn("(200, 100) — это (100, 50) с картинки", answer)
+
+    def test_screen_units_are_not_converted(self):
+        kara = make_kara()
+        kara._last_shot = self.shot()
+        p1, p2 = patched_sleep()
+        with p1, p2:
+            answer = kara.cursor_tool({"action": "click", "x": 640, "y": 360, "units": "screen"})
+        self.assertIn(("move", 640, 360), kara._cursor_driver_obj.calls)
+        self.assertNotIn("с картинки", answer)
+
+    def test_units_are_case_insensitive(self):
+        kara = make_kara()
+        kara._last_shot = self.shot()
+        with patched_sleep()[0]:
+            kara.cursor_tool({"action": "move", "x": 10, "y": 10, "units": "SCREEN"})
+        self.assertIn(("move", 10, 10), kara._cursor_driver_obj.calls)
+
+    def test_bad_units_is_refused(self):
+        kara = make_kara()
+        answer = kara.cursor_tool({"action": "click", "x": 1, "y": 1, "units": "попугаи"})
+        self.assertIn("units", answer)
+        self.assertEqual(kara._cursor_driver_obj.calls, [])
+
+    def test_without_shot_image_units_refuse(self):
+        kara = make_kara()
+        p1, p2 = patched_sleep()
+        with p1, p2:
+            answer = kara.cursor_tool({"action": "click", "x": 100, "y": 100})
+        self.assertEqual(kara._cursor_driver_obj.calls, [], "нажимать наугад нельзя")
+        self.assertIn("снимка", answer)
+        self.assertIn("look_screen", answer)
+        self.assertIn('units="screen"', answer)
+
+    def test_click_at_current_position_needs_no_shot(self):
+        kara = make_kara()
+        kara._cursor_driver_obj.pos = (33, 44)
+        p1, p2 = patched_sleep()
+        with p1, p2:
+            answer = kara.cursor_tool({"action": "click"})
+        self.assertIn("(33, 44)", answer)
+        self.assertIn(("click", "left"), kara._cursor_driver_obj.calls)
+
+    def test_scale_is_recalculated_after_new_shot(self):
+        """Размер картинки изменился (другой монитор/масштаб) — коэффициент новый."""
+        kara = make_kara()
+        p1, p2 = patched_sleep()
+        with p1, p2:
+            kara._last_shot = self.shot(width=1280, height=720)
+            kara.cursor_tool({"action": "move", "x": 100, "y": 100})
+            kara._last_shot = self.shot(width=640, height=360)
+            answer = kara.cursor_tool({"action": "move", "x": 100, "y": 100})
+        self.assertIn(("move", 200, 200), kara._cursor_driver_obj.calls)
+        self.assertIn(("move", 400, 400), kara._cursor_driver_obj.calls)
+        self.assertIn("(400, 400) — это (100, 100) с картинки", answer)
+
+    def test_shot_age_is_reported(self):
+        """Возраст снимка: дешёвая честность — координаты могли устареть."""
+        kara = make_kara()
+        shot = self.shot()
+        shot.created = time.monotonic() - 2.4
+        kara._last_shot = shot
+        with patched_sleep()[0]:
+            answer = kara.cursor_tool({"action": "move", "x": 10, "y": 10})
+        self.assertIn("снимок 2,4 с назад", answer)
+        self.assertNotIn("снимок старый", answer)
+
+    def test_fresh_shot_says_just_now(self):
+        kara = make_kara()
+        kara._last_shot = self.shot()
+        with patched_sleep()[0]:
+            answer = kara.cursor_tool({"action": "move", "x": 10, "y": 10})
+        self.assertIn("снимок только что", answer)
+
+    def test_stale_shot_warns_but_does_not_block(self):
+        kara = make_kara()
+        shot = self.shot()
+        shot.created = time.monotonic() - 30.0
+        kara._last_shot = shot
+        with patched_sleep()[0]:
+            answer = kara.cursor_tool({"action": "move", "x": 10, "y": 10})
+        self.assertIn("снимок 30,0 с назад", answer)
+        self.assertIn("снимок старый", answer)
+        self.assertIn("look_screen", answer)
+        # Предупреждение не запрещает действие: координаты всё равно пересчитаны.
+        self.assertIn(("move", 20, 20), kara._cursor_driver_obj.calls)
+
+    def test_age_is_not_mentioned_for_screen_units(self):
+        kara = make_kara()
+        kara._last_shot = self.shot()
+        with patched_sleep()[0]:
+            answer = kara.cursor_tool({"action": "move", "x": 10, "y": 10, "units": "screen"})
+        self.assertNotIn("снимок", answer)
+
+    def test_snapshot_is_remembered_by_look_screen(self):
+        from core import main as main_mod
+
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.llm = type("L", (), {"tool_images": []})()
+        shot = self.shot()
+        with mock.patch.object(main_mod, "capture", create=True, return_value=shot):
+            kara.look_screen_tool({})
+        self.assertIs(kara._last_shot, shot)
 
 
 if __name__ == "__main__":

@@ -200,3 +200,67 @@ class TrayLabelTests(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
             self.assertEqual(str(item.text), LABEL_HIDE)
 
         asyncio.run(scenario())
+
+
+class AvatarModeTests(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCase):
+    """Режим окна живёт в настройках, а не только в окне.
+
+    Живая жалоба владельца 17.11.2026: «Кара не исчезает сама когда разговор
+    закончен». Причина — сохранённый в окне ручной режим (клавиша M), в котором
+    автоскрытие выключено по замыслу. Теперь режим виден и меняется в
+    «Настройки…» → «Общие», а окно его слушается.
+    """
+
+    async def test_visibility_report_sends_the_mode(self):
+        kara = make_kara()
+        kara.settings = {"avatar_mode": "manual"}
+        await kara.handle_gui({"type": "visibility", "state": "shown"})
+        self.assertIn(
+            {"type": "command", "command": "mode", "mode": "manual"},
+            kara.bridge.sent,
+            "окно не получило выбранный режим",
+        )
+
+    async def test_default_mode_is_dialog(self):
+        kara = make_kara()
+        kara.settings = {}
+        await kara.handle_gui({"type": "visibility", "state": "shown"})
+        self.assertIn({"type": "command", "command": "mode", "mode": "dialog"}, kara.bridge.sent)
+
+    async def test_broken_setting_falls_back_to_dialog(self):
+        kara = make_kara()
+        kara.settings = {"avatar_mode": "чушь"}
+        self.assertEqual(kara.avatar_mode(), "dialog", "мусор не должен выключать автоскрытие")
+
+    async def test_window_switch_updates_the_setting(self):
+        """Клавиша M в окне не должна оставлять настройку во лжи."""
+        kara = make_kara()
+        kara.settings = {"avatar_mode": "dialog"}
+        with mock.patch.object(main_mod, "save_settings") as save:
+            await kara.handle_gui({"type": "avatar_mode", "mode": "manual"})
+        self.assertEqual(kara.settings["avatar_mode"], "manual")
+        save.assert_called_once()
+
+    async def test_garbage_mode_is_ignored(self):
+        kara = make_kara()
+        kara.settings = {"avatar_mode": "dialog"}
+        with mock.patch.object(main_mod, "save_settings") as save:
+            for garbage in ("", "висел", None, 42, ["manual"]):
+                await kara.handle_gui({"type": "avatar_mode", "mode": garbage})
+        self.assertEqual(kara.settings["avatar_mode"], "dialog")
+        save.assert_not_called()
+
+    async def test_same_mode_is_not_rewritten(self):
+        kara = make_kara()
+        kara.settings = {"avatar_mode": "dialog"}
+        with mock.patch.object(main_mod, "save_settings") as save:
+            await kara.handle_gui({"type": "avatar_mode", "mode": "dialog"})
+        save.assert_not_called()
+
+    async def test_dispatch_reaches_the_handler(self):
+        """Негативный контроль: без ветки avatar_mode в handle_gui тест падает."""
+        kara = make_kara()
+        seen = []
+        kara.note_avatar_mode = seen.append
+        await kara.handle_gui({"type": "avatar_mode", "mode": "manual"})
+        self.assertEqual(seen, ["manual"], "handle_gui не передал режим обработчику")

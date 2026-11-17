@@ -870,6 +870,15 @@ func _undo_stray_minimize() -> void:
 	if _os_window_minimized():
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
 
+func _send_to_core(payload: Dictionary) -> void:
+	# Один путь наружу: тестовая сцена подменяет отправку (visibility_send_callable),
+	# в обычной работе сообщение уходит в сокет. Так у проверок видно и
+	# visibility, и режим окна — без живого моста.
+	if visibility_send_callable.is_valid():
+		visibility_send_callable.call(payload)
+	elif ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		ws.send_text(JSON.stringify(payload))
+
 func _report_visibility(force: bool = false) -> void:
 	var state := "hidden"
 	if _want_shown():
@@ -880,11 +889,14 @@ func _report_visibility(force: bool = false) -> void:
 		return
 	visibility_state = state
 	print("[window] visibility: " + state)
-	var payload := {"type": "visibility", "state": state}
-	if visibility_send_callable.is_valid():
-		visibility_send_callable.call(payload)
-	elif ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
-		ws.send_text(JSON.stringify(payload))
+	_send_to_core({"type": "visibility", "state": state})
+
+func _report_ui_mode() -> void:
+	# Режим окна живёт в настройках ядра (вкладка «Общие»): сюда он приходит
+	# командой mode, а смена клавишей M уходит обратно — иначе «Настройки…»
+	# показывали бы неправду и вернули прежний режим при следующем старте.
+	print("[window] mode: " + ui_mode)
+	_send_to_core({"type": "avatar_mode", "mode": ui_mode})
 
 func set_ui_mode(mode: String) -> void:
 	if mode != "manual":
@@ -896,6 +908,7 @@ func set_ui_mode(mode: String) -> void:
 	_set_win_visible(mode == "manual")
 	_save_settings()
 	_update_hint()
+	_report_ui_mode()
 
 func _autohide_blocked() -> bool:
 	# Автоскрытие молчит, пока Кара не в покое: идёт речь (в том числе если ядро
@@ -1898,6 +1911,10 @@ func _handle_command(msg: Dictionary) -> void:
 			pinned = false
 			_set_win_visible(false)
 			_update_hint()
+		"mode":
+			# Режим окна выбирают в «Настройки…» → «Общие» (жалоба владельца
+			# 17.11.2026: клавиша M терялась, и Кара перестала исчезать сама).
+			set_ui_mode(str(msg.get("mode", "dialog")))
 		"chat_open":
 			_chat_toggle()
 		"topmost_pause":

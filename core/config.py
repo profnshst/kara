@@ -159,6 +159,7 @@ FIELD_NAMES = {
     "cursor_mode": "Управление курсором",
     "uia_mode": "Чтение интерфейсов окон",
     "browser_attach_user_edge": "Работать в Edge владельца (с перезапуском)",
+    "avatar_mode": "Поведение окна Кары",
 }
 
 
@@ -283,6 +284,13 @@ DEFAULTS = {
     # «off», потому что Edge 136+ блокирует отладку на основном профиле и
     # перезапуск ничего не даёт. Обычный путь — своё окно Кары с её профилем.
     "browser_attach_user_edge": "off",
+    # Поведение окна аватара: «dialog» — Кара появляется на ход и сама уходит
+    # через несколько секунд покоя; «manual» — висит на экране, пока её не
+    # скроют руками. Раньше это жило ТОЛЬКО в настройках окна (клавиша M) и
+    # терялось незаметно: одна случайная M — и Кара больше не исчезает
+    # (жалоба владельца 17.11.2026). Теперь значение видно и меняется в
+    # «Настройки…», а окно его слушается.
+    "avatar_mode": "dialog",
 }
 
 
@@ -350,6 +358,14 @@ def apply_settings(patch, base=None):
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]
             else:
                 s[field] = v
+        elif field == "avatar_mode":
+            # Как ведёт себя окно: само уходит в покое или висит, пока не скроют.
+            # Непонятное значение не применяем — остаётся прежнее поведение.
+            v = str(raw).strip().lower() if isinstance(raw, str) else ""
+            if v in ("dialog", "manual"):
+                s[field] = v
+            else:
+                errors[field] = "%s: диалоговый или ручной" % FIELD_NAMES[field]
         elif field in ("cursor_mode", "uia_mode", "browser_attach_user_edge"):
             v = str(raw).strip().lower() if isinstance(raw, str) else ""
             if v in ("off", "on"):

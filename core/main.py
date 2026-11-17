@@ -1948,6 +1948,13 @@ class Kara:
             # «приблизительной», а утренний случай (окно свернули — вернуть нечем)
             # в журнале не оставил следа.
             self._apply_visibility(str(payload.get("state", "")))
+            # Окно подключилось или сменило состояние — отдаём ему режим из
+            # настроек (см. send_avatar_mode): одна правда, а не две.
+            await self.send_avatar_mode()
+        elif kind == "avatar_mode":
+            # Окно переключили клавишей M: следуем за ним, чтобы настройка
+            # «Настройки…» осталась правдой (жалоба владельца 17.11.2026).
+            self.note_avatar_mode(str(payload.get("mode", "")))
         elif kind == "emergency_stop":
             # Двойной Esc в окне: глушим выполнение немедленно.
             await self.do_emergency_stop()
@@ -1995,6 +2002,9 @@ class Kara:
                 self.mouse_ptt.set_button(int(self.settings.get("ptt_mouse", 0) or 0))
             # Голос: включение и пороги применяются на ходу, без перезапуска.
             self.apply_voice_settings()
+            # Режим окна применяем сразу: галочка в «Настройках…» должна
+            # действовать без перезапуска Кары.
+            await self.send_avatar_mode()
             await self.bridge.send(
                 {"type": "settings", "settings": self.settings, "errors": errors}
             )
@@ -2027,6 +2037,40 @@ class Kara:
             )
         else:
             _log.info("Окно Кары скрыто")
+
+    def avatar_mode(self) -> str:
+        """Режим окна аватара из настроек: dialog (сама уходит) или manual."""
+        mode = str((self.settings or {}).get("avatar_mode", "dialog")).strip().lower()
+        return mode if mode in ("dialog", "manual") else "dialog"
+
+    async def send_avatar_mode(self) -> None:
+        """Отдаёт окну режим из настроек. Вызов безопасен повторно.
+
+        Окно сообщает о себе (visibility) при подключении — в этот момент ему и
+        уходит выбранный владельцем режим. Так «Настройки…» главнее случайной
+        клавиши M из прошлой сессии: окно больше не хранит режим только у себя.
+        """
+        await self._send(
+            {"type": "command", "command": "mode", "mode": self.avatar_mode()}
+        )
+
+    def note_avatar_mode(self, mode: str) -> None:
+        """Окно сменило режим само (клавиша M) — запоминаем и сохраняем.
+
+        Иначе «Настройки…» показывали бы неправду: клавиша переключает окно, а
+        настройка осталась бы прежней и вернула бы всё назад при следующем старте.
+        """
+        mode = str(mode or "").strip().lower()
+        if mode not in ("dialog", "manual"):
+            return
+        if self.avatar_mode() == mode:
+            return
+        self.settings["avatar_mode"] = mode
+        try:
+            save_settings(self.settings)
+        except Exception as e:  # noqa: BLE001 — настройка не важнее работы
+            _log.warning("Режим окна не сохранился: %s", e.__class__.__name__)
+        _log.info("Режим окна: %s (переключено в окне клавишей M)", mode)
 
     # --- подтверждения пользователя -----------------------------------------
     #: Виды действий, для которых просьба пользователя считается согласием:

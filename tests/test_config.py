@@ -389,5 +389,38 @@ class ChatKeyListTests(KaraTestCase, unittest.TestCase):
         )
 
 
+class AvatarModeTests(KaraTestCase, unittest.TestCase):
+    """Режим окна аватара: dialog (Кара сама уходит) или manual (висит).
+
+    Живая жалоба владельца 17.11.2026: «Кара не исчезает сама когда разговор
+    закончен». Раньше режим жил ТОЛЬКО в настройках окна (клавиша M): случайное
+    нажатие выключало автоскрытие, и починить это из «Настроек…» было нечем.
+    """
+
+    def test_default_is_dialog(self):
+        self.assertEqual(config.DEFAULTS["avatar_mode"], "dialog")
+
+    def test_field_has_a_human_name(self):
+        self.assertIn("avatar_mode", config.FIELD_NAMES)
+
+    def test_both_modes_accepted(self):
+        for mode in ("dialog", "manual", "MANUAL"):
+            with self.subTest(mode=mode):
+                merged, errors = config.apply_settings({"avatar_mode": mode})
+                self.assertEqual(errors, {})
+                self.assertEqual(merged["avatar_mode"], mode.strip().lower())
+
+    def test_garbage_keeps_previous_and_reports(self):
+        base = dict(config.DEFAULTS)
+        base["avatar_mode"] = "manual"
+        for bad in ("", "висел", 42, None, ["dialog"]):
+            with self.subTest(bad=bad):
+                merged, errors = config.apply_settings({"avatar_mode": bad}, base)
+                self.assertIn("avatar_mode", errors, "мусор должен попасть в ошибки")
+                self.assertEqual(
+                    merged["avatar_mode"], "manual", "мусор не должен менять режим"
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

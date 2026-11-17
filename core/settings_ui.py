@@ -386,6 +386,23 @@ def save_setting(kara, field: str, value) -> None:
         _log.warning("Настройка %s не сохранилась: %s", field, e.__class__.__name__)
 
 
+def apply_avatar_mode(kara, loop) -> None:
+    """Просит ядро отдать окну режим аватара — без перезапуска Кары.
+
+    Галочка «Кара исчезает сама…» меняет настройку, но саму Кару переключает
+    окно: ядро шлёт ему команду mode. Вызов явный (не через handle_gui): ядро не
+    должно получать неизвестный тип сообщения, а контракт протокола проверяется
+    по исходникам (tests/test_protocol.py).
+    """
+    sender = getattr(kara, "send_avatar_mode", None)
+    if not callable(sender) or loop is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(sender(), loop)
+    except Exception as e:  # noqa: BLE001 — настройка не важнее работы окна
+        _log.warning("Режим окна не применён: %s", e.__class__.__name__)
+
+
 def _confirm_sound_on(kara) -> bool:
     """Галочка «Звук при запросе разрешения»: по умолчанию включена.
 
@@ -750,6 +767,26 @@ def _build_general_tab(frame, kara, loop):
         text="Читать интерфейсы окон (дерево элементов, ожидание текста, подъём окна)",
         variable=uia_var,
         command=_uia_changed,
+    ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    row += 1
+
+    # Режим окна аватара. Раньше он жил ТОЛЬКО в окне (клавиша M) и терялся
+    # незаметно: одна случайная M — и Кара перестаёт исчезать сама (жалоба
+    # владельца 17.11.2026: «Кара не исчезает сама когда разговор закончен»).
+    # Теперь это видно здесь, а окно слушается настройки.
+    autohide_var = tk.BooleanVar(
+        value=str((kara.settings or {}).get("avatar_mode", "dialog")) != "manual"
+    )
+
+    def _autohide_changed() -> None:
+        save_setting(kara, "avatar_mode", "dialog" if autohide_var.get() else "manual")
+        apply_avatar_mode(kara, loop)
+
+    ttk.Checkbutton(
+        frame,
+        text="Кара исчезает сама, когда разговор закончен",
+        variable=autohide_var,
+        command=_autohide_changed,
     ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
     row += 1
 

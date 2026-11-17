@@ -318,6 +318,32 @@ class SettingsWindowTests(SettingsUiTestCase, unittest.TestCase):
         self.assertIn("Запускать Кару вместе с Windows", texts)
         self.assertIn("API-ключ…", texts)
 
+    def test_general_tab_has_avatar_autohide_toggle(self):
+        """Режим окна виден в «Настройках…», а не только в окне.
+
+        Живая жалоба владельца 17.11.2026: «Кара не исчезает сама когда разговор
+        закончен». Причина — ручной режим, сохранённый в окне клавишей M.
+        """
+        root = self.build_window()
+        self.assertIn(
+            "Кара исчезает сама, когда разговор закончен",
+            self.widget_texts(root),
+            "в «Общих» нет галочки режима окна",
+        )
+
+    def test_avatar_toggle_flips_the_setting(self):
+        kara = self.make_kara()
+        root = self.build_window(kara)
+        button = self.find_by_text(root, "Кара исчезает сама, когда разговор закончен")
+        self.assertIsNotNone(button, "галочка режима окна не найдена")
+        self.assertEqual(
+            kara.settings["avatar_mode"], "dialog", "по умолчанию Кара уходит сама"
+        )
+        button.invoke()
+        self.assertEqual(kara.settings["avatar_mode"], "manual")
+        button.invoke()
+        self.assertEqual(kara.settings["avatar_mode"], "dialog")
+
     def test_access_tab_explains_what_stays_closed(self):
         root = self.build_window()
         texts = self.window_text(root)
@@ -347,6 +373,19 @@ class SettingsWindowTests(SettingsUiTestCase, unittest.TestCase):
         self.assertIn("Закрыть", texts)
 
     # --- обход виджетов ---------------------------------------------------
+
+    def find_by_text(self, widget, text):
+        """Виджет по подписи — чтобы нажать галочку в проверке."""
+        try:
+            if str(widget.cget("text")) == text:
+                return widget
+        except Exception:  # noqa: BLE001 — у фреймов и ползунков текста нет
+            pass
+        for child in widget.winfo_children():
+            found = self.find_by_text(child, text)
+            if found is not None:
+                return found
+        return None
 
     def widget_texts(self, widget) -> list:
         """Все подписи виджетов (кнопки, галочки, метки) в окне."""

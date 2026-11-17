@@ -3877,9 +3877,17 @@ class Kara:
                 count = int(limit) if limit is not None else 0
             except (TypeError, ValueError):
                 count = 0
-            if count <= 0:
-                return browser.list_items(selector)
-            return browser.list_items(selector, count)
+            answer = browser.list_items(selector) if count <= 0 else browser.list_items(selector, count)
+            if answer.startswith("Список не распознала"):
+                # В разметке позиций нет: их рисует скрипт (бесконечная прокрутка,
+                # подгрузка). Тогда данные берём прямо из ответа сервера — так
+                # владельцу не нужно знать, какой сайт как устроен, а модели не
+                # нужно тратить виток на вторую попытку (живая проверка
+                # 17.11.2026: выдуманный селектор съедал витки, и ответа не было).
+                server = browser.capture_json(timeout=6)
+                if server and "не поймала" not in server:
+                    return "В разметке списка нет — взяла данные из ответа сервера:\n" + server
+            return answer
         if action == "wait":
             selector = str(args.get("selector") or "").strip()
             text = str(args.get("text") or "").strip()
@@ -3891,6 +3899,14 @@ class Kara:
             if not result.get("ok"):
                 return "Не дождалась: %s так и не появился." % result.get("reason")
             return "Дождалась: %s." % result.get("reason")
+        if action == "json":
+            # Данные ПРЯМО ИЗ ОТВЕТА сервера (XHR/fetch): там, где список рисует
+            # скрипт, в DOM позиций нет вовсе — просьба владельца 17.11.2026.
+            return browser.capture_json(
+                pattern=str(args.get("pattern") or "").strip(),
+                timeout=args.get("timeout") or 0,
+                limit=args.get("limit") or 0,
+            )
         if action in ("type", "submit"):
             selector = str(args.get("selector") or "").strip()
             if not selector:

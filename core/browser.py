@@ -114,6 +114,36 @@ LIST_MAX_ITEMS = 200
 WAIT_DEFAULT_TIMEOUT = 10.0
 WAIT_MAX_TIMEOUT = 30.0
 WAIT_POLL_STEP = 0.25
+# --- перехват ответов сервера (action=json) ---------------------------------
+# Зачем: там, где список рисует скрипт (бесконечная прокрутка, подгрузка при
+# скролле), в DOM позиций НЕТ вовсе — взять их можно только из ответа сервера.
+#: Сколько JSON-ответов держим в памяти (тела читаются по требованию).
+NETWORK_KEEP = 40
+#: Потолок ответа с перехваченным JSON.
+JSON_MAX_CHARS = 8000
+#: Сколько ждём появления JSON-ответа; максимум и шаг прослушивания.
+JSON_WAIT = 8.0
+JSON_WAIT_MAX = 30.0
+JSON_DRAIN_STEP = 0.5
+#: Сколько ответов отдаём за один вызов.
+JSON_MAX_ITEMS = 3
+#: Счётчики и трекеры: их JSON — не данные страницы, а служебная аналитика.
+#: Живая проверка 17.11.2026: первым в ответ попадал «mc.yandex.ru/watch», и
+#: модель получала настройки вебвизора вместо товаров аптеки.
+TRACKER_HOSTS = (
+    "mc.yandex.ru",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "doubleclick.net",
+    "facebook.net",
+    "facebook.com/tr",
+    "sentry.io",
+    "hotjar.com",
+    "top-fwz1.mail.ru",
+    "criteo.",
+    "adservice.",
+    "vk.com/rtrg",
+)
 #: Сколько ссылок оставляем в тексте (больше — мусор и дубли).
 MAX_LINKS = 10
 #: Ссылка длиннее этого — почти наверняка трескер, выкидываем.
@@ -593,6 +623,78 @@ def tool_text_limit(max_chars=None) -> int:
     return min(wanted, running)
 
 
+def _json_score(value, depth: int = 0) -> int:
+    """Насколько ответ похож на СПИСОК данных, а не на служебный JSON.
+
+    Лучший признак данных — массив объектов (товары, позиции, результаты
+    поиска). Глубину и ширину обхода ограничиваем: JSON на живых сайтах бывает
+    огромным, а нам нужен только признак «здесь список».
+    """
+    if depth > 5:
+        return 0
+    best = 0
+    if isinstance(value, list):
+        objects = [item for item in value[:50] if isinstance(item, dict)]
+        if len(objects) >= 2:
+            best = 10 + min(len(objects), 50)
+        for item in value[:3]:
+            best = max(best, _json_score(item, depth + 1))
+    elif isinstance(value, dict):
+        for key, item in list(value.items())[:30]:
+            if not isinstance(item, (list, dict)):
+                continue
+            sub = _json_score(item, depth + 1)
+            name = str(key).lower()
+            if any(
+                word in name
+                for word in ("item", "product", "result", "data", "list", "offer", "row", "good", "товар")
+            ):
+                sub += 3
+            best = max(best, sub)
+    return best
+
+
+def _shrink_json(value, depth: int = 0) -> bool:
+    """Уменьшает JSON, урезая длинные массивы и длинные строки. True — урезано.
+
+    Так большой ответ остаётся данными: видно и общее число позиций, и первые из
+    них, — вместо обрубка строки, из которого ничего не достать. Длинные строки
+    (описания, адреса картинок) режутся: именно они раздувают карточку товара,
+    а имя и цена остаются на месте.
+    """
+    if depth > 6:
+        return False
+    if isinstance(value, list):
+        if len(value) > 1:
+            del value[len(value) // 2 :]
+            return True
+        return bool(value) and _shrink_json(value[0], depth + 1)
+    if not isinstance(value, dict):
+        return False
+    # 1) Самый длинный список — режем пополам.
+    heaviest = None
+    size = 0
+    for key, item in value.items():
+        if isinstance(item, list) and len(item) > size:
+            heaviest, size = key, len(item)
+    if heaviest is not None and size > 1:
+        value[heaviest] = value[heaviest][: max(1, size // 2)]
+        return True
+    # 2) Длинные строки на этом уровне — обрезаем все разом.
+    trimmed = False
+    for key, item in list(value.items()):
+        if isinstance(item, str) and len(item) > 300:
+            value[key] = item[:300]
+            trimmed = True
+    if trimmed:
+        return True
+    # 3) Иначе углубляемся.
+    for item in value.values():
+        if isinstance(item, (dict, list)) and _shrink_json(item, depth + 1):
+            return True
+    return False
+
+
 def cut_with_note(text: str, limit: int) -> str:
     """Обрезает текст и честно помечает это (пометка входит в лимит)."""
     text = str(text or "")
@@ -845,6 +947,10 @@ class Browser:
         self._enabled = set()
         self._started_by_us = False
         self._data_dir = None
+        #: Перехваченные JSON-ответы сервера (метаданные; тела — по требованию).
+        self._net_seen = []
+        #: Ответы, которые сервер уже дослал целиком (тело точно есть).
+        self._net_done = set()
 
     # --- доступность -------------------------------------------------------
 
@@ -1660,7 +1766,12 @@ class Browser:
             except ValueError:
                 continue
             if data.get("id") != message_id:
-                continue  # событие или ответ на другую команду
+                # Событие (или ответ на чужую команду). События сети копим: без
+                # них нечем ловить JSON из ответов сервера, а текущий клиент
+                # раньше просто выбрасывал всё, что не ответ на его запрос.
+                if data.get("method"):
+                    self._note_event(data)
+                continue
             error = data.get("error")
             if error:
                 message = error.get("message") if isinstance(error, dict) else str(error)
@@ -1766,7 +1877,238 @@ class Browser:
             return
         for method in ("Page.enable", "DOM.enable"):
             self._call(method, session_id=session_id)
+        # Сеть включаем сразу, при входе во вкладку: иначе запросы страницы
+        # (XHR/fetch с данными) пройдут ДО того, как Кара попросит JSON, и
+        # ловить будет нечего. Отказ сети не должен ломать остальное.
+        try:
+            self._call(
+                "Network.enable",
+                {"maxTotalBufferSize": 20_000_000},
+                session_id=session_id,
+            )
+        except BrowserError as e:
+            _log.debug("Перехват сети не включился: %s", e.__class__.__name__)
         self._enabled.add(session_id)
+
+    # --- перехват ответов сервера -------------------------------------------
+
+    def _note_event(self, event: dict) -> None:
+        """Копит сведения о JSON-ответах сервера (тела читаются по требованию).
+
+        В буфер идут только метаданные: сам JSON может содержать личные данные
+        со страницы, поэтому он не логируется и читается лишь тогда, когда Кара
+        действительно попросила данные.
+        """
+        method = event.get("method")
+        params = event.get("params") or {}
+        if method == "Network.loadingFinished":
+            request_id = params.get("requestId")
+            if request_id:
+                self._net_done.add(request_id)
+            return
+        if method != "Network.responseReceived":
+            return
+        response = params.get("response") or {}
+        if "json" not in str(response.get("mimeType") or "").lower():
+            return
+        request_id = params.get("requestId")
+        if not request_id:
+            return
+        self._net_seen.append(
+            {
+                "id": request_id,
+                "url": str(response.get("url") or ""),
+                "status": response.get("status"),
+            }
+        )
+        if len(self._net_seen) > NETWORK_KEEP:
+            del self._net_seen[:-NETWORK_KEEP]
+            self._net_done &= {entry["id"] for entry in self._net_seen}
+
+    def _drain(self, seconds: float) -> None:
+        """Слушает события CDP заданное время (для перехвата сети).
+
+        Отдельный путь от `_call`: тому нужен ответ на конкретную команду, а
+        здесь мы ждём именно СОБЫТИЯ. Разрыв связи не поднимается исключением —
+        вызывающий сам решит, что делать.
+        """
+        websocket = self._ws
+        if websocket is None or seconds <= 0:
+            return
+        deadline = time.monotonic() + seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                raw = websocket.recv(timeout=remaining)
+            except TimeoutError:
+                return
+            except Exception as e:  # noqa: BLE001 — обрыв: перехват не важнее работы
+                if _dead_text(e) or _ws_closed(websocket):
+                    self._mark_gone()
+                return
+            if raw is None:
+                self._mark_gone()
+                return
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            if data.get("method"):
+                self._note_event(data)
+
+    def capture_json(
+        self, pattern: str = "", timeout: float = JSON_WAIT, limit: int = JSON_MAX_ITEMS
+    ) -> str:
+        """Данные ПРЯМО ИЗ ОТВЕТА СЕРВЕРА (XHR/fetch), а не соскобленные с экрана.
+
+        Просьба владельца 17.11.2026: «перехват сети — брать данные прямо из
+        ответа сервера». Это единственный путь там, где список рисует скрипт: в
+        DOM позиций нет, и никакая прокрутка их не даст.
+
+        Сеть уже включена при входе во вкладку (`_enable`), поэтому запросы,
+        сделанные при загрузке страницы, лежат в буфере. Если подходящего ответа
+        нет — ждём до `timeout` секунд: страница может догружать данные.
+        `pattern` — подстрока адреса, чтобы не тащить всё подряд.
+        """
+        session = self._ensure_session()
+        try:
+            wait = float(timeout)
+        except (TypeError, ValueError):
+            wait = JSON_WAIT
+        if wait <= 0:
+            wait = JSON_WAIT
+        wait = min(wait, JSON_WAIT_MAX)
+        try:
+            count = int(limit)
+        except (TypeError, ValueError):
+            count = JSON_MAX_ITEMS
+        if count <= 0:
+            count = JSON_MAX_ITEMS
+        count = min(count, JSON_MAX_ITEMS)
+        needle = str(pattern or "").strip().lower()
+
+        deadline = time.monotonic() + wait
+        while True:
+            found = [
+                entry
+                for entry in self._net_seen
+                if self._interesting(entry, needle)
+            ]
+            if found:
+                # Готовые ответы (сервер дослал тело) пробуем первыми. Читаем
+                # с запасом: полезный ответ может лежать в буфере четвёртым, а
+                # отбор «похоже на список» делается уже по телам.
+                found.sort(key=lambda entry: entry["id"] not in self._net_done)
+                answer = self._read_json(found[: max(count, 6)], session, count)
+                if answer:
+                    return answer
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if getattr(self, "_ws", None) is None:
+                # Сокета нет (подставной браузер в проверках) — событий не будет,
+                # ждать бессмысленно и вредно: это холостой цикл.
+                break
+            self._drain(min(JSON_DRAIN_STEP, remaining))
+        if needle:
+            return (
+                "JSON по образцу «%s» не поймала: страница таких запросов не делала."
+                % pattern
+            )
+        return (
+            "JSON-ответов не поймала: страница брала данные не запросом "
+            "(или всё уже было загружено до нас)."
+        )
+
+    @staticmethod
+    def _interesting(entry: dict, needle: str) -> bool:
+        """Стоит ли вообще смотреть этот ответ.
+
+        С образцом — только совпадения по адресу (что попросили, то и даём).
+        Без образца — выбрасываем счётчики и трекеры: их JSON это не данные
+        страницы (живая проверка 17.11.2026: первым приезжал вебвизор
+        «mc.yandex.ru/watch» вместо товаров аптеки).
+        """
+        url = entry["url"].lower()
+        if needle:
+            return needle in url
+        return not any(host in url for host in TRACKER_HOSTS)
+
+    def _read_json(self, entries: list, session: str, keep: int = JSON_MAX_ITEMS) -> str:
+        """Читает тела перехваченных ответов и собирает компактный ответ."""
+        captured = []
+        for entry in entries:
+            try:
+                body = self._call(
+                    "Network.getResponseBody",
+                    {"requestId": entry["id"]},
+                    session_id=session,
+                )
+            except BrowserError as e:
+                # Тело живёт недолго: после перехода его уже нет.
+                _log.debug("Тело ответа не прочиталось: %s", e.__class__.__name__)
+                continue
+            text = body.get("body") or ""
+            if body.get("base64Encoded"):
+                try:
+                    text = base64.b64decode(text).decode("utf-8", "replace")
+                except Exception:  # noqa: BLE001 — битое тело не должно ронять ход
+                    continue
+            if not text.strip():
+                continue
+            item = {
+                "url": entry["url"],
+                "status": entry["status"],
+                "bytes": len(text.encode("utf-8")),
+            }
+            try:
+                item["json"] = json.loads(text)
+            except ValueError:
+                # Не JSON, хотя сервер так его назвал: отдаём как есть, но мало.
+                item["json"] = text[: JSON_MAX_CHARS // 2]
+                item["raw"] = True
+            item["_score"] = _json_score(item["json"])
+            item["_ready"] = entry["id"] in self._net_done
+            captured.append(item)
+        if not captured:
+            return ""
+        # Вперёд — то, что похоже на СПИСОК данных; при равенстве — уже догруженное.
+        captured.sort(key=lambda item: (item["_score"], item["_ready"]), reverse=True)
+        for item in captured:
+            item.pop("_score", None)
+            item.pop("_ready", None)
+        if keep > 0:
+            del captured[max(1, int(keep)) :]
+        answer = json.dumps({"captured": captured}, ensure_ascii=False)
+        # Потолок: сначала убираем лишние ответы, потом ужимаем единственный.
+        while len(answer) > JSON_MAX_CHARS and len(captured) > 1:
+            captured.pop()
+            answer = json.dumps({"captured": captured}, ensure_ascii=False)
+        if len(answer) > JSON_MAX_CHARS:
+            # Сначала ужимаем САМУ структуру: длинные массивы урезаются, и ответ
+            # остаётся данными (общее число видно, первые позиции на месте).
+            guard = 0
+            while (
+                len(answer) > JSON_MAX_CHARS
+                and guard < 200
+                and isinstance(captured[0].get("json"), (dict, list))
+                and _shrink_json(captured[0]["json"])
+            ):
+                captured[0]["truncated"] = True
+                answer = json.dumps({"captured": captured}, ensure_ascii=False)
+                guard += 1
+        if len(answer) > JSON_MAX_CHARS:
+            # Остался, например, один огромный текст — режем его честно.
+            raw = json.dumps(captured[0]["json"], ensure_ascii=False)
+            room = max(200, JSON_MAX_CHARS // 2)
+            while len(answer) > JSON_MAX_CHARS and room > 200:
+                room //= 2
+                captured[0]["json"] = raw[:room]
+                captured[0]["truncated"] = True
+                answer = json.dumps({"captured": captured}, ensure_ascii=False)
+        return answer
 
     # --- DOM и ввод ---------------------------------------------------------
 
@@ -1828,6 +2170,8 @@ class Browser:
         self._target_id = None
         self._owned.clear()
         self._enabled.clear()
+        self._net_seen.clear()
+        self._net_done.clear()
         self._started_by_us = False
         self._proc = None
         self._data_dir = None

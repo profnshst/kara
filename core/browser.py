@@ -100,6 +100,20 @@ MAX_TOOL_TEXT_CHARS = 2000
 MAX_TOOL_TEXT_CHARS_HARD = 4000
 #: Выжимка для action=text: заголовок + первый осмысленный блок.
 DIGEST_TEXT_CHARS = 1200
+# --- сколько данных из списка уходит модели (action=list) -------------------
+# Список — это ДАННЫЕ, а не выжимка: 2000 знаков для него мало (50 позиций по
+# «название + цена» — около 7 КБ). Потолок свой, и он честный: лишние позиции
+# отбрасываются, а в ответе остаётся truncated=true, а не обрезанный JSON.
+#: Сколько символов JSON со списком отдаём максимум.
+LIST_MAX_CHARS = 8000
+#: Сколько позиций берём по умолчанию и максимум.
+LIST_DEFAULT_ITEMS = 30
+LIST_MAX_ITEMS = 200
+# --- ожидание (action=wait) -------------------------------------------------
+#: Сколько ждём по умолчанию и максимум; шаг опроса.
+WAIT_DEFAULT_TIMEOUT = 10.0
+WAIT_MAX_TIMEOUT = 30.0
+WAIT_POLL_STEP = 0.25
 #: Сколько ссылок оставляем в тексте (больше — мусор и дубли).
 MAX_LINKS = 10
 #: Ссылка длиннее этого — почти наверняка трескер, выкидываем.
@@ -120,6 +134,90 @@ _JS_HTML = "(document.documentElement && document.documentElement.outerHTML) || 
 _JS_READY = "document.readyState"
 _JS_TITLE = "document.title"
 _JS_LOCATION = "location.href"
+
+#: Список со страницы как данные. Селектор и лимит подставляются ЧЕРЕЗ
+#: json.dumps (это корректный строковый литерал JS) — модель не может «вылезти»
+#: из строки и выполнить свой код, даже если пришлёт кавычки и скобки.
+#: Если селектор не задан или не сработал — ищем повторяющиеся блоки сами:
+#: у одного родителя должно быть 3+ детей с одинаковой подписью (тег+класс) и
+#: осмысленным текстом; из кандидатов берём лучший по «много и содержательно».
+_JS_LIST = """(() => {
+  const SEL = __SELECTOR__;
+  const LIMIT = __LIMIT__;
+  const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+  const visible = (el) => { try { return el.getClientRects().length > 0; } catch (e) { return false; } };
+  const priceOf = (raw) => {
+    // Цену ищем в СЫРОМ тексте: в карточке она лежит с переносами строк —
+    // старая цена, новая цена и один знак рубля на двоих. Пробел внутри числа
+    // допускаем ТОЛЬКО как разделитель тысяч (ровно три цифры), иначе две цены
+    // склеивались в одну несуществующую (apteka.ru, 17.11.2026).
+    const m = String(raw || '').match(
+      /(\\d{1,3}(?:[ \\u00a0]\\d{3})*|\\d+)(?:[.,]\\d{1,2})?\\s*(?:₽|руб\\.?|р\\.|rub)/i
+    );
+    return m ? clean(m[1]) : '';
+  };
+  const sigOf = (el) => el.tagName + '|' + (typeof el.className === 'string' ? el.className : '');
+  const pack = (nodes) => Array.from(nodes).slice(0, LIMIT).map((el) => {
+    const raw = el.innerText || el.textContent || '';
+    const t = clean(raw);
+    const a = el.querySelector('a[href]');
+    // Название — из ссылки товара, если она содержательна: в карточке кроме
+    // названия лежат рейтинг, отзывы и цена, и они попадали в имя позиции.
+    const linked = a ? clean(a.innerText || a.textContent) : '';
+    const name = (linked.length >= 10 ? linked : t).slice(0, 120);
+    return { name: name, price: priceOf(raw), href: a ? a.href : '' };
+  });
+  let nodes = [];
+  let used = '';
+  if (SEL) {
+    try { nodes = document.querySelectorAll(SEL); used = SEL; } catch (e) { nodes = []; used = ''; }
+  }
+  if (!nodes.length) {
+    let best = null;
+    // Подвал, меню и шапка — это тоже «повторяющиеся блоки», и на главной
+    // странице аптеки они выигрывали у карточек товара (живая проверка
+    // 17.11.2026: вместо цен приехали «О сервисе», «Акции», «Политика»).
+    // Поэтому навигационную обвязку не рассматриваем вовсе.
+    const CHROME = 'nav,footer,header,aside';
+    const inChrome = (el) => { try { return !!el.closest(CHROME); } catch (e) { return false; } };
+    const parents = Array.from(document.querySelectorAll('div,ul,ol,section,main,article')).slice(0, 4000);
+    for (const parent of parents) {
+      if (inChrome(parent)) continue;
+      const kids = Array.from(parent.children).filter(visible);
+      if (kids.length < 3) continue;
+      const counts = new Map();
+      for (const k of kids) { const s = sigOf(k); counts.set(s, (counts.get(s) || 0) + 1); }
+      let top = 0, key = '';
+      for (const pair of counts) { if (pair[1] > top) { top = pair[1]; key = pair[0]; } }
+      if (top < 3) continue;
+      const sample = kids.filter((k) => sigOf(k) === key).slice(0, top);
+      const avg = sample.reduce((acc, k) => acc + clean(k.innerText).length, 0) / sample.length;
+      if (avg < 12) continue;
+      const priced = sample.filter((k) => priceOf(k.innerText || k.textContent)).length;
+      const linked = sample.filter((k) => k.querySelector('a[href]')).length;
+      const numeric = sample.filter((k) => /\\d/.test(clean(k.innerText))).length;
+      const score = top * Math.min(avg, 200) / 100 + priced * 3 + linked * 0.5 + numeric * 0.5;
+      if (!best || score > best.score) { best = { parent: parent, key: key, score: score }; }
+    }
+    if (best) {
+      nodes = Array.from(best.parent.children).filter((k) => sigOf(k) === best.key);
+      used = 'auto';
+    }
+  }
+  const items = pack(nodes);
+  return JSON.stringify({ total: nodes.length, shown: items.length,
+                          truncated: nodes.length > items.length, selector: used, items: items });
+})()"""
+
+#: Ожидание: элемент по селектору, текст на странице, полная загрузка.
+_JS_WAIT_SELECTOR = (
+    "(() => { try { return document.querySelector(__SELECTOR__) ? '1' : ''; }"
+    " catch (e) { return ''; } })()"
+)
+_JS_WAIT_TEXT = (
+    "(() => { const body = (document.body && document.body.innerText) || '';"
+    " return body.indexOf(__TEXT__) >= 0 ? '1' : ''; })()"
+)
 
 
 class BrowserError(RuntimeError):
@@ -900,6 +998,102 @@ class Browser:
         """DOM нашей вкладки (outerHTML), не длиннее 200 КБ."""
         value = self._eval_string(_JS_HTML, self._ensure_session())
         return value[:MAX_HTML_CHARS]
+
+    def list_items(self, selector: str = "", limit: int = LIST_DEFAULT_ITEMS) -> str:
+        """Список со страницы как ДАННЫЕ: JSON с позициями, без прокрутки.
+
+        Зачем: владелец 17.11.2026 — «тогда список я буду получать данными, а не
+        обрывками с экрана». Выжимка (action=text) для списка не годится: она
+        режет страницу до заголовка и первого блока.
+
+        Селектор не обязателен: если модель его не знает (обычный случай —
+        живой сайт), повторяющиеся блоки ищутся сами. Каждая позиция отдаётся
+        как {name, price, href}; цена вытаскивается регуляркой по ₽/руб.
+
+        Потолки честные: позиций не больше LIST_MAX_ITEMS, JSON не длиннее
+        LIST_MAX_CHARS. Лишние позиции ОТБРАСЫВАЮТСЯ (а не режется JSON), и в
+        ответе остаётся truncated=true — иначе модель получила бы обломок,
+        который нельзя разобрать.
+        """
+        session = self._ensure_session()
+        try:
+            count = int(limit)
+        except (TypeError, ValueError):
+            count = LIST_DEFAULT_ITEMS
+        if count <= 0:
+            # Ноль и минус — «как по умолчанию», а не «одна позиция»: иначе
+            # Кара молча получала бы огрызок списка.
+            count = LIST_DEFAULT_ITEMS
+        count = max(1, min(count, LIST_MAX_ITEMS))
+        expression = _JS_LIST.replace(
+            "__SELECTOR__", json.dumps(str(selector or "").strip())
+        ).replace("__LIMIT__", str(count))
+        raw = self._eval_string(expression, session)
+        try:
+            data = json.loads(raw or "{}")
+        except ValueError:
+            return "Список не разобрался: страница вернула не данные."
+        if not isinstance(data, dict):
+            return "Список не разобрался: страница вернула не данные."
+        items = data.get("items")
+        if not isinstance(items, list):
+            items = []
+        if not items:
+            return (
+                "Список не распознала: на странице нет повторяющихся блоков. "
+                "Попробуй action=text или дай селектор позиции."
+            )
+        # Ужимаем по потолку символов, помечая неполноту (JSON остаётся целым).
+        while items and len(json.dumps(data, ensure_ascii=False)) > LIST_MAX_CHARS:
+            items.pop()
+            data["truncated"] = True
+        data["items"] = items
+        data["shown"] = len(items)
+        return json.dumps(data, ensure_ascii=False)
+
+    def wait_for(
+        self, selector: str = "", text: str = "", timeout: float = WAIT_DEFAULT_TIMEOUT
+    ) -> dict:
+        """Ждёт появления элемента, текста или полной загрузки страницы.
+
+        Нужно перед чтением списка: сразу после перехода страница ещё пустая, и
+        Кара честно отвечала «ничего нет» вместо того, чтобы подождать. Ждём
+        опросом (шаг WAIT_POLL_STEP) — без событий CDP, которые текущий клиент
+        всё равно выбрасывает.
+        """
+        session = self._ensure_session()
+        try:
+            limit = float(timeout)
+        except (TypeError, ValueError):
+            limit = WAIT_DEFAULT_TIMEOUT
+        limit = max(1.0, min(limit, WAIT_MAX_TIMEOUT))
+        selector = str(selector or "").strip()
+        text = str(text or "").strip()
+        deadline = time.monotonic() + limit
+        while True:
+            if selector:
+                found = bool(
+                    self._eval_string(
+                        _JS_WAIT_SELECTOR.replace("__SELECTOR__", json.dumps(selector)),
+                        session,
+                    )
+                )
+                what = "элемент «%s»" % selector
+            elif text:
+                found = bool(
+                    self._eval_string(
+                        _JS_WAIT_TEXT.replace("__TEXT__", json.dumps(text)), session
+                    )
+                )
+                what = "текст «%s»" % text
+            else:
+                found = self._eval_string(_JS_READY, session).strip() == "complete"
+                what = "полная загрузка страницы"
+            if found:
+                return {"ok": True, "reason": what}
+            if time.monotonic() >= deadline:
+                return {"ok": False, "reason": what}
+            time.sleep(WAIT_POLL_STEP)
 
     #: Частые селекторы поля поиска: модель не обязана знать разметку сайта.
     SEARCH_SELECTORS = (

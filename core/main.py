@@ -3869,6 +3869,28 @@ class Kara:
             if not result.get("ok"):
                 return "Поиск не вышел: %s" % (result.get("reason") or "поле не найдено")
             return "Поиск: %s" % result.get("reason")
+        if action == "list":
+            # Список как данные, а не обрывки: «сколько стоит / есть ли в наличии».
+            selector = str(args.get("selector") or "").strip()
+            limit = args.get("limit")
+            try:
+                count = int(limit) if limit is not None else 0
+            except (TypeError, ValueError):
+                count = 0
+            if count <= 0:
+                return browser.list_items(selector)
+            return browser.list_items(selector, count)
+        if action == "wait":
+            selector = str(args.get("selector") or "").strip()
+            text = str(args.get("text") or "").strip()
+            if not selector and not text:
+                return "Скажи, чего ждать: селектор, текст или ничего (полная загрузка)."
+            result = browser.wait_for(
+                selector=selector, text=text, timeout=args.get("timeout") or 0
+            )
+            if not result.get("ok"):
+                return "Не дождалась: %s так и не появился." % result.get("reason")
+            return "Дождалась: %s." % result.get("reason")
         if action in ("type", "submit"):
             selector = str(args.get("selector") or "").strip()
             if not selector:

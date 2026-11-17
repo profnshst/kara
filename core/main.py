@@ -110,6 +110,10 @@ EMPTY_ANSWER_REPLY = "Не смогла ответить — повтори, п�
 # Владелец выбрал вариант «спрашивать перед записью и отправкой»: без ответа
 # считаем отказом, а не действуем наугад.
 CONFIRM_TIMEOUT = 60.0
+#: Уборка памяти: когда её запускать. Порог по объёму файла и период между
+#: уборками — чтобы модель не переписывала память на каждом ходу.
+MEMORY_COMPACT_MIN_BYTES = 8_000
+MEMORY_COMPACT_EVERY = 12 * 3600.0
 
 # Что видит человек, если ключа API нет. Раньше в чат уходило сухое «Что-то
 # пошло не так: API-ключ не настроен» — понятно, что ключ нужен, но не понятно,
@@ -1432,8 +1436,61 @@ class Kara:
             pass
 
     async def _idle(self) -> None:
-        """Гарантированно возвращает аватар в покой."""
+        """Гарантированно возвращает аватар в покой и запускает уборку памяти."""
         await self._send({"type": "state", "state": "idle"})
+        self.maybe_compact_memory()
+
+    # --- уборка памяти (просьба владельца 17.11.2026) -----------------------
+
+    def maybe_compact_memory(self) -> None:
+        """Запускает уборку памяти в фоне, если есть что убирать и пора.
+
+        Уборка — не разговор: она идёт отдельной задачей, чтобы не задерживать
+        покой и следующий ход. Проверки дешёвые (размер файла и время), сам
+        запрос к модели уходит в поток.
+        """
+        if getattr(self, "_memory_compacting", False):
+            return
+        now = time.monotonic()
+        last = float(getattr(self, "_memory_compacted_at", 0.0) or 0.0)
+        if last and now - last < MEMORY_COMPACT_EVERY:
+            return
+        try:
+            stats = self._memory_module().stats()
+        except Exception:  # noqa: BLE001 — без памяти уборки нет
+            return
+        if int(stats.get("bytes") or 0) < MEMORY_COMPACT_MIN_BYTES:
+            return
+        self._memory_compacting = True
+        self._memory_compacted_at = now
+        try:
+            asyncio.get_running_loop().create_task(self._compact_memory_task())
+        except RuntimeError:  # нет цикла (тесты, выключение)
+            self._memory_compacting = False
+
+    async def _compact_memory_task(self) -> None:
+        """Уборка: модель переписывает файл, память решает, можно ли записать."""
+        try:
+            module = self._memory_module()
+            raw = module.raw_text()
+            if not raw.strip():
+                return
+            loop = asyncio.get_running_loop()
+            _log.info("Уборка памяти: отправляю %d знаков на уплотнение", len(raw))
+            new_text = await loop.run_in_executor(None, self.llm.compact_memory, raw)
+            if not new_text:
+                _log.info("Уборка памяти: модель ничего не вернула — файл не тронут")
+                return
+            result = module.replace_all(new_text)
+            _log.info("Уборка памяти: %s", result)
+            # Прозрачность: владелец должен видеть, что память переписали.
+            await self._send({"type": "chat_note", "text": "Память: %s" % result})
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — уборка не важнее работы
+            _log.warning("Уборка памяти не удалась: %s", e.__class__.__name__)
+        finally:
+            self._memory_compacting = False
 
     async def shutdown(self, notify_gui: bool = True) -> None:
         """Штатное завершение: звук, микрофон, история, окно, мост."""
@@ -2317,12 +2374,20 @@ class Kara:
 
         return import_module(".memory", __package__)
 
-    def _memory_text(self) -> str:
-        """Текст долгосрочной памяти для промпта (пусто, если памяти нет)."""
+    def _memory_text(self, question: str = "") -> str:
+        """Память для промпта: профиль и то, что подходит к вопросу.
+
+        Весь файл больше не отправляем: у владельца это было 15 000+ знаков на
+        каждый запрос (почти половина промпта). Полный текст остаётся доступен
+        модели через remember action=list, а файл — человеку.
+        """
         try:
-            return self._memory_module().load()
+            return self._memory_module().select(question)
         except Exception:  # noqa: BLE001 — без памяти Кара работает как раньше
-            return ""
+            try:
+                return self._memory_module().load()
+            except Exception:  # noqa: BLE001
+                return ""
 
     # --- фоновые задачи и плагины (этап 2) --------------------------------
 
@@ -2761,7 +2826,7 @@ class Kara:
             text = str(args.get("text") or "").strip()
             if not text:
                 return "Не поняла, что запомнить."
-            result = memory_mod.add(text)
+            result = memory_mod.add(text, section=str(args.get("section") or ""))
             # Прозрачность: пользователь должен видеть, что Кара записала.
             if result.startswith("Запомнила"):
                 self._note_to_gui("Запомнила: %s" % text)

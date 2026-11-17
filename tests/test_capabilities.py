@@ -121,8 +121,10 @@ class FakeMemory:
     def facts(self) -> list:
         return list(self._facts)
 
-    def add(self, fact: str) -> str:
-        self.calls.append(("add", fact))
+    def add(self, fact: str, section=None) -> str:
+        # section принимаем: ядро передаёт секцию памяти (просьба владельца
+        # 17.11.2026), и двойник обязан повторять живой контракт модуля.
+        self.calls.append(("add", fact, section))
         return self.result
 
     def replace(self, fragment: str, fact: str) -> str:

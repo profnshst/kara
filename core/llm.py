@@ -418,6 +418,11 @@ TOOLS = [
                         "type": "string",
                         "description": "Факт для add или replace: короткая фраза, например «зовут Дмитрий, любит краткие ответы»",
                     },
+                    "section": {
+                        "type": "string",
+                        "enum": ["Профиль", "Предпочтения", "Проекты", "Эпизоды", "Разное"],
+                        "description": "Куда записать (только для add): Профиль — кто он и как обращаться; Предпочтения — как удобно, что любит; Проекты — над чем работает; Эпизоды — что было и когда; Разное — если не подходит ничего. Не указывать — попадёт в «Разное»",
+                    },
                     "find": {
                         "type": "string",
                         "description": "Фрагмент существующего факта для replace и forget",
@@ -535,6 +540,32 @@ SEARCH_PROMPT = (
     "конкретные проверяемые факты, назови источники словами (например, «по данным РБК»). "
     "Не здоровайся и не задавай вопросов."
 )
+
+#: Уборка памяти (просьба владельца 17.11.2026). Модель переписывает файл, но
+#: НЕ имеет права терять факты и переписывать формулировки: результат проверяет
+#: core/memory.replace_all, и при малейшем подозрении на потерю файл не трогается.
+MEMORY_COMPACT_PROMPT = """\
+Ты приводишь в порядок файл долговременной памяти голосового ассистента.
+Верни ТОЛЬКО новый текст файла — без пояснений, без рассуждений и без обёртки
+из тройных кавычек.
+
+Правила:
+1. Ничего не выдумывай и не дописывай от себя.
+2. Сохрани ВСЕ факты. Формулировки НЕ переписывай своими словами: меняй текст
+   только там, где несколько фактов говорят об одном и том же — тогда слей их в
+   один, оставив самую точную формулировку.
+3. Если факты противоречат друг другу — оставь более свежий и убери устаревший.
+4. Разложи факты по секциям (строки «## Имя»):
+   Профиль — кто он, как обращаться, семья, где живёт, образование, работа;
+   Предпочтения — как ему удобно, что любит и не любит;
+   Проекты — над чем работает, что делает вместе с ассистентом;
+   Эпизоды — что было, когда и чем закончилось;
+   Разное — всё остальное.
+5. Каждый факт — одна строка, начинающаяся с «- ». Секции — «## Имя».
+6. Строки-комментарии в начале файла (начинающиеся с «#») верни как были.
+7. Строки, похожие на пароль, ключ или токен, выбрось.
+8. Пустые секции не пиши.
+"""
 
 
 class Llm:
@@ -733,7 +764,7 @@ class Llm:
             message = {"role": "user", "content": content, "ts": received}
         else:
             message = {"role": "user", "content": full_text, "ts": received}
-        self._history[0] = {"role": "system", "content": self._system_prompt()}
+        self._history[0] = {"role": "system", "content": self._system_prompt(full_text)}
         # В запрос реплики пользователя уходят с меткой времени (только там).
         draft = [self._request_message(item) for item in self._history[:-1]] + [
             self._request_message(message)
@@ -750,7 +781,7 @@ class Llm:
                 # Запрос после вызова инструмента уходит со СВЕЖЕЙ строкой
                 # времени, а не с той, что была в начале хода: сессия может
                 # длиться часами и перейти через полночь.
-                draft[0] = {"role": "system", "content": self._system_prompt()}
+                draft[0] = {"role": "system", "content": self._system_prompt(full_text)}
             kwargs = {"model": ZVENOAI_MODEL, "messages": draft, "stream": False}
             if turn < SEARCH_MAX_TURNS:
                 # Схемы инструментов собираются из реестра: новый инструмент
@@ -807,7 +838,7 @@ class Llm:
         self._save_history()
         return answer
 
-    def _system_prompt(self) -> str:
+    def _system_prompt(self, question: str = "") -> str:
         parts = [SYSTEM_PROMPT]
         # Душа — ПЕРВОЙ частью: это характер Кары и то, что она поняла о себе.
         # Файл может отсутствовать или не прочитаться — тогда короткая запасная
@@ -837,13 +868,15 @@ class Llm:
         caps = self._capabilities_text()
         if caps:
             parts.append("## Что ты умеешь\n" + caps)
-        memory = self._memory_text()
+        memory = self._memory_text(question)
         if memory:
             parts.append(
                 "## Что ты помнишь о пользователе\n"
                 + memory
                 + "\n\nЭто твои заметки из прошлых разговоров. Опирайся на них, когда они уместны, "
-                "но не пересказывай список без надобности и не спрашивай заново то, что уже знаешь."
+                "но не пересказывай список без надобности и не спрашивай заново то, что уже знаешь. "
+                "Показана только часть памяти, подобранная к этому вопросу: если нужного факта не "
+                "видно — посмотри всё через remember с action=list."
             )
         speaker = self._speaker_text()
         if speaker:
@@ -937,14 +970,26 @@ class Llm:
         except Exception:  # noqa: BLE001 — без списка промпт всё равно рабочий
             return ""
 
-    def _memory_text(self) -> str:
+    def _memory_text(self, question: str = "") -> str:
+        """Память для промпта. Вопрос передаём провайдеру: он выбирает нужное.
+
+        Раньше в промпт уходил весь файл памяти (у владельца — почти половина
+        промпта на каждый запрос). Теперь провайдер берёт профиль и совпадения с
+        вопросом — см. core/memory.select.
+        """
         # getattr, а не прямое обращение: объект может быть создан без __init__
         # (тесты, встраивание) — промпт обязан собираться в любом случае.
         provider = getattr(self, "memory_provider", None)
         if provider is None:
             return ""
         try:
-            return str(provider() or "").strip()
+            return str(provider(question) or "").strip()
+        except TypeError:
+            # Старый шов: провайдер без вопроса (тесты, встраивание).
+            try:
+                return str(provider() or "").strip()
+            except Exception:  # noqa: BLE001 — память не важнее ответа
+                return ""
         except Exception:  # noqa: BLE001 — память не важнее ответа
             return ""
 
@@ -1073,6 +1118,32 @@ class Llm:
         except Exception:
             query = ""
         return query or "главные новости сегодня"
+
+    def compact_memory(self, text: str) -> str:
+        """Переписывает память целиком: слить дубли, разложить по секциям.
+
+        Отдельный запрос без истории и без инструментов: это служебная уборка, а
+        не разговор. Пустая строка означает «не вышло» — файл трогать нельзя.
+        Право записать результат проверяет core/memory.replace_all.
+        """
+        if self._client is None:
+            return ""
+        body = str(text or "").strip()
+        if not body:
+            return ""
+        try:
+            resp = self._client.chat.completions.create(
+                model=ZVENOAI_MODEL,
+                messages=[
+                    {"role": "system", "content": MEMORY_COMPACT_PROMPT},
+                    {"role": "user", "content": body},
+                ],
+                stream=False,
+            )
+            return (resp.choices[0].message.content or "").strip()
+        except Exception as e:  # noqa: BLE001 — уборка не важнее работы
+            _log.warning("Уборка памяти не удалась: %s", e.__class__.__name__)
+            return ""
 
     def _search(self, query: str) -> str:
         try:

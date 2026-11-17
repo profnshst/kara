@@ -849,6 +849,41 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         llm = self._llm_with_answers(["Погода в Твери: −3 °C."])
         self.assertEqual(llm.ask("погода?"), "Погода в Твери: −3 °C.")
 
+    def test_reask_does_not_eat_the_last_turn(self):
+        """Переспрос — отдельный запрос, а не пустота.
+
+        Живой случай 17.11.2026: 62 пустых ответа, 60 из них — через 3 мс
+        после «переспрашиваю». Переспрос занимал последний виток, цикл
+        заканчивался, и ответ оставался пустым.
+        """
+        from core import llm as llm_mod
+
+        llm = self._llm_with_answers([self.MARKUP, "Слышу тебя, вот ответ."])
+        with mock.patch.object(llm_mod, "SEARCH_MAX_TURNS", 0):
+            answer = llm.ask("как дела?")
+        self.assertEqual(answer, "Слышу тебя, вот ответ.")
+        self.assertTrue(answer.strip(), "переспрос не должен оставлять Кару без ответа")
+
+    def test_last_turn_without_answer_is_not_silence(self):
+        """Даже пустой ответ модели не превращается в тишину."""
+        llm = self._llm_with_answers(["", ""])
+        answer = llm.ask("что там?")
+        self.assertTrue(answer.strip(), "пустота не должна уходить пользователю")
+
+    def test_answer_guard_never_returns_empty(self):
+        """Пустой ответ ядро отдаёт честной фразой, а не молчанием."""
+        from core import llm as llm_mod
+
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        kara._problems = []
+        kara.note_problem = lambda what, detail="": kara._problems.append(what)
+        for empty in ("", "   ", None):
+            with self.subTest(empty=empty):
+                cleaned = kara._clean_answer(empty)
+                self.assertTrue(cleaned.strip(), "пустота не должна уходить пользователю")
+        self.assertTrue(kara._problems, "случай должен быть виден в журнале проблем")
+
     def test_answer_guard_in_core(self):
         """Защита на выходе ядра: даже если что-то просочилось — не покажем."""
         from core import llm as llm_mod

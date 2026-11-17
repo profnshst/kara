@@ -725,7 +725,12 @@ class Llm:
         ]
         answer = ""
         asked_again = False
-        for turn in range(SEARCH_MAX_TURNS + 1):
+        # Витков на один больше, чем вызовов инструментов: переспрос («ответь
+        # обычным текстом») — ОТДЕЛЬНЫЙ запрос, он не должен отнимать последний
+        # виток. Иначе на последнем витке переспрос уходит в пустоту, цикл
+        # заканчивается, и Кара молчит (живой случай 17.11.2026: 62 пустых
+        # ответа, 60 из них — через 3 мс после «переспрашиваю»).
+        for turn in range(SEARCH_MAX_TURNS + 2):
             if turn:
                 # Запрос после вызова инструмента уходит со СВЕЖЕЙ строкой
                 # времени, а не с той, что была в начале хода: сессия может
@@ -777,6 +782,10 @@ class Llm:
                     )
                 draft = draft + [{"role": "user", "content": shot}]
                 self.tool_images = []
+        if not answer:
+            # Последний рубеж: витки кончились без ответа — не молчим.
+            _log.warning("После всех витков ответа нет — беру запасной")
+            answer = self._fallback_answer(draft)
         self._history.append({"role": "assistant", "content": answer})
         if len(self._history) > MAX_HISTORY + 1:
             self._history = [self._history[0]] + self._history[-MAX_HISTORY:]

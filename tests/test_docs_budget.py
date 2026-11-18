@@ -25,6 +25,8 @@ ROOT = _kara_testbase.PROJECT_ROOT
 STATE = ROOT / "docs" / "STATE.md"
 HANDOFF = ROOT / "HANDOFF.md"
 ARCHIVE = ROOT / "docs" / "history" / "HANDOFF-part1.md"
+#: Архив старых версий: таблица в STATE растёт вечно, старые строки живут здесь.
+VERSIONS = ROOT / "docs" / "history" / "VERSIONS.md"
 AGENTS = ROOT / "AGENTS.md"
 
 #: Бюджеты: превышение — сигнал, что содержимое попало не в тот файл.
@@ -32,6 +34,8 @@ STATE_MAX_LINES = 150
 HANDOFF_MAX_LINES = 200
 #: Сколько разделов истории обязано остаться в архиве (не потеряли при переносе).
 ARCHIVE_MIN_SECTIONS = 25
+#: Сколько строк версий обязано остаться в архиве версий.
+VERSIONS_MIN_ROWS = 10
 
 
 def read(path: Path) -> str:
@@ -103,6 +107,21 @@ class ArchiveTests(unittest.TestCase):
     def test_archive_is_not_read_by_default(self):
         """Про архив должны предупредить: его чтение — по нужде, а не по умолчанию."""
         self.assertIn("архив", read(ARCHIVE).lower())
+
+    def test_version_archive_keeps_old_versions(self):
+        """Старые версии вынесены из STATE, но не потеряны.
+
+        18.11.2026 таблица версий упёрлась в потолок: строки 1.1.x–1.7.22 уехали в
+        архив. Проверка держит их на месте — иначе «перенос» тихо стал бы потерей.
+        """
+        self.assertTrue(VERSIONS.is_file(), "архив версий потерялся")
+        rows = re.findall(r"^\| 1\.", read(VERSIONS), re.MULTILINE)
+        self.assertGreaterEqual(
+            len(rows), VERSIONS_MIN_ROWS, "в архиве версий осталось %d строк" % len(rows)
+        )
+        self.assertIn(
+            "docs/history/VERSIONS.md", read(STATE), "STATE не ссылается на архив версий"
+        )
 
 
 class AgentsPointerTests(unittest.TestCase):

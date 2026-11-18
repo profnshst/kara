@@ -281,9 +281,17 @@ class VoiceFlowTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kara.answered, ["привет"])
         self.assertEqual(kara._speaker.verdict, OWNER)
 
-    async def test_owner_context_mentions_host(self):
+    async def test_owner_context_names_the_person(self):
+        """Строка называет ЧЕЛОВЕКА, а не «хозяина»: профилей может быть два.
+
+        Живая жалоба владельца 18.11.2026 («Путает»): при совпадении с профилем
+        жены промпт получал «Обращается хозяин (уверенно), профиль: Анна» —
+        противоречие, из-за которого Кара и путала людей.
+        """
         kara = await self.run_turn(OWNER)
-        self.assertIn("хозяин", kara._speaker_text())
+        text = kara._speaker_text()
+        self.assertIn("Хозяин", text)
+        self.assertNotIn("хозяин", text.lower())
 
     async def test_other_with_ignore_voice_blocked(self):
         path = self.wav_path()
@@ -307,7 +315,7 @@ class VoiceFlowTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
 
     async def test_other_without_ignore_context_marks_foreign_voice(self):
         kara = await self.run_turn(OTHER, settings={"ignore_other_voices": False})
-        self.assertIn("не хозяина", kara._speaker_text())
+        self.assertIn("не совпал", kara._speaker_text().lower())
 
     async def test_unsure_reaches_model_with_note(self):
         kara = await self.run_turn(UNSURE, score=0.5)
@@ -441,8 +449,10 @@ class PromptBlockTests(VoiceTestCase, unittest.TestCase):
         kara = self.make_kara(fake_module(OWNER, name="Хозяин"))
         kara._speaker = SimpleNamespace(verdict=OWNER, name="Хозяин", score=0.88)
         text = kara._speaker_text()
-        self.assertIn("хозяин", text)
         self.assertIn("Хозяин", text)
+        # «Хозяин» тут был бы неправдой: профилей два, и вердикт owner означает
+        # лишь «совпал с одним из сохранённых» (жалоба владельца 18.11.2026).
+        self.assertNotIn("хозяин", text.lower())
 
     def test_unsure_text_has_score(self):
         kara = self.make_kara(fake_module(UNSURE))

@@ -274,7 +274,11 @@ class IdentifyTests(VoiceIdTestCase, unittest.TestCase):
 
         unsure = device.identify(voice(MARK_UNSURE), voice_id.SAMPLE_RATE)
         self.assertEqual(unsure.verdict, voice_id.VERDICT_UNSURE)
-        self.assertEqual(unsure.name, "")
+        # «Неуверенно» тоже называет БЛИЖАЙШИЙ профиль — как гипотезу. Раньше имя
+        # терялось, и модель не знала, кто говорит, а фактов о двух людях в памяти
+        # много: она гадала и путала их (живая жалоба владельца 18.11.2026).
+        self.assertEqual(unsure.name, "Хозяин")
+        self.assertIn("ближайший профиль", unsure.reason)
         self.assertAlmostEqual(unsure.score, _COS_UNSURE, places=3)
 
     def test_verdict_reason_has_no_vectors(self):

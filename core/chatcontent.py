@@ -214,6 +214,31 @@ def build_attachments(paths) -> tuple:
             except Exception as e:
                 notes.append("Не смогла прочитать документ: %s (%s)" % (p.name, e.__class__.__name__))
                 continue
+            if content.strip().startswith(getattr(docs_mod, "NO_TEXT_LAYER", "\0")[:40]):
+                # Скан: текстового слоя нет вовсе, и никакой разбор текста его не
+                # даст. Показываем страницы зрению — тем же путём, что картинки
+                # (просьба владельца 18.11.2026).
+                pages = []
+                try:
+                    pages = docs_mod.pdf_scan_pages(str(p))
+                except Exception as e:  # noqa: BLE001 — скан не важнее остальных файлов
+                    notes.append(
+                        "Скан %s не удалось показать: %s" % (p.name, e.__class__.__name__)
+                    )
+                room = MAX_IMAGES - len(images)
+                if pages and room > 0:
+                    shown = pages[:room]
+                    images.extend(shown)
+                    notes.append(
+                        "Скан %s: текстового слоя нет — смотрю %d страниц(ы) глазами"
+                        % (p.name, len(shown))
+                    )
+                    continue
+                if pages:
+                    notes.append("Картинок уже максимум — скан %s не показала" % p.name)
+                    continue
+                notes.append("В документе %s нет текста" % p.name)
+                continue
             if not content.strip():
                 notes.append("В документе %s нет текста" % p.name)
                 continue

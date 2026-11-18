@@ -18,6 +18,7 @@ docx→PDF делается через HTML → Edge `Page.printToPDF` (моду
 вызывающего кода (main/llm), здесь только чтение с диска.
 """
 
+import base64
 import html as html_module
 import importlib
 import os
@@ -45,6 +46,24 @@ MAX_FILE_BYTES = 600 * 1024 * 1024
 # Сколько страниц PDF разбираем при чтении: скан на 3000 страниц не должен
 # занимать поток модели на минуты.
 MAX_PDF_PAGES = 300
+
+# --- сканы без текстового слоя (просьба владельца 18.11.2026) --------------
+# pypdf умеет читать только текст, а у скана его нет вовсе. Поэтому страницу
+# ОТРИСОВЫВАЕТ отдельный движок (pypdfium2), а читает её зрение Кары — тот же
+# путь, что уже работает для картинок и скриншотов. Настоящий OCR не нужен:
+# живая проверка 18.11.2026 — отрисованная выписка прочитана верно.
+#: Пометка «текста нет». Её же узнаёт чат, чтобы показать страницы глазами.
+NO_TEXT_LAYER = "В PDF нет текстового слоя (возможно, это скан — нужен OCR)."
+#: Сколько страниц скана показываем зрению: каждая стоит токенов.
+SCAN_MAX_PAGES = 3
+#: Ширина и качество отрисованной страницы — как у скриншотов (VISION_*).
+SCAN_MAX_WIDTH = 1280
+SCAN_JPEG_QUALITY = 80
+#: Во сколько раз увеличиваем страницу при отрисовке. Масштаб считается от
+#: размера страницы в точках (72 dpi), а не от исходной картинки: при 3.0 лист A4
+#: даёт ~1786 точек по ширине и упирается в SCAN_MAX_WIDTH — то есть в модель
+#: уходит максимум деталей, который мы готовы оплатить токенами.
+SCAN_RENDER_SCALE = 3.0
 
 TEXT_EXTS = frozenset({
     ".txt", ".md", ".markdown", ".csv", ".log", ".json", ".xml", ".html",
@@ -370,11 +389,66 @@ def _read_pdf(p: Path) -> str:
         if page_text.strip():
             chunks.append(page_text.strip())
     if not chunks:
-        return "В PDF нет текстового слоя (возможно, это скан — нужен OCR)."
+        return NO_TEXT_LAYER
     text = "\n\n".join(chunks)
     if total > MAX_PDF_PAGES:
         text += "\n\n[прочитаны первые %d страниц из %d]" % (MAX_PDF_PAGES, total)
     return text
+
+
+def pdf_scan_pages(
+    path,
+    max_pages: int = SCAN_MAX_PAGES,
+    max_width: int = SCAN_MAX_WIDTH,
+    quality: int = SCAN_JPEG_QUALITY,
+) -> list:
+    """Страницы PDF картинками (base64 JPEG) — для сканов без текстового слоя.
+
+    Читает их зрение Кары: тот же путь, что для картинок и скриншотов, поэтому
+    отдельный OCR-движок не нужен. Страниц берём немного: каждая стоит токенов,
+    а «первые три» обычно и есть то, что нужно.
+
+    Отсутствие pypdfium2 — понятная ошибка, а не падение: сборка поставляет его
+    вместе с остальными зависимостями, но старая установка могла не обновиться.
+    """
+    p = _require_input(path, PDF_EXTS, "файл PDF")
+    pdfium = _require_module("pypdfium2", "сканов PDF")
+    try:
+        import io as _io
+
+        from PIL import Image  # noqa: F401 — нужен для to_pil()/resize
+    except Exception as e:  # noqa: BLE001
+        raise DocError("Для отрисовки сканов нужен Pillow: %s" % _short(e)) from e
+    try:
+        document = pdfium.PdfDocument(str(p))
+    except Exception as e:  # noqa: BLE001
+        raise DocError("Не смогла открыть PDF %s: %s" % (p.name, _short(e))) from e
+    pages: list = []
+    total = 0
+    try:
+        total = len(document)
+        for index in range(min(total, max(1, int(max_pages)))):
+            try:
+                bitmap = document[index].render(scale=SCAN_RENDER_SCALE)
+                image = bitmap.to_pil()
+            except Exception as e:  # noqa: BLE001 — одна страница не рушит скан
+                _log.debug(
+                    "Страница %d в %s не отрисовалась: %s", index + 1, p.name, _short(e)
+                )
+                continue
+            if image.width > max_width:
+                ratio = max_width / float(image.width)
+                image = image.resize((max_width, max(1, round(image.height * ratio))))
+            buffer = _io.BytesIO()
+            image.convert("RGB").save(buffer, "JPEG", quality=quality)
+            pages.append(base64.b64encode(buffer.getvalue()).decode("ascii"))
+    finally:
+        try:
+            document.close()
+        except Exception:  # noqa: BLE001 — закрытие не важнее результата
+            pass
+    _log.info("Скан %s: отрисовано страниц %d из %d", p.name, len(pages), total)
+    return pages
 
 
 # --- создание и правка DOCX -------------------------------------------------

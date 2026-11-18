@@ -1,4 +1,4 @@
-﻿# Сборка Kara: стенд установщика + Godot-экспорт + Inno Setup.
+# Сборка Kara: стенд установщика + Godot-экспорт + Inno Setup.
 #
 #   pwsh -File build.ps1                     # полная сборка
 #   pwsh -File build.ps1 -SkipInstaller      # только стенд и экспорт
@@ -175,7 +175,7 @@ if ($RefreshPython) {
     if ($LASTEXITCODE -ne 0) { throw 'pip install CUDA-библиотек не удался' }
   }
 }
-& $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice, docx, openpyxl, pypdf, onnxruntime, numpy, soundfile, uiautomation; print('зависимости ок')"
+& $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice, docx, openpyxl, pypdf, pypdfium2, onnxruntime, numpy, soundfile, uiautomation; print('зависимости ок')"
 if ($LASTEXITCODE -ne 0) { throw 'В комплектном Python не хватает зависимостей (запустите build.ps1 -RefreshPython)' }
 # Модель голоса — отдельная проверка: файл может отсутствовать (тогда модуль
 # распознавания говорящего просто выключен), но если он есть, движок обязан

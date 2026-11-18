@@ -91,5 +91,42 @@ class StopHelperTests(unittest.TestCase):
         self.assertNotIn("key.bin", STOP.lower())
 
 
+class ModelChoiceTests(unittest.TestCase):
+    """Модель по умолчанию: установщик, пример .env и код обязаны совпадать.
+
+    18.11.2026 владелец выбрал `openai/gpt-6-luna` вместо DeepSeek («отвечает
+    заметно шустрее»). Правки только в установленном `.env` мало: `.env`
+    генерирует Inno Setup, поэтому переустановка тихо вернула бы прежнюю модель.
+    Отсюда проверка всех трёх мест разом — они не имеют права разойтись.
+    """
+
+    EXPECTED = "openai/gpt-6-luna"
+
+    def model_from(self, text: str, pattern: str) -> str:
+        found = re.search(pattern, text)
+        self.assertIsNotNone(found, "не нашла модель по шаблону %r" % pattern)
+        return found.group(1)
+
+    def test_all_places_name_the_same_model(self):
+        example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
+        config = (PROJECT_ROOT / "core" / "config.py").read_text(encoding="utf-8")
+        models = {
+            "installer": self.model_from(ISS, r"ZVENOAI_MODEL=([\w./-]+)"),
+            ".env.example": self.model_from(example, r"ZVENOAI_MODEL=([\w./-]+)"),
+            "config.py": self.model_from(
+                config, r'ZVENOAI_MODEL = os\.getenv\("ZVENOAI_MODEL", "([\w./-]+)"\)'
+            ),
+        }
+        self.assertEqual(
+            set(models.values()), {self.EXPECTED},
+            "модель разошлась по файлам: %s — переустановка вернёт другую" % models,
+        )
+
+    def test_installer_description_names_the_model(self):
+        """В мастере установки модель названа — человек должен видеть, что ставит."""
+        self.assertIn("нейросеть ZvenoAI", ISS)
+        self.assertNotIn("(DeepSeek)", ISS)
+
+
 if __name__ == "__main__":
     unittest.main()

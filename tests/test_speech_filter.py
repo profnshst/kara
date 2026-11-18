@@ -743,5 +743,72 @@ class BridgeOutgoingMarkupTests(KaraTestCase, unittest.TestCase):
             )
 
 
+class MarkdownIsNotSpokenTests(KaraTestCase, unittest.TestCase):
+    """Разметку вслух не читаем: синтезатор говорит «звёздочка» вместо «**».
+
+    Живая жалоба владельца 18.11.2026: «Кара постоянно произносит звездочка,
+    звездочка». Причина — модель пишет **жирный** и *курсив*, а в синтез текст
+    уходил как есть. В окне разметка остаётся: её рисует интерфейс.
+    """
+
+    def spoken(self, text: str) -> str:
+        return speech.speech_ready(text)[0]
+
+    def test_bold_is_not_spoken_as_stars(self):
+        self.assertEqual(
+            self.spoken("**Ты**: Хозяин Иванов, 55 лет."),
+            "Ты: Хозяин Иванов, 55 лет.",
+        )
+
+    def test_italic_and_bold_together(self):
+        self.assertEqual(self.spoken("**Жирный** и *курсив* вместе."), "Жирный и курсив вместе.")
+
+    def test_asterisk_bullets_are_dropped(self):
+        self.assertEqual(self.spoken("Список: * молоко, * хлеб"), "Список: молоко, хлеб")
+
+    def test_headings_and_bullets(self):
+        self.assertEqual(self.spoken("## Итог\n* первый\n* второй"), "Итог первый второй")
+
+    def test_underscore_bold(self):
+        self.assertEqual(self.spoken("__подчёркнутое__ слово"), "подчёркнутое слово")
+
+    def test_underscores_inside_a_word_are_kept(self):
+        """my_var_name — это имя, а не разметка: вырезать нельзя."""
+        self.assertEqual(
+            self.spoken("Имя файла my_var_name не трогать"),
+            "Имя файла my_var_name не трогать",
+        )
+
+    def test_multiply_is_read_as_words(self):
+        self.assertEqual(self.spoken("Цена 5 * 4 рубля"), "Цена 5 умножить на 4 рубля")
+
+    def test_no_asterisk_survives_in_speech(self):
+        for text in (
+            "**Ты**: факт",
+            "Список: * раз, * два",
+            "Звёздочка * отдельно",
+            "2 * 3 = 6",
+            "### Заголовок",
+            "`код` и *текст*",
+        ):
+            with self.subTest(text=text):
+                self.assertNotIn("*", self.spoken(text))
+
+    def test_plain_text_is_untouched(self):
+        for text in (
+            "Обычный текст без разметки.",
+            "Цена 320 рублей, в наличии 3 упаковки.",
+            "Ты: Хозяин. Кошки: Барсик, Пушинка и Сима.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.spoken(text), text)
+
+    def test_link_keeps_text_and_drops_brackets(self):
+        spoken = self.spoken("Ссылка [Яндекс](https://ya.ru) тут.")
+        self.assertNotIn("[", spoken)
+        self.assertNotIn("]", spoken)
+        self.assertIn("Яндекс", spoken)
+
+
 if __name__ == "__main__":
     unittest.main()

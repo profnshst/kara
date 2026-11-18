@@ -76,7 +76,21 @@ def _env_float(default: float, *names: str) -> float:
 # Ключ: сначала зашифрованный DPAPI-файл, затем переменная окружения/.env.
 ZVENOAI_API_KEY = secret.load_key() or os.getenv("ZVENOAI_API_KEY", "")
 ZVENOAI_BASE_URL = os.getenv("ZVENOAI_BASE_URL", "https://api.zveno.ai/v1")
-ZVENOAI_MODEL = os.getenv("ZVENOAI_MODEL", "deepseek/deepseek-chat-v3.1")
+#: Модель по умолчанию. 18.11.2026 владелец выбрал openai/gpt-6-luna вместо
+#: deepseek/deepseek-v4.1-flash: «отвечает заметно шустрее» (DeepSeek по
+#: умолчанию включает рассуждения и заметно многословнее). Меняется одной
+#: строкой в .env, без правки кода.
+ZVENOAI_MODEL = os.getenv("ZVENOAI_MODEL", "openai/gpt-6-luna")
+#: Уровень рассуждений модели. Владелец 18.11.2026: «не забудь про medium —
+#: правильный выбор». Так и есть: у GPT-6 Luna ступени none/low/medium/high/
+#: xhigh/max, и OpenAI сама предупреждает, что на low многошаговые задачи почти
+#: не решаются, — а Кара работает с инструментами в несколько шагов. Замер
+#: 18.11.2026 на одной задаче: low 135 выходных токенов / 2,7 с, medium 197 / 2,8 с,
+#: high 173 / 5,8 с. То есть medium даёт больше размышления почти бесплатно по
+#: времени, а high вдвое медленнее. Значение — строка; у DeepSeek формат другой
+#: (число 1–100), поэтому шлюз может параметр не принять — тогда Каре нельзя
+#: падать, она повторит запрос без него (core/llm.py, _create).
+ZVENOAI_REASONING = os.getenv("ZVENOAI_REASONING", "medium")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
 #: Где считать распознавание. По умолчанию — ПРОЦЕССОР: решение владельца
 #: 16.11.2026 («у меня нет тензорных ядер»). Видеокарта GTX 1070 Ti (Pascal)

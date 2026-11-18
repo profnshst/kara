@@ -11,6 +11,7 @@ from .config import (
     ZVENOAI_API_KEY,
     ZVENOAI_BASE_URL,
     ZVENOAI_MODEL,
+    ZVENOAI_REASONING,
 )
 
 _log = log.get("kara.llm")
@@ -572,11 +573,30 @@ MEMORY_COMPACT_PROMPT = """\
 """
 
 
+#: Признаки того, что шлюз (или модель) не знает параметра: по тексту ошибки.
+#: Проверка узкая нарочно — по ней решается, повторять запрос без уровня
+#: рассуждений или отдать ошибку наверх как есть.
+_UNKNOWN_PARAM_RE = re.compile(
+    r"reasoning|unexpected keyword|unsupported (?:parameter|value)|unknown (?:parameter|argument)|"
+    r"invalid_request_error.*(?:reasoning|effort)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_unknown_parameter(error) -> bool:
+    """Похоже ли, что отказ вызван НЕИЗВЕСТНЫМ параметром (а не сетью и не лимитом)."""
+    text = "%s %s" % (error.__class__.__name__, error)
+    return bool(_UNKNOWN_PARAM_RE.search(text))
+
+
 class Llm:
     def __init__(self):
         self._api_key = ZVENOAI_API_KEY
         self._client = self._make_client()
         self._history = [{"role": "system", "content": SYSTEM_PROMPT}]
+        #: Шлюз уже отказал в уровне рассуждений — второй раз не пробуем, иначе
+        #: каждый ход платил бы лишним отказом.
+        self._reasoning_rejected = False
         self.notify = None
         self.reminder_tool = None
         self.show_tool = None
@@ -744,6 +764,35 @@ class Llm:
             return {"role": "user", "content": parts}
         return {"role": "user", "content": content}
 
+    def _create(self, **kwargs):
+        """Запрос к модели с уровнем рассуждений; при отказе — без него.
+
+        Зачем уровень вообще: у GPT-6 Luna ступени none/low/medium/high/xhigh/max,
+        и по умолчанию medium. Владелец 18.11.2026 просил не забыть: «medium —
+        правильный выбор» — на low многошаговые задачи почти не решаются, а Кара
+        работает с инструментами в несколько шагов. Указываем явно, чтобы
+        поведение не поехало от смены умолчания на стороне модели.
+
+        Почему с запасом: параметр необязательный и у разных моделей разный (у
+        DeepSeek — число 1–100). Если шлюз его не знает, Каре нельзя падать:
+        повторяем запрос без параметра и запоминаем это, чтобы не платить
+        отказом каждый ход.
+        """
+        effort = str(ZVENOAI_REASONING or "").strip()
+        if not effort or getattr(self, "_reasoning_rejected", False):
+            return self._client.chat.completions.create(**kwargs)
+        try:
+            return self._client.chat.completions.create(reasoning_effort=effort, **kwargs)
+        except Exception as e:  # noqa: BLE001 — решаем по тексту ошибки
+            if not looks_like_unknown_parameter(e):
+                raise
+            self._reasoning_rejected = True
+            _log.warning(
+                "Шлюз не принимает уровень рассуждений %r (%s) — работаю без него",
+                effort, e.__class__.__name__,
+            )
+            return self._client.chat.completions.create(**kwargs)
+
     def ask(self, text: str, image_b64=None, images=None, extra_text=None, ts=None) -> str:
         if self._client is None:
             raise RuntimeError("API-ключ не настроен")
@@ -791,7 +840,7 @@ class Llm:
                 # Схемы инструментов собираются из реестра: новый инструмент
                 # (или плагин) появляется у модели без правок этого файла.
                 kwargs["tools"] = self._tool_schemas()
-            resp = self._client.chat.completions.create(**kwargs)
+            resp = self._create(**kwargs)
             msg = resp.choices[0].message
             calls = getattr(msg, "tool_calls", None) or []
             if not calls or turn >= SEARCH_MAX_TURNS:

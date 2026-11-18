@@ -1,4 +1,4 @@
-# Сборка Kara: стенд установщика + Godot-экспорт + Inno Setup.
+﻿# Сборка Kara: стенд установщика + Godot-экспорт + Inno Setup.
 #
 #   pwsh -File build.ps1                     # полная сборка
 #   pwsh -File build.ps1 -SkipInstaller      # только стенд и экспорт

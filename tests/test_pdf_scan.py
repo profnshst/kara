@@ -105,11 +105,19 @@ class ScanRenderTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
 
 class AttachmentTests(_kara_testbase.KaraTestCase, unittest.TestCase):
-    """Скан обязан попасть в images — иначе зрение его не увидит."""
+    """Скан обязан попасть в images — иначе зрение его не увидит.
+
+    Здесь OCR намеренно «недоступен»: проверяем ЗАПАСНОЙ путь. Что при живом OCR
+    текст предпочитается картинкам — в `test_ocr.AttachmentChoiceTests`.
+    """
+
+    def no_ocr(self):
+        return mock.patch.object(docs, "pdf_scan_text", lambda path: "")
 
     def test_scan_goes_to_images_with_an_honest_note(self):
         pdf = make_scan(self.data / "scan.pdf")
-        texts, images, notes = chatcontent.build_attachments([str(pdf)])
+        with self.no_ocr():
+            texts, images, notes = chatcontent.build_attachments([str(pdf)])
         self.assertEqual(texts, [], "у скана нет текста — в тексты он не идёт")
         self.assertEqual(len(images), 1, "страница скана должна уйти зрению")
         self.assertTrue(any("глазами" in note for note in notes), notes)
@@ -117,13 +125,16 @@ class AttachmentTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
     def test_scan_pages_fit_the_image_limit(self):
         pdf = make_scan(self.data / "many.pdf", pages=4)
-        _texts, images, notes = chatcontent.build_attachments([str(pdf)])
+        with self.no_ocr():
+            _texts, images, notes = chatcontent.build_attachments([str(pdf)])
         self.assertLessEqual(len(images), chatcontent.MAX_IMAGES)
         self.assertTrue(notes)
 
     def test_rendering_failure_is_reported_not_hidden(self):
         pdf = make_scan(self.data / "scan.pdf")
-        with mock.patch.object(docs, "pdf_scan_pages", side_effect=docs.DocError("нет")):
+        with self.no_ocr(), mock.patch.object(
+            docs, "pdf_scan_pages", side_effect=docs.DocError("нет")
+        ):
             _texts, images, notes = chatcontent.build_attachments([str(pdf)])
         self.assertEqual(images, [])
         self.assertTrue(any("не удалось показать" in note for note in notes), notes)

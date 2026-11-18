@@ -215,9 +215,24 @@ def build_attachments(paths) -> tuple:
                 notes.append("Не смогла прочитать документ: %s (%s)" % (p.name, e.__class__.__name__))
                 continue
             if content.strip().startswith(getattr(docs_mod, "NO_TEXT_LAYER", "\0")[:40]):
-                # Скан: текстового слоя нет вовсе, и никакой разбор текста его не
-                # даст. Показываем страницы зрению — тем же путём, что картинки
-                # (просьба владельца 18.11.2026).
+                # Скан: текстового слоя нет вовсе. Сначала ЛОКАЛЬНЫЙ OCR — он
+                # отдаёт текст, а не картинки, поэтому длинный скан читается
+                # целиком и стоит в разы дешевле (просьба владельца 18.11.2026).
+                # Не вышло (нет OCR или текста) — показываем страницы зрению.
+                scanned = ""
+                try:
+                    scanned = docs_mod.pdf_scan_text(str(p))
+                except Exception as e:  # noqa: BLE001 — скан не важнее остальных файлов
+                    notes.append(
+                        "Скан %s: распознать не удалось (%s)" % (p.name, e.__class__.__name__)
+                    )
+                if scanned.strip():
+                    if KEY_PATTERN.search(scanned):
+                        notes.append("В скане %s найден ключ API — не отправляю" % p.name)
+                        continue
+                    texts.append("Файл %s (распознанный скан):\n%s" % (p.name, scanned))
+                    notes.append("Скан %s: распознала текст локально (OCR)" % p.name)
+                    continue
                 pages = []
                 try:
                     pages = docs_mod.pdf_scan_pages(str(p))

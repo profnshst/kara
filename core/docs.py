@@ -28,7 +28,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import log
+from . import log, paths
 
 _log = log.get("kara.docs")
 
@@ -64,6 +64,9 @@ SCAN_JPEG_QUALITY = 80
 #: даёт ~1786 точек по ширине и упирается в SCAN_MAX_WIDTH — то есть в модель
 #: уходит максимум деталей, который мы готовы оплатить токенами.
 SCAN_RENDER_SCALE = 3.0
+#: Сколько страниц скана вычитываем ЛОКАЛЬНЫМ OCR. Текст вместо картинок дешевле
+#: в разы, поэтому тут можно взять больше страниц, чем для показа зрению.
+SCAN_OCR_MAX_PAGES = 20
 
 TEXT_EXTS = frozenset({
     ".txt", ".md", ".markdown", ".csv", ".log", ".json", ".xml", ".html",
@@ -393,6 +396,76 @@ def _read_pdf(p: Path) -> str:
     text = "\n\n".join(chunks)
     if total > MAX_PDF_PAGES:
         text += "\n\n[прочитаны первые %d страниц из %d]" % (MAX_PDF_PAGES, total)
+    return text
+
+
+def _render_page(document, index: int, max_width: int):
+    """Страница PDF картинкой PIL — общее для OCR и для показа зрению."""
+    bitmap = document[index].render(scale=SCAN_RENDER_SCALE)
+    image = bitmap.to_pil()
+    if image.width > max_width:
+        ratio = max_width / float(image.width)
+        image = image.resize((max_width, max(1, round(image.height * ratio))))
+    return image
+
+
+def pdf_scan_text(
+    path,
+    max_pages: int = SCAN_OCR_MAX_PAGES,
+    max_width: int = SCAN_MAX_WIDTH,
+) -> str:
+    """Текст скана ЛОКАЛЬНЫМ OCR (Windows.Media.Ocr). Пусто — не вышло.
+
+    Текст вместо картинок: двадцать страниц стоят примерно как одна картинка,
+    поэтому длинный скан становится читаемым целиком (просьба владельца
+    18.11.2026). Если OCR на машине недоступен — возвращаем пусто, и вызывающий
+    показывает страницы зрению: скан будет прочитан в любом случае.
+    """
+    from . import ocr
+
+    p = _require_input(path, PDF_EXTS, "файл PDF")
+    if not ocr.available():
+        _log.info("Скан %s: OCR недоступен — остаётся зрение", p.name)
+        return ""
+    pdfium = _require_module("pypdfium2", "сканов PDF")
+    try:
+        document = pdfium.PdfDocument(str(p))
+    except Exception as e:  # noqa: BLE001
+        raise DocError("Не смогла открыть PDF %s: %s" % (p.name, _short(e))) from e
+    shots: list = []
+    texts: list = []
+    total = 0
+    try:
+        total = len(document)
+        for index in range(min(total, max(1, int(max_pages)))):
+            try:
+                image = _render_page(document, index, max_width)
+            except Exception as e:  # noqa: BLE001 — одна страница не рушит скан
+                _log.debug("Страница %d в %s не отрисовалась: %s",
+                           index + 1, p.name, _short(e))
+                continue
+            target = paths.temp_file(prefix="kara_scan_", suffix=".png")
+            image.save(target, "PNG")
+            shots.append(target)
+        texts = ocr.recognize_many(shots)
+    finally:
+        try:
+            document.close()
+        except Exception:  # noqa: BLE001
+            pass
+        for shot in shots:
+            try:
+                shot.unlink(missing_ok=True)
+            except OSError:
+                pass
+    pages = [text.strip() for text in texts if text and text.strip()]
+    if not pages:
+        _log.info("Скан %s: OCR не дал текста", p.name)
+        return ""
+    text = "\n\n".join(pages)
+    if total > max_pages:
+        text += "\n\n[распознаны первые %d страниц из %d]" % (max_pages, total)
+    _log.info("Скан %s: OCR распознал %d страниц(ы) из %d", p.name, len(pages), total)
     return text
 
 

@@ -82,8 +82,11 @@ class SectionFileTests(MemoryBase, unittest.TestCase):
 class SectionLimitTests(MemoryBase, unittest.TestCase):
     """Потолок на КАЖДУЮ секцию — первый из трёх механизмов."""
 
-    def fill(self, section: str, count: int = 40) -> str:
-        """Заполняет секцию до отказа; возвращает последний ответ."""
+    def fill(self, section: str, count: int = 90) -> str:
+        """Заполняет секцию до отказа; возвращает последний ответ.
+
+        90 фактов по ~270 байт — с запасом на удвоенный потолок секции (12 000).
+        """
         answer = ""
         for index in range(count):
             answer = memory.add(

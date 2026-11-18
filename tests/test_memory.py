@@ -58,15 +58,22 @@ class MemoryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertUnder(memory.file_path(), self.data)
 
     def test_frozen_constants(self):
-        self.assertEqual(memory.MAX_MEMORY_BYTES, 32000)
-        self.assertEqual(memory.MAX_FACT_CHARS, 400)
+        self.assertEqual(memory.MAX_MEMORY_BYTES, 64000)
+        self.assertEqual(memory.MAX_FACT_CHARS, 800)
         self.assertEqual(memory.MAX_FACTS, 400)
         self.assertTrue(issubclass(memory.MemoryError, RuntimeError))
 
     def test_limit_is_doubled(self):
-        """Владелец просил вдвое больше памяти — проверяем и байты, и записи."""
-        self.assertEqual(memory.MAX_MEMORY_BYTES, 2 * 16_000)
+        """Владелец просил вдвое больше памяти — и 18.11.2026 ещё раз вдвое.
+
+        Файл подошёл к 80 % (25 574 из 32 000), а секция «Проекты» упёрлась в
+        свой потолок на 96 % и отказывала в записи. Число фактов не трогали:
+        занято 77 из 400 — упор не в нём, а в байтах.
+        """
+        self.assertEqual(memory.MAX_MEMORY_BYTES, 4 * 16_000)
         self.assertEqual(memory.MAX_FACTS, 2 * 200)
+        self.assertEqual(memory.SELECT_MAX_BYTES, 2 * 6_000)
+        self.assertEqual(memory.SECTION_LIMITS["Проекты"], 2 * 6_000)
 
     def test_public_api_exists(self):
         for name in (
@@ -189,14 +196,18 @@ class MemoryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(memory.load(), memory.load(), "обрезка должна быть стабильной")
 
     def test_add_refuses_when_file_already_too_big(self):
-        self.write_memory("# Память Кары\n\n" + ("- " + "я" * 300 + "\n") * 80)
+        # Строк берём от самого потолка, а не «на глаз»: иначе тест устаревает
+        # при каждом удвоении лимита (18.11.2026 так и случилось).
+        line = "- " + "я" * 300 + "\n"
+        count = memory.MAX_MEMORY_BYTES // len(line.encode("utf-8")) + 5
+        self.write_memory("# Память Кары\n\n" + line * count)
         result = memory.add("короткий факт")
         self.assertIn("Память заполнена", result)
 
-    # --- новый лимит 32 000 (task-72) ------------------------------------
+    # --- потолок памяти (удвоен 18.11.2026) -------------------------------
 
     def test_twenty_kilobytes_fit(self):
-        """20 000 байт памяти теперь помещаются целиком."""
+        """20 000 байт памяти помещаются целиком."""
         fact = "я" * memory.MAX_FACT_CHARS
         for index in range(25):
             result = memory.add("%d %s" % (index, fact))
@@ -206,19 +217,20 @@ class MemoryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertLessEqual(size, memory.MAX_MEMORY_BYTES)
         self.assertEqual(len(memory.facts()), 25)
 
-    def test_thirty_three_kilobytes_are_refused_with_human_text(self):
+    def test_overflow_is_refused_with_human_text(self):
+        """Переполнение названо по-русски — и число берём из самого лимита."""
         fact = "я" * memory.MAX_FACT_CHARS
         result = ""
-        for index in range(60):
+        for index in range(120):
             result = memory.add("%d %s" % (index, fact))
             if not result.startswith("Запомнила"):
                 break
         self.assertIn("Память заполнена", result)
-        self.assertIn("32 000", result, "лимит назван по-русски")
+        self.assertIn(memory._ru(memory.MAX_MEMORY_BYTES), result, "лимит назван по-русски")
         self.assertIn("забыть", result.lower())
         self.assertIn("forget", result)
         self.assertIn("Старые факты не тронуты", result)
-        for technical in ("WinError", "Traceback", "Exception", "OSError", "16 000"):
+        for technical in ("WinError", "Traceback", "Exception", "OSError"):
             self.assertNotIn(technical, result)
         self.assertLessEqual(utf8_len(self.read_memory()), memory.MAX_MEMORY_BYTES)
         self.assertGreater(len(memory.facts()), 1, "старые факты должны остаться")
@@ -226,7 +238,7 @@ class MemoryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_refusal_keeps_everything_already_written(self):
         fact = "я" * memory.MAX_FACT_CHARS
         accepted = 0
-        for index in range(60):
+        for index in range(120):
             if not memory.add("%d %s" % (index, fact)).startswith("Запомнила"):
                 break
             accepted += 1

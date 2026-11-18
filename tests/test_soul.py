@@ -380,7 +380,10 @@ class SoulToolTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         soul.ensure_initial(workdir=self.work)
         soft = int(soul.MAX_SOUL_CHARS * soul.SOUL_SOFT_RATIO)
         current = soul.fill(soul.read_full(workdir=self.work))
-        filler = ("Я замечаю за собой одно и то же. " * 200)[: max(10, soft - current + 200)]
+        phrase = "Я замечаю за собой одно и то же. "
+        # Длину считаем от лимита, а не «на глаз»: при удвоении потолка
+        # фиксированные 200 повторов перестали переполнять душу (18.11.2026).
+        filler = phrase * ((soft - current) // len(phrase) + 20)
         dispatcher = self._dispatcher([])
         result = dispatcher.run("soul", {"action": "add", "text": filler})
         self.assertIn("replace", result, "при переполнении нужна инструкция уплотнить")
@@ -392,7 +395,10 @@ class SoulToolTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         dispatcher = self._dispatcher([])
         result = dispatcher.run(
             "soul",
-            {"action": "replace", "text": "# Душа\n\n" + ("Я Кара. " * 1200)},
+            # Длину берём от лимита: «Я Кара. » × 1200 = 9 600 знаков и после
+            # удвоения потолка перестало быть перебором (18.11.2026).
+            {"action": "replace", "text": "# Душа\n\n"
+             + "Я Кара. " * (soul.MAX_SOUL_CHARS // 8 + 50)},
         )
         self.assertIn("replace", result)
         self.assertEqual(soul.read_full(workdir=self.work), before, "файл всё-таки изменился")

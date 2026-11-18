@@ -6,6 +6,7 @@
 """
 
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -23,8 +24,11 @@ class EnvEncodingTests(unittest.TestCase):
         os.environ.pop(KEY, None)
 
     def _written(self, text: str, encoding: str) -> Path:
-        folder = tempfile.mkdtemp(prefix="kara_env_")
-        path = Path(folder) / ".env"
+        # Каталог убираем за собой: раньше он оставался навсегда — в %TEMP%
+        # накопилось 1 059 пустых kara_env_* (найдено 18.11.2026).
+        folder = Path(tempfile.mkdtemp(prefix="kara_env_"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = folder / ".env"
         path.write_bytes(text.encode(encoding))
         return path
 

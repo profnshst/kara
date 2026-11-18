@@ -204,9 +204,12 @@ class RequestMarkTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_negative_control_without_marks(self):
         """Если формирование метки убрать, метки исчезают — позитивный тест упал бы."""
         llm = make_llm([response("ответ")])
-        with mock.patch.object(llm_mod.clock, "mark", lambda text, ts: text), mock.patch.object(
-            llm_mod, "SEARCH_MAX_TURNS", 0
-        ):
+        # Подпись двойника обязана повторять живую: у clock.mark теперь есть
+        # третий аргумент — пометка говорящего (note), и жёсткая лямбда на два
+        # аргумента ломала запрос.
+        with mock.patch.object(
+            llm_mod.clock, "mark", lambda text, ts, note="": text
+        ), mock.patch.object(llm_mod, "SEARCH_MAX_TURNS", 0):
             llm.ask("привет", ts="2026-11-07T22:41:00+03:00")
         texts = user_texts(llm._client.completions.calls[0])
         self.assertEqual(texts[0], "привет")

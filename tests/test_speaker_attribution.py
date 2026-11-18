@@ -127,5 +127,105 @@ class DiagnosisTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn("НЕ «говорит хозяин»", source)
 
 
+class SpeakerBriefTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Пометка говорящего в САМОЙ реплике — сильнее инструкции в промпте.
+
+    Живой случай 18.11.2026: голос опознали верно («профиль [8 символов]»,
+    сходство 0.74), но Кара ответила «Спасибо, Анна!» — её тянула история
+    разговора, где так обращались раньше. Инструкция в промпте тонет в 14 000
+    токенов, а пометка стоит рядом с вопросом.
+    """
+
+    def test_owner_brief_names_the_person(self):
+        self.assertEqual(
+            kara_with(match("owner", "Хозяин", 0.74))._speaker_brief(),
+            "говорит Хозяин",
+        )
+
+    def test_wife_brief_names_her(self):
+        self.assertEqual(
+            kara_with(match("owner", "Анна", 0.77))._speaker_brief(),
+            "говорит Анна",
+        )
+
+    def test_unsure_brief_is_marked_as_a_guess(self):
+        brief = kara_with(match("unsure", "Хозяин", 0.55))._speaker_brief()
+        self.assertIn("Хозяин", brief)
+        self.assertIn("неуверенно", brief)
+
+    def test_silent_cases(self):
+        for speaker in (None, match("other", "", 0.2), match("owner", "", 0.7),
+                        match("unsure", "", 0.5)):
+            with self.subTest(speaker=speaker):
+                self.assertEqual(kara_with(speaker)._speaker_brief(), "")
+
+
+class RequestMarkTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Сквозная проверка: пометка доезжает до сообщения, которое уходит модели."""
+
+    def make_llm(self, speaker):
+        from core import llm as llm_mod
+
+        obj = llm_mod.Llm.__new__(llm_mod.Llm)
+        kara = kara_with(speaker)
+        obj.speaker_brief_provider = kara._speaker_brief
+        return obj
+
+    def message(self, speaker, ts="2026-11-18T22:32:00+03:00"):
+        return self.make_llm(speaker)._request_message(
+            {"role": "user", "content": "мне тоже понравился третий вариант", "ts": ts}
+        )["content"]
+
+    def test_time_and_speaker_are_both_in_the_mark(self):
+        text = self.message(match("owner", "Хозяин", 0.74))
+        self.assertIn("18.11.2026 22:32", text)
+        self.assertIn("говорит Хозяин", text)
+        self.assertTrue(text.endswith("мне тоже понравился третий вариант"))
+
+    def test_without_speaker_only_time_stays(self):
+        text = self.message(None)
+        self.assertIn("18.11.2026 22:32", text)
+        self.assertNotIn("говорит", text)
+
+    def test_without_ts_the_speaker_still_marks_the_turn(self):
+        text = self.message(match("owner", "Анна", 0.8), ts=None)
+        self.assertIn("говорит Анна", text)
+        self.assertNotIn("()", text)
+
+    def test_broken_provider_does_not_break_the_request(self):
+        from core import llm as llm_mod
+
+        obj = llm_mod.Llm.__new__(llm_mod.Llm)
+        obj.speaker_brief_provider = lambda: 1 / 0
+        item = obj._request_message({"role": "user", "content": "привет", "ts": None})
+        self.assertEqual(item["content"], "привет")
+
+
+class ClockMarkTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    def test_mark_keeps_working_without_note(self):
+        from core import clock
+
+        self.assertEqual(clock.mark("текст", None), "текст")
+        self.assertEqual(
+            clock.mark("текст", "2026-11-18T22:32:00+03:00"), "(18.11.2026 22:32) текст"
+        )
+
+    def test_mark_with_note(self):
+        from core import clock
+
+        self.assertEqual(
+            clock.mark("текст", "2026-11-18T22:32:00+03:00", "говорит Хозяин"),
+            "(18.11.2026 22:32, говорит Хозяин) текст",
+        )
+
+    def test_empty_note_is_not_shown(self):
+        from core import clock
+
+        self.assertEqual(
+            clock.mark("текст", "2026-11-18T22:32:00+03:00", "   "),
+            "(18.11.2026 22:32) текст",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

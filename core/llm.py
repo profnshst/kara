@@ -611,6 +611,11 @@ class Llm:
         #: Кто обращается (проверка голоса): ядро отдаёт строку для этого хода.
         #: Пустая строка — блок «Кто обращается» в промпт не добавляется.
         self.speaker_provider = None
+        #: Короткая пометка говорящего для метки САМОЙ реплики («говорит Хозяин»).
+        #: Отдельно от speaker_provider: там абзац для системного промпта, здесь
+        #: несколько слов рядом с вопросом — они сильнее, когда история тянет
+        #: модель обращаться к прежнему собеседнику.
+        self.speaker_brief_provider = None
         #: Рабочая папка Кары: ядро отдаёт настоящий путь (Kara._workdir).
         #: Без него модель начинала выдумывать «C:\Users\<имя>\…» (живая жалоба
         #: владельца 11.11.2026: файл не создавался из-за несуществующей папки).
@@ -750,19 +755,42 @@ class Llm:
             return item
         content = item.get("content")
         ts = item.get("ts")
+        note = self._speaker_note()
         if isinstance(content, str):
-            return {"role": "user", "content": clock.mark(content, ts) if ts else content}
+            marked = clock.mark(content, ts, note) if (ts or note) else content
+            return {"role": "user", "content": marked}
         if isinstance(content, list):
             parts = []
             for part in content:
-                if isinstance(part, dict) and part.get("type") == "text" and ts:
+                is_text = isinstance(part, dict) and part.get("type") == "text"
+                if is_text and (ts or note):
                     parts.append(
-                        {"type": "text", "text": clock.mark(str(part.get("text") or ""), ts)}
+                        {
+                            "type": "text",
+                            "text": clock.mark(str(part.get("text") or ""), ts, note),
+                        }
                     )
                 else:
                     parts.append(part)
             return {"role": "user", "content": parts}
         return {"role": "user", "content": content}
+
+    def _speaker_note(self) -> str:
+        """Короткая пометка говорящего для метки реплики: «говорит Хозяин».
+
+        Зачем ПРЯМО В РЕПЛИКЕ, а не только в системном промпте: 18.11.2026 опознание
+        было верным (профиль «[8 символов]», сходство 0.74), но Кара продолжала
+        обращаться к хозяину «Анна» — её тянула история разговора, где так
+        обращались раньше. Инструкция в промпте тонет в 14 000 токенов, а пометка
+        на самой реплике стоит рядом с вопросом, на который модель отвечает.
+        """
+        provider = getattr(self, "speaker_brief_provider", None)
+        if provider is None:
+            return ""
+        try:
+            return str(provider() or "").strip()
+        except Exception:  # noqa: BLE001 — голос не важнее ответа
+            return ""
 
     def _create(self, **kwargs):
         """Запрос к модели с уровнем рассуждений; при отказе — без него.

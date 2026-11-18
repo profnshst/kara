@@ -683,6 +683,10 @@ class Kara:
         self.llm.memory_provider = self._memory_text
         # Кто обращается (проверка голоса) — тоже строка в промпт, но на один ход.
         self.llm.speaker_provider = self._speaker_text
+        # И короткая пометка в метке САМОЙ реплики: инструкция в промпте тонет в
+        # 14 000 токенов, а история разговора тянет модель к прежнему собеседнику
+        # (живой случай 18.11.2026: опознан Хозяин, а ответ «Спасибо, Анна!»).
+        self.llm.speaker_brief_provider = self._speaker_brief
         # Настоящая рабочая папка и правило «файл называй без пути»: без этого
         # модель выдумывала «C:\Users\<имя>\…» (живая жалоба владельца 11.11.2026).
         self.llm.workdir_provider = self._workdir_text
@@ -2609,6 +2613,27 @@ class Kara:
     @staticmethod
     def _speaker_is_other(match) -> bool:
         return str(getattr(match, "verdict", "") or "") == "other"
+
+    def _speaker_brief(self) -> str:
+        """Короткая пометка говорящего для метки реплики: «говорит Хозяин».
+
+        Пусто — метка остаётся только со временем (как было). Нужна потому, что
+        инструкция в системном промпте не всегда перевешивает историю разговора:
+        18.11.2026 голос опознали верно, а Кара всё равно ответила «Спасибо,
+        Анна!». Пометка стоит на самой реплике — рядом с вопросом.
+        """
+        match = getattr(self, "_speaker", None)
+        if match is None:
+            return ""
+        name = str(getattr(match, "name", "") or "").strip()
+        if not name:
+            return ""
+        verdict = str(getattr(match, "verdict", "") or "")
+        if verdict == "owner":
+            return "говорит %s" % name
+        if verdict == "unsure":
+            return "похоже, говорит %s — неуверенно" % name
+        return ""
 
     def _speaker_text(self) -> str:
         """Строка «кто обращается» для промпта. Пусто — блока нет (как раньше).

@@ -398,21 +398,59 @@ def _cmdline(args: list) -> str:
     return '"%s" %s' % (args[0], " ".join(str(a) for a in args[1:]))
 
 
-def _kill_leftovers() -> None:
-    """Гасит оставшиеся процессы Edge (без ошибок, только как уборка)."""
+def _kill_own_tree(process) -> str:
+    """Гасит НАШ Edge вместе с его дочерними процессами. Чужие окна не трогает.
+
+    Раньше здесь стоял `taskkill /IM msedge.exe /T /F` — он закрывал ВСЕ окна Edge
+    владельца, включая вкладки и несохранённые формы (подтверждённый дефект
+    аудита 19.11.2026). Поэтому имя образа не используется вовсе: убиваем только
+    тот процесс, который запустили сами, — по pid, вместе с его деревом
+    (`/T` отбирает процессы по родству, а не по имени).
+
+    Нет своего процесса (не запускали, уже вышел, не смогли опознать) — не гасим
+    ничего и говорим об этом словами: пусть лучше не откроется порт, чем закроются
+    окна человека.
+
+    Возвращает короткую заметку для журнала.
+    """
+    if process is None:
+        return "нашего Edge нет — чужие окна не трогаю"
+    try:
+        alive = process.poll() is None
+    except Exception:  # noqa: BLE001 — чужой объект вместо Popen
+        alive = False
+    if not alive:
+        return "наш Edge уже завершился — уборка не нужна"
+    # Опознать процесс не удалось (нет pid) — не гасим НИЧЕГО: лучше не открыть
+    # порт, чем закрыть окна человека.
+    pid = getattr(process, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        _log.warning("Не удалось опознать наш процесс Edge — уборку пропускаю")
+        return "не смогла опознать наш процесс — чужие окна не трогаю"
     if sys.platform != "win32":
-        return
-    for args in (["taskkill", "/IM", EDGE_EXE, "/T", "/F"], ["taskkill", "/IM", EDGE_EXE, "/F"]):
         try:
-            subprocess.run(
-                args,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+            process.kill()
+            return "наш Edge погашен"
+        except Exception:  # noqa: BLE001
+            return "наш Edge погасить не удалось"
+    try:
+        done = subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        if done.returncode == 0:
+            return "наше дерево Edge погашено (pid %d)" % pid
+        _log.warning("taskkill не справился с нашим Edge (pid %d) — убиваю процесс", pid)
+    except (OSError, subprocess.SubprocessError) as e:
+        _log.warning("Уборка нашего Edge не удалась: %s", e.__class__.__name__)
+    try:
+        process.kill()
+        return "наш Edge погашен точечно (pid %d)" % pid
+    except Exception:  # noqa: BLE001 — чужой процесс не должен ронять нас
+        return "наш Edge погасить не удалось"
 
 
 def _wait_profile_free(seconds: float) -> None:
@@ -1550,12 +1588,15 @@ class Browser:
                 return
             last = "Edge не открыл CDP-порт %d за %.0f с" % (self.port, self.timeout)
             _log.warning("Попытка %d/%d: %s", attempt, LAUNCH_ATTEMPTS, last)
+            # Гасим СВОЁ дерево, пока родитель ещё жив: после его смерти дочерние
+            # процессы остаются и держат профиль, а по имени образа убивать нельзя —
+            # это закрыло бы окна владельца (дефект из аудита 19.11.2026).
+            note = _kill_own_tree(self._proc)
+            _log.info("Уборка перед повтором: %s", note)
             self._terminate()
             if attempt < LAUNCH_ATTEMPTS:
                 # Профиль мог остаться «занятым» после закрытия Edge: тогда новый
                 # запуск с тем же --user-data-dir не открывает отладочный порт.
-                # Убираем остатки, ждём и пробуем снова с новым портом.
-                _kill_leftovers()
                 _wait_profile_free(LAUNCH_RETRY_PAUSE)
                 self.port = _free_port()
                 args = _launch_args(path, self.port, data_dir, self.profile, self.visible)

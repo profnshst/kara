@@ -180,8 +180,17 @@ def _friendly_error(text: str, path=None) -> str:
     return _short(text)
 
 
+#: Найденный PowerShell запоминаем: поиск стоит запуска процесса (~0,7 с), а
+#: зовётся он из каждого перечисления процессов Word — на аварийном пути это
+#: складывалось в секунды (замер 19.11.2026: три перечисления ≈ 5,5 с).
+_POWERSHELL_CACHED = None
+
+
 def _powershell_exe():
     """PowerShell для COM: Windows PowerShell есть везде, pwsh — запасной."""
+    global _POWERSHELL_CACHED
+    if _POWERSHELL_CACHED is not None:
+        return _POWERSHELL_CACHED or None
     for candidate in ("powershell.exe", "pwsh.exe"):
         try:
             subprocess.run(
@@ -190,9 +199,12 @@ def _powershell_exe():
                 stderr=subprocess.DEVNULL,
                 timeout=20,
             )
+            _POWERSHELL_CACHED = candidate
             return candidate
         except (OSError, subprocess.SubprocessError):
             continue
+    # Пустая строка значит «нет» — чтобы не искать заново на каждом вызове.
+    _POWERSHELL_CACHED = ""
     return None
 
 
@@ -268,11 +280,44 @@ def _word_pids_to_kill(
     return ours
 
 
+def _word_pids_fast() -> list:
+    """Есть ли вообще запущенный WINWORD — дёшево, через tasklist.
+
+    Нужен как быстрый фильтр перед дорогим CIM-запросом: tasklist отвечает за
+    0,1–0,3 с, а CIM — за 1,2–1,6 с, и платить это на КАЖДОМ перечислении
+    незачем. Фильтр tasklist не используем намеренно: его имя («IMAGENAME»)
+    переводится в русской Windows, а список процессов разбираем сами.
+    """
+    try:
+        done = subprocess.run(
+            ["tasklist", "/NH", "/FO", "CSV"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # Не вышло дёшево — пусть решает дорогой путь: он же и точнее.
+        return [-1]
+    pids = []
+    for line in _decode(done.stdout).splitlines():
+        parts = [part.strip().strip('"') for part in line.split('","')]
+        if len(parts) >= 2 and parts[0].upper().endswith("WINWORD.EXE"):
+            try:
+                pids.append(int(parts[1]))
+            except ValueError:
+                continue
+    return pids
+
+
 def _word_processes() -> list:
     """Список процессов WINWORD.EXE: pid, командная строка, время создания.
 
     Читаем через CIM (без pywin32). Ошибки не поднимаем: это аварийный путь.
+    Сначала дёшево проверяем, есть ли Word вообще: если нет — сразу пусто, без
+    CIM. Именно этот случай самый частый, и он же был самым медленным.
     """
+    if not _word_pids_fast():
+        return []
     exe = _powershell_exe()
     if exe is None:
         return []

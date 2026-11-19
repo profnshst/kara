@@ -9,6 +9,7 @@ Word на машине владельца установлен, поэтому �
 попадать под `taskkill` ни при каких условиях.
 """
 
+import subprocess
 import sys
 import time
 import unittest
@@ -470,6 +471,57 @@ class WordLiveTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             word_com.page_count(str(self.doc))
         for pid in foreign:
             self.assertNotIn(pid, spy.pids, "наши действия убили чужой Word: %s" % pid)
+
+
+class TimeoutCostTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Аварийный путь должен быть быстрым: он спасает от зависшего Word.
+
+    Найдено 19.11.2026: тест `test_timeout_kills_and_raises` падал не из-за самого
+    таймаута, а из-за цены пути. Три перечисления процессов Word стоили ~5,5 с
+    (каждое — проверка «есть ли PowerShell» плюс CIM-запрос), и «отмена» приходила
+    через 12 с вместо 4,5. Для владельца это значит: Кара молчит лишние восемь
+    секунд там, где Word уже завис.
+    """
+
+    def test_powershell_lookup_is_cached(self):
+        """Проверка «есть ли PowerShell» стоит запуска процесса — её кэшируем."""
+        real_run = word_com.subprocess.run
+        calls = []
+
+        def counting(args, **kwargs):
+            calls.append(args[0] if args else "")
+            return real_run(args, **kwargs)
+
+        saved = word_com._POWERSHELL_CACHED
+        word_com._POWERSHELL_CACHED = None
+        try:
+            with mock.patch.object(word_com.subprocess, "run", counting):
+                first = word_com._powershell_exe()
+                second = word_com._powershell_exe()
+        finally:
+            word_com._POWERSHELL_CACHED = saved
+        self.assertEqual(first, second)
+        self.assertEqual(len(calls), 1, "повторный поиск PowerShell недопустим: %s" % calls)
+
+    def test_no_word_means_no_cim_query(self):
+        """Нет WINWORD — не поднимаем CIM: это и самый частый, и самый долгий путь."""
+
+        def forbidden():
+            raise AssertionError("CIM-запрос подняли, хотя Word не запущен")
+
+        with mock.patch.object(word_com, "_word_pids_fast", lambda: []), mock.patch.object(
+            word_com, "_powershell_exe", forbidden
+        ):
+            self.assertEqual(word_com._word_processes(), [])
+
+    def test_word_present_still_reads_details(self):
+        """Если Word есть — pid читаем как раньше, только без CIM."""
+        fake = subprocess.CompletedProcess(
+            [], 0, '"WINWORD.EXE","4242","Console","1","100 КБ"\r\n'.encode("cp866"), b""
+        )
+        with mock.patch.object(word_com.subprocess, "run", lambda *a, **k: fake):
+            pids = word_com._word_pids_fast()
+        self.assertEqual(pids, [4242])
 
 
 if __name__ == "__main__":

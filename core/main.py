@@ -2354,6 +2354,8 @@ class Kara:
                 return self._tool_format_document(args)
             if name == "excel":
                 return self._tool_excel(args)
+            if name == "office":
+                return self._tool_office(args)
             if name == "browser":
                 return self._tool_browser(args)
             if name == "remember":
@@ -3699,6 +3701,71 @@ class Kara:
             )
         _ok, note = self._word_update_fields(path)
         return " " + note + "."
+
+    def _office_download(self) -> str:
+        """Скачивает офисный движок В ФОНЕ: 295 МБ нельзя качать внутри хода.
+
+        Ход голосовой: пока идёт скачивание, Кара должна отвечать и слушать, а не
+        замирать на минуту. Поэтому запускаем задачу и сразу говорим человеку.
+        """
+        from . import office as office_mod
+
+        ok, why = office_mod.available()
+        if not ok:
+            return why
+        if office_mod.runtime_ready():
+            return "Офисный движок уже скачан и готов."
+        loop = getattr(self, "_loop", None)
+        if loop is None:
+            return "Скачивание сейчас недоступно — попробуй после перезапуска Кары."
+        try:
+            asyncio.run_coroutine_threadsafe(
+                office_mod.download_in_background(self.notify_user), loop
+            )
+        except Exception as e:  # noqa: BLE001 — не начали, так скажем честно
+            _log.warning("Скачивание офисного движка не запустилось: %s", e.__class__.__name__)
+            return "Не смогла начать скачивание: %s" % e.__class__.__name__
+        return (
+            "Скачиваю офисный движок (295 МБ, разово) в фоне — это займёт минуту-другую. "
+            "Скажу, когда будет готово, и тогда посчитаю."
+        )
+
+    def _tool_office(self, args: dict) -> str:
+        """Локальный офисный движок: формулы, PDF, картинки страниц.
+
+        Работает БЕЗ Excel, без модели и без интернета (19.11.2026). Результат
+        всегда ложится в НОВЫЙ файл рядом с исходным: файл владельца не трогаем —
+        движок вообще отказывается писать в существующий путь, и это к лучшему.
+        """
+        from . import office as office_mod
+
+        action = str(args.get("action") or "").strip().lower()
+        if action == "download":
+            return self._office_download()
+        if action not in ("recalculate", "to_pdf", "preview"):
+            return "Не поняла действие: нужно recalculate, to_pdf, preview или download."
+        raw = str(args.get("name") or "").strip()
+        # Word, таблицы и PDF: переводить и рисовать можно любой из них.
+        allowed = XLSX_EXTS if action == "recalculate" else (DOCX_EXTS | XLSX_EXTS | {".pdf"})
+        path, err = self._resolve_file(raw, allowed)
+        if path is None or not path.is_file():
+            return err or "Файл не найден: %s" % raw
+        folder = path.parent
+        try:
+            if action == "recalculate":
+                target = self._unique_path(folder, "%s (посчитано).xlsx" % path.stem)
+                return office_mod.recalculate(str(path), str(target))
+            if action == "to_pdf":
+                target = self._unique_path(folder, "%s.pdf" % path.stem)
+                return office_mod.convert(str(path), str(target))
+            target = self._unique_path(folder, "%s — страницы" % path.stem)
+            dpi = int(args.get("dpi") or office_mod.RENDER_DPI)
+            return office_mod.render_images(str(path), str(target), dpi=dpi)
+        except office_mod.OfficeError as e:
+            return str(e)
+        except Exception as e:  # noqa: BLE001 — движок не важнее разговора
+            _log.warning("Офисная операция %s не удалась: %s", action, e.__class__.__name__)
+            return "Офисная операция не удалась: %s" % e.__class__.__name__
 
     def _tool_excel(self, args: dict) -> str:
         docs_mod = self._docs_module()

@@ -63,7 +63,14 @@ class JournalFileTests(JournalTestCase, unittest.TestCase):
 
     def test_record_is_not_jsonl(self):
         line = self.records().splitlines()[0]
-        self.assertTrue(line.startswith("0") or line.startswith("1"), line)
+        # Заголовок начинается с ДАТЫ и времени (core/tools/journal.py: _header).
+        # Раньше здесь проверялось «начинается с 0 или 1» — то есть с часа, и тест
+        # проходил только с 1-го по 19-е число, а с 20-го падал (найдено 20.11.2026).
+        self.assertRegex(
+            line,
+            r"^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2} · ",
+            "заголовок должен начинаться с даты и времени",
+        )
         self.assertNotIn("{", line, "заголовок должен читаться человеком, а не быть JSON")
 
     def test_record_has_confirmation_and_seconds(self):

@@ -6,6 +6,7 @@
 
 import asyncio
 import base64
+import pathlib
 import unittest
 from unittest import mock
 
@@ -15,7 +16,7 @@ import _kara_testbase  # noqa: F401  (ставит KARA_DATA_DIR до core.*)
 from _kara_testbase import KaraTestCase
 
 from core import main as main_mod
-from core import speech, tts
+from core import paths, speech, tts
 
 #: Реальный кусок mp3 от edge-tts (2,6 КБ ≈ 0,43 с, 24 кГц): нужен, чтобы
 #: проверять настоящий инкрементальный декодер, а не заглушку.
@@ -26,19 +27,24 @@ class FakeCommunicate:
     """Подмена edge_tts.Communicate: отдаёт заранее заданные чанки.
 
     ``served`` считает, сколько чанков сервис уже отдал — по нему видно, что
-    мы не вычитываем весь поток перед первым звуком.
+    мы не вычитываем весь поток перед первым звуком. ``kwargs`` запоминает
+    параметры клиента: Кара обязана передавать СВОИ таймауты (штатный
+    receive_timeout — 60 секунд, из-за него попытки и висели).
     """
 
     chunks = []
     instances = 0
     served = 0
     error_after = None
+    last_kwargs = {}
 
-    def __init__(self, text, voice, boundary=None):
+    def __init__(self, text, voice, boundary=None, **kwargs):
         self.text = text
         self.voice = voice
         self.boundary = boundary
+        self.kwargs = kwargs
         FakeCommunicate.instances += 1
+        FakeCommunicate.last_kwargs = kwargs
 
     async def stream(self):
         for index, item in enumerate(FakeCommunicate.chunks):
@@ -53,6 +59,7 @@ class FakeCommunicate:
         cls.instances = 0
         cls.served = 0
         cls.error_after = error_after
+        cls.last_kwargs = {}
 
 
 def audio_chunk():
@@ -76,10 +83,24 @@ async def collect(agen):
     return [item async for item in agen]
 
 
+def clean_cache():
+    """Чистит кэш фраз: KARA_TEMP_DIR у тестов общий на весь прогон."""
+    folder = paths.TEMP_DIR / tts.CACHE_FOLDER
+    if not folder.exists():
+        return
+    for item in folder.glob("*"):
+        try:
+            item.unlink()
+        except OSError:
+            pass
+
+
 class StreamSynthTests(KaraTestCase, unittest.TestCase):
     """Поток синтеза: куски по мере прихода, слова для липсинка, повторы."""
 
     def engine(self):
+        """Свежий движок и пустой кэш: временный каталог общий на весь прогон."""
+        clean_cache()
         return tts.Tts("ru-RU-SvetlanaNeural")
 
     def patch(self, chunks, error_after=None):
@@ -102,6 +123,121 @@ class StreamSynthTests(KaraTestCase, unittest.TestCase):
         # float32 в диапазоне [-1, 1], а не сырые int16
         self.assertLessEqual(float(numpy.abs(got[0][0]).max()), 1.0)
 
+    # --- кэш коротких фраз (task-94) -------------------------------------
+
+    def cache_files(self, engine):
+        folder = engine._cache_dir()
+        return sorted(folder.glob("*.mp3")) if folder.exists() else []
+
+    def test_short_phrase_is_cached_and_reused(self):
+        """Короткая фраза синтезируется один раз, второй раз — из кэша."""
+        self.patch([word_chunk()] + three_chunks())
+        engine = self.engine()
+
+        first = asyncio.run(collect(engine.synth_stream("Привет")))
+        self.assertTrue(first)
+        self.assertEqual(len(self.cache_files(engine)), 1, "фраза не попала в кэш")
+
+        FakeCommunicate.instances = 0
+        second = asyncio.run(collect(engine.synth_stream("Привет")))
+
+        self.assertTrue(second, "из кэша должен прийти звук")
+        self.assertEqual(FakeCommunicate.instances, 0, "второй раз в сеть не ходим")
+        self.assertEqual(
+            engine.last_stream_words, [{"t": 0.123, "d": 0.5, "w": "привет"}],
+            "слова для липсинка должны прийти из кэша",
+        )
+
+    def test_long_text_is_not_cached(self):
+        """Порог: содержимое разговора в кэш не попадает."""
+        self.patch(three_chunks())
+        engine = self.engine()
+        text = "а" * (tts.CACHE_MAX_CHARS + 1)
+
+        asyncio.run(collect(engine.synth_stream(text)))
+
+        self.assertEqual(self.cache_files(engine), [], "длинный текст в кэше")
+
+    def test_threshold_is_inside_the_agreed_range(self):
+        self.assertGreaterEqual(tts.CACHE_MAX_CHARS, 120)
+        self.assertLessEqual(tts.CACHE_MAX_CHARS, 200)
+
+    def test_cache_key_depends_on_voice(self):
+        """Один текст разными голосами — разные записи кэша."""
+        self.patch(three_chunks())
+        first = self.engine()
+        asyncio.run(collect(first.synth_stream("Привет")))
+
+        other = tts.Tts("ru-RU-DmitryNeural")
+        FakeCommunicate.instances = 0
+        asyncio.run(collect(other.synth_stream("Привет")))
+
+        self.assertEqual(FakeCommunicate.instances, 1, "чужой голос взялся из кэша")
+
+    def test_cache_is_pruned_to_the_limit(self):
+        """Кэш не растёт бесконечно: старые записи удаляются."""
+        self.patch(three_chunks())
+        engine = self.engine()
+        folder = engine._cache_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        for index in range(tts.CACHE_MAX_FILES + 3):
+            stale = folder / ("old%02d.mp3" % index)
+            stale.write_bytes(MP3[:200])
+            stale.with_suffix(".json").write_text("[]", encoding="utf-8")
+
+        asyncio.run(collect(engine.synth_stream("Новая фраза")))
+
+        self.assertLessEqual(len(self.cache_files(engine)), tts.CACHE_MAX_FILES)
+
+    def test_broken_cache_entry_is_ignored(self):
+        """Битый файл в кэше — не повод молчать: синтезируем заново."""
+        self.patch(three_chunks())
+        engine = self.engine()
+        folder = engine._cache_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        mp3, meta = engine._cache_paths("Привет")
+        mp3.write_bytes("не mp3 вовсе".encode("utf-8"))
+        meta.write_text("[]", encoding="utf-8")
+
+        got = asyncio.run(collect(engine.synth_stream("Привет")))
+
+        self.assertTrue(got, "битый кэш должен уступать живому синтезу")
+
+    def test_unwritable_cache_is_harmless(self):
+        """Кэш недоступен — просто синтезируем, без исключений."""
+        self.patch(three_chunks())
+        engine = self.engine()
+
+        def broken():
+            raise OSError("каталог недоступен")
+
+        with mock.patch.object(engine, "_cache_dir", broken):
+            got = asyncio.run(collect(engine.synth_stream("Привет")))
+
+        self.assertTrue(got)
+
+    def test_file_path_uses_cache_and_keeps_it(self):
+        """Файловый путь тоже кэширует; кэш переживает удаление выданного файла."""
+        self.patch(three_chunks())
+        engine = self.engine()
+
+        async def fake_save(text, out):
+            out.write_bytes(MP3)
+            return [{"t": 0.1, "d": 0.2, "w": "привет"}]
+
+        with mock.patch.object(engine, "_synth_once", fake_save):
+            first, words = asyncio.run(engine.synth_cued("Привет"))
+            self.assertTrue(words)
+            cached = self.cache_files(engine)
+            self.assertEqual(len(cached), 1, "файловый путь не заполнил кэш")
+
+            pathlib.Path(first).unlink()  # speak() всегда удаляет выданный mp3
+            self.assertTrue(cached[0].is_file(), "кэш не должен удаляться вместе с выдачей")
+
+            second, again = asyncio.run(engine.synth_cued("Привет"))
+            self.assertTrue(pathlib.Path(second).is_file())
+            self.assertEqual(again, words, "слова из кэша")
+
     def test_first_chunk_does_not_wait_for_the_rest(self):
         """Первый звук берётся из первого куска, а не после всего потока."""
         self.patch(three_chunks())
@@ -120,7 +256,8 @@ class StreamSynthTests(KaraTestCase, unittest.TestCase):
         self.assertLess(served, 3, "поток вычитан целиком до первого звука")
         self.assertEqual(served, 1, "звук должен прийти с первого куска")
 
-    def test_empty_stream_is_retried_then_gives_up(self):
+    def test_empty_stream_is_tried_once_then_file_path(self):
+        """Без аудио — ОДНА попытка: файловый путь быстрее повтора (task-94)."""
         self.patch([])  # сервис не прислал ни байта
         engine = self.engine()
 
@@ -128,8 +265,19 @@ class StreamSynthTests(KaraTestCase, unittest.TestCase):
 
         self.assertEqual(got, [])
         self.assertEqual(
-            FakeCommunicate.instances, tts.ATTEMPTS, "пустой поток надо повторить"
+            FakeCommunicate.instances, 1, "повторять поток нельзя: файл быстрее"
         )
+
+    def test_communicate_gets_our_timeouts(self):
+        """Свои таймауты вместо штатных 10/60 секунд (причина зависаний)."""
+        self.patch(three_chunks())
+        engine = self.engine()
+
+        asyncio.run(collect(engine.synth_stream("Привет")))
+
+        self.assertEqual(FakeCommunicate.last_kwargs.get("connect_timeout"), tts.STREAM_CONNECT_TIMEOUT)
+        self.assertEqual(FakeCommunicate.last_kwargs.get("receive_timeout"), tts.STREAM_RECEIVE_TIMEOUT)
+        self.assertLess(tts.STREAM_RECEIVE_TIMEOUT, 10, "штатные 60 с — источник хвостов")
 
     def test_break_after_audio_marks_stream_broken(self):
         self.patch(three_chunks(), error_after=1)  # звук был, потом обрыв
@@ -141,14 +289,14 @@ class StreamSynthTests(KaraTestCase, unittest.TestCase):
         self.assertTrue(engine.last_stream_broken, "обрыв после звука должен быть заметен")
         self.assertEqual(FakeCommunicate.instances, 1, "после звука повторять нельзя — будет дубль")
 
-    def test_break_before_audio_is_retried(self):
+    def test_break_before_audio_is_not_retried(self):
         self.patch([{"type": "audio", "data": b""}], error_after=0)
         engine = self.engine()
 
         got = asyncio.run(collect(engine.synth_stream("Привет")))
 
         self.assertEqual(got, [])
-        self.assertEqual(FakeCommunicate.instances, tts.ATTEMPTS)
+        self.assertEqual(FakeCommunicate.instances, 1, "одна попытка, дальше файл")
 
     def test_words_are_collected_for_lip_sync(self):
         self.patch([word_chunk("привет", 1234567, 5000000)] + three_chunks())

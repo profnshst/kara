@@ -1,5 +1,8 @@
 import asyncio
+import hashlib
+import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -13,12 +16,30 @@ from . import log, paths
 _log = log.get("kara.tts")
 
 # Сервис edge-tts периодически закрывает поток без единого байта аудио
-# (NoAudioReceived): это транзиентный сбой сервиса, а не ошибка текста —
-# повтор сразу после него обычно успешен. Замерено на реальном сервисе:
-# 2 сбоя на 12 синтезов (~17 %), оба вылечены немедленным повтором.
-# Без повторов Кара молчала примерно в каждой шестой озвучке.
+# (NoAudioReceived): это транзиентный сбой сервиса, а не ошибка текста.
 ATTEMPTS = 3
 RETRY_PAUSE = 0.2
+
+# --- обрывы потока: СВОИ таймауты вместо штатных секунд-минут ----------------
+# Причина задержек, найденная 20.11.2026: у edge_tts.Communicate по умолчанию
+# connect_timeout=10 и receive_timeout=60, а Кара эти параметры не задавала.
+# Поэтому «сервис не прислал аудио» означало зависание до минуты, а попыток
+# потока было три — в живой сессии это дало медиану синтеза 9,2 с и максимум
+# 57,9 с. Замер того же сервиса с этой машины: поток отдаёт ПЕРВЫЙ кусок за
+# 0,78–4,05 с (весь поток 1,1–8,5 с), файловый путь готов за 1,16–1,31 с.
+# Значит свои пределы — секунды: подключение 5 с, чтение 6 с.
+STREAM_CONNECT_TIMEOUT = 5
+STREAM_RECEIVE_TIMEOUT = 6
+
+# --- кэш коротких фраз ------------------------------------------------------
+#: Кэшируем ТОЛЬКО короткие реплики. Смысл: служебные и повторяющиеся фразы
+#: («Готово.», «Сейчас: …», «Секунду…») синтезируются один раз, а содержимое
+#: разговора (пересказы писем, ответы по существу) в кэш не попадает вовсе.
+CACHE_MAX_CHARS = 160
+#: Сколько файлов держим: кэш лежит в KARA_TEMP_DIR и не должен расти бесконечно.
+CACHE_MAX_FILES = 50
+#: Имя каталога кэша внутри KARA_TEMP_DIR.
+CACHE_FOLDER = "tts-cache"
 
 #: Фраза для прогрева: её никто не слышит, важен только поднятый сеанс связи.
 #: Первый синтез в сессии платит за установку соединения — по замерам это
@@ -134,6 +155,20 @@ def _frame_to_pcm(frame):
     return numpy.ascontiguousarray(data, dtype="float32")
 
 
+def _decode_mp3_file(path):
+    """MP3-файл (например, из кэша) -> куски PCM mono float32."""
+    import av  # noqa: PLC0415 — тяжёлый импорт, нужен только на пути звука
+
+    container = av.open(str(path))
+    try:
+        for frame in container.decode(audio=0):
+            pcm = _frame_to_pcm(frame)
+            if pcm.size:
+                yield pcm, int(frame.sample_rate)
+    finally:
+        container.close()
+
+
 class Tts:
     def __init__(self, voice: str):
         self._voice = voice
@@ -141,11 +176,82 @@ class Tts:
         self.used_fallback = False
         #: Прогревали ли синтез в этой сессии (повторный прогрев не нужен).
         self._warmed = False
+        #: Кэш коротких фраз можно выключить (проверки, отладка).
+        self.cache_enabled = True
         #: Слова (WordBoundary) последнего ПОТОКОВОГО синтеза — для липсинка.
         self.last_stream_words = []
         #: Оборвался ли последний поток ПОСЛЕ того, как уже пошёл звук: тогда
         #: вызывающий дополняет остаток фразы из файла.
         self.last_stream_broken = False
+
+    def _communicate(self, text: str):
+        """Клиент сервиса с НАШИМИ таймаутами (штатные — 10 и 60 секунд).
+
+        Одно место создания клиента: и файловый путь, и поток получают один и
+        тот же предел ожидания. Именно из-за штатного receive_timeout=60 попытка
+        без аудио висела до минуты.
+        """
+        return edge_tts.Communicate(
+            text,
+            self._voice,
+            boundary="WordBoundary",
+            connect_timeout=STREAM_CONNECT_TIMEOUT,
+            receive_timeout=STREAM_RECEIVE_TIMEOUT,
+        )
+
+    # --- кэш коротких фраз --------------------------------------------------
+
+    def _cache_dir(self) -> Path:
+        return paths.TEMP_DIR / CACHE_FOLDER
+
+    def _cache_key(self, text: str) -> str:
+        """Ключ кэша: текст + голос (голос не меняется, но пусть будет в ключе)."""
+        raw = ("%s\x00%s" % (self._voice, text)).encode("utf-8")
+        return hashlib.sha1(raw).hexdigest()
+
+    def _cache_paths(self, text: str):
+        base = self._cache_dir() / self._cache_key(text)
+        return base.with_suffix(".mp3"), base.with_suffix(".json")
+
+    def _cache_lookup(self, text: str):
+        """(путь, слова) из кэша или None. Только короткие фразы."""
+        if not self.cache_enabled or len(text) > CACHE_MAX_CHARS:
+            return None
+        try:
+            mp3, meta = self._cache_paths(text)
+            if not mp3.is_file() or mp3.stat().st_size == 0:
+                return None
+            words = json.loads(meta.read_text(encoding="utf-8")) if meta.is_file() else []
+            os.utime(mp3, None)  # отмечаем как «свежий»: чистим давно не нужное
+            return mp3, list(words)
+        except Exception:  # noqa: BLE001 — кэш не важнее синтеза
+            return None
+
+    def _cache_store(self, text: str, data: bytes, words: list) -> None:
+        """Кладёт КОРОТКУЮ фразу в кэш. Любая беда — просто не кэшируем."""
+        if not self.cache_enabled or len(text) > CACHE_MAX_CHARS or not data:
+            return
+        try:
+            folder = self._cache_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            mp3, meta = self._cache_paths(text)
+            mp3.write_bytes(data)
+            meta.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
+            self._cache_prune()
+        except Exception as e:  # noqa: BLE001 — кэш не важнее ответа
+            _log.debug("Кэш фраз не записался: %s", e.__class__.__name__)
+
+    def _cache_prune(self) -> None:
+        """Держим не больше CACHE_MAX_FILES фраз, начиная с самых старых."""
+        try:
+            files = sorted(
+                self._cache_dir().glob("*.mp3"), key=lambda item: item.stat().st_mtime
+            )
+            for old in files[:-CACHE_MAX_FILES] if len(files) > CACHE_MAX_FILES else []:
+                old.unlink(missing_ok=True)
+                old.with_suffix(".json").unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001 — чистка не важнее работы
+            pass
 
     async def warmup(self) -> bool:
         """Готовит синтез заранее: поднимает сеанс связи холостой фразой.
@@ -180,7 +286,7 @@ class Tts:
     async def _synth_once(self, text: str, out: Path) -> list:
         """Одна попытка синтеза; файл каждый раз перезаписывается с нуля."""
         words = []
-        communicate = edge_tts.Communicate(text, self._voice, boundary="WordBoundary")
+        communicate = self._communicate(text)
         with open(out, "wb") as f:
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
@@ -218,6 +324,19 @@ class Tts:
         """
         if not text or not text.strip():
             raise ValueError("нечего синтезировать: пустой текст")
+        # Кэш: одинаковую короткую фразу не синтезируем дважды. Из кэша файл
+        # КОПИРУЕМ — speak() удаляет полученный mp3 после проигрывания, и кэш
+        # нельзя отдавать ему «в руки».
+        cached = self._cache_lookup(text)
+        if cached is not None:
+            cached_path, cached_words = cached
+            try:
+                out = paths.temp_file(prefix=prefix, suffix=".mp3")
+                shutil.copyfile(str(cached_path), str(out))
+                _log.info("Синтез из кэша: %d символов", len(text))
+                return str(out), cached_words
+            except Exception as e:  # noqa: BLE001 — не вышло, синтезируем как обычно
+                _log.debug("Кэш не отдался: %s", e.__class__.__name__)
         out = paths.temp_file(prefix=prefix, suffix=".mp3")
         try:
             last = None
@@ -235,6 +354,10 @@ class Tts:
                             # чтобы Кара не осталась «на запасном» до перезапуска.
                             _log.info("Облачный голос снова работает — возвращаюсь к нему")
                             self.used_fallback = False
+                        try:
+                            self._cache_store(text, out.read_bytes(), words)
+                        except Exception:  # noqa: BLE001 — кэш не важнее ответа
+                            pass
                         return str(out), words
                     last = RuntimeError("сервис вернул ответ без аудио")
                 _log.warning(
@@ -275,16 +398,21 @@ class Tts:
         Тот же голос и та же интонация, что у файлового пути: это тот же поток
         сервиса, просто мы не ждём конца файла. Пустой чанк аудио (у edge-tts
         бывает) пропускаем; если аудио не пришло вовсе — это ошибка, наверх.
+
+        Заодно складывает байты mp3 в кэш: короткая фраза второй раз возьмётся
+        оттуда, без сети.
         """
         self.last_stream_words = []
         codec = _mp3_decoder()
-        communicate = edge_tts.Communicate(text, self._voice, boundary="WordBoundary")
+        communicate = self._communicate(text)
+        raw = bytearray()
         got_audio = False
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 data = chunk["data"]
                 if not data:
                     continue
+                raw += data
                 for packet in codec.parse(data):
                     for frame in codec.decode(packet):
                         pcm = _frame_to_pcm(frame)
@@ -301,6 +429,7 @@ class Tts:
                 )
         if not got_audio:
             raise RuntimeError("сервис вернул поток без аудио")
+        self._cache_store(text, bytes(raw), list(self.last_stream_words))
 
     async def synth_stream(self, text: str):
         """Отдаёт речь КУСКАМИ по мере прихода: (PCM mono float32, частота).
@@ -308,38 +437,53 @@ class Tts:
         Зачем: файловый путь ждёт весь mp3 и только потом начинает говорить —
         отсюда секунды тишины. Здесь первый кусок играется сразу.
 
-        Сбои не выходят наружу исключением: генератор просто заканчивается.
-        Если не пришло НИ ОДНОГО куска — speak() откатится на файловый путь
-        (а тот, при отказе сервиса, — на встроенный голос Windows). Если часть
-        уже сыграна и поток оборвался, вызывающий дополняет остаток из файла.
+        Порядок: кэш короткой фразы → ОДНА попытка потока → файловый путь (его
+        решает speak()). Сбои не выходят наружу исключением: генератор просто
+        заканчивается. Если часть уже сыграна и поток оборвался, вызывающий
+        дополнит остаток из файла (last_stream_broken).
         """
         if not text or not text.strip():
             raise ValueError("нечего синтезировать: пустой текст")
         self.last_stream_broken = False
-        for attempt in range(1, ATTEMPTS + 1):
-            produced = False
+        # Кэш: короткая фраза уже синтезировалась — отдаём её без сети.
+        cached = self._cache_lookup(text)
+        if cached is not None:
+            cached_path, cached_words = cached
+            self.last_stream_words = list(cached_words)
             try:
-                async for pcm, rate in self._stream_once(text):
-                    produced = True
+                for pcm, rate in _decode_mp3_file(cached_path):
                     yield pcm, rate
+                return
             except asyncio.CancelledError:
                 raise
-            except Exception as e:  # noqa: BLE001 — облако шумит, повторяем
-                _log.warning(
-                    "Поток синтеза оборвался (попытка %d/%d): %s",
-                    attempt,
-                    ATTEMPTS,
-                    e.__class__.__name__,
-                )
-                if produced:
-                    # Часть уже звучит: повторять нельзя (будет дубль), поэтому
-                    # помечаем обрыв — вызывающий дополнит остаток из файла.
-                    self.last_stream_broken = True
-                    return
-            else:
-                if produced:
-                    return
-                _log.warning("Поток синтеза без аудио (попытка %d/%d)", attempt, ATTEMPTS)
-            if attempt < ATTEMPTS:
-                await asyncio.sleep(RETRY_PAUSE * attempt)
+            except Exception as e:  # noqa: BLE001 — битый кэш не повод молчать
+                _log.debug("Кэш не прочитался: %s", e.__class__.__name__)
+                self.last_stream_words = []
+        # РОВНО ОДНА попытка потока, без повторов. Обоснование: после неудачи
+        # файловый путь (core/tts.py::_synth_to_file) даёт ТОТ ЖЕ голос за
+        # ~1,3 с, а вторая потоковая попытка стоила бы ещё до 6 с. Прежние три
+        # попытки с штатным receive_timeout=60 с и давали хвосты 20–57 с
+        # (живая сессия 20.11.2026: медиана синтеза 9,2 с, максимум 57,9 с).
+        produced = False
+        agen = self._stream_once(text)
+        try:
+            async for pcm, rate in agen:
+                produced = True
+                yield pcm, rate
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — облако шумит: идём файловым путём
+            _log.info(
+                "Поток синтеза не удался (%s) — играю файловым путём",
+                e.__class__.__name__,
+            )
+            if produced:
+                # Часть уже звучит: повторять нельзя (будет дубль) — помечаем
+                # обрыв, вызывающий дополнит остаток из файла.
+                self.last_stream_broken = True
+        finally:
+            try:
+                await agen.aclose()
+            except Exception:  # noqa: BLE001 — закрытие не важнее ответа
+                pass
         return

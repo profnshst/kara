@@ -916,6 +916,138 @@ class LocalVoiceStatusTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(settings_ui.VOICE_MODE_DEFAULT, config.DEFAULTS["local_voice"])
 
 
+class VoiceIdleTests(SettingsWindowTests):
+    """Простой клона в окне (task-101): минуты рядом с режимом голоса."""
+
+    def idle_widget(self, widget):
+        """Список минут простоя: узнаём по значениям (у режима голоса они свои)."""
+        try:
+            if widget.winfo_class() == "TCombobox":
+                values = [str(item) for item in widget.cget("values")]
+                if values[:2] == list(settings_ui.VOICE_IDLE_CHOICES[:2]):
+                    return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.idle_widget(child)
+            if found is not None:
+                return found
+        return None
+
+    def test_idle_field_is_in_general_tab(self):
+        root = self.build_window()
+        self.assertIn("Освобождать память после, мин:", self.widget_texts(root))
+        self.assertIsNotNone(self.idle_widget(root), "нет поля минут простоя")
+
+    def test_idle_field_shows_current_value(self):
+        kara = self.make_kara()
+        kara.settings["local_voice_idle"] = 15
+        root = self.build_window(kara)
+        field = self.idle_widget(root)
+        self.assertEqual(str(field.get()), "15")
+
+    def test_idle_field_defaults_to_five(self):
+        root = self.build_window()
+        field = self.idle_widget(root)
+        self.assertEqual(str(field.get()), "5")
+
+    def test_idle_minutes_helper_clamps(self):
+        self.assertEqual(settings_ui._idle_minutes(1), 1)
+        self.assertEqual(settings_ui._idle_minutes(60), 60)
+        self.assertEqual(settings_ui._idle_minutes(0), 1)
+        self.assertEqual(settings_ui._idle_minutes(99), 60)
+        self.assertEqual(settings_ui._idle_minutes("ерунда"), 5)
+        self.assertEqual(settings_ui._idle_minutes(None), 5)
+
+
+class VoiceIdleSaveTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
+    """Минуты простоя сохраняются целым числом (и не мусором)."""
+
+    def build_window(self, kara):
+        import tkinter as tk
+
+        original = tk.Tk.mainloop
+        tk.Tk.mainloop = lambda self: None
+        try:
+            root = settings_ui.open_settings_window(kara, asyncio.get_running_loop())
+        except tk.TclError as e:
+            self.skipTest("tkinter недоступен: %s" % e)
+        finally:
+            tk.Tk.mainloop = original
+        self.addCleanup(self._destroy, root)
+        return root
+
+    @staticmethod
+    def _destroy(root):
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def find(self, widget, predicate):
+        try:
+            if predicate(widget):
+                return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.find(child, predicate)
+            if found is not None:
+                return found
+        return None
+
+    async def _save(self, idle_value):
+        kara = RecordingKara()
+        root = self.build_window(kara)
+        field = self.find(root, self._is_idle_widget)
+        self.assertIsNotNone(field, "нет поля минут простоя")
+        field.set(idle_value)
+        save = self.find(root, lambda w: str(w.cget("text")) == "Сохранить")
+        self.assertIsNotNone(save, "нет кнопки «Сохранить»")
+        save.invoke()
+        await asyncio.sleep(0.05)
+        self.assertTrue(kara.patches, "настройки не ушли в ядро")
+        return kara.patches[-1]
+
+    @staticmethod
+    def _is_idle_widget(widget):
+        try:
+            if widget.winfo_class() != "TCombobox":
+                return False
+            values = [str(item) for item in widget.cget("values")]
+            return values[:2] == list(settings_ui.VOICE_IDLE_CHOICES[:2])
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def test_idle_minutes_are_saved_as_int(self):
+        patch = await self._save("20")
+        self.assertEqual(patch.get("local_voice_idle"), 20)
+
+    async def test_garbage_idle_is_saved_as_default(self):
+        patch = await self._save("ерунда")
+        self.assertEqual(patch.get("local_voice_idle"), 5)
+
+
+class VoiceIdleConfigTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Границы настройки простоя — в config.py."""
+
+    def test_default_is_five_minutes(self):
+        self.assertEqual(config.DEFAULTS["local_voice_idle"], 5)
+        self.assertIn("local_voice_idle", config.FIELD_NAMES)
+
+    def test_bounds_are_checked(self):
+        for raw in (1, 5, 60):
+            with self.subTest(raw=raw):
+                merged, errors = config.apply_settings({"local_voice_idle": raw}, config.DEFAULTS)
+                self.assertEqual(errors, {})
+                self.assertEqual(merged["local_voice_idle"], raw)
+        for raw in (0, 61, -3, "ерунда"):
+            with self.subTest(raw=raw):
+                merged, errors = config.apply_settings({"local_voice_idle": raw}, config.DEFAULTS)
+                self.assertIn("local_voice_idle", errors, "должна быть ошибка: %r" % raw)
+                self.assertEqual(merged["local_voice_idle"], 5, "прежнее значение остаётся")
+
+
 class HelperTests(SettingsUiTestCase, unittest.TestCase):
     def test_note_ignores_missing_bridge_and_loop(self):
         settings_ui.note(SimpleNamespace(), None, "текст")  # не бросает

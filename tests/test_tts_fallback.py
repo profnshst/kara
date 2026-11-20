@@ -371,6 +371,7 @@ class FakeLocalVoice:
     health_payload = {"ok": True, "loaded": True, "sample_rate": 24000}
     say_result = None
     instances = []
+    health_error = None
 
     def __init__(self, directory=None, port=None):
         self.directory = directory
@@ -380,12 +381,18 @@ class FakeLocalVoice:
         self.say_result = FakeLocalVoice.say_result
         self.said = []
         self.warmed = False
+        self.warm_error = None
+        self.idle_seconds = []
+        self.health_calls = 0
         FakeLocalVoice.instances.append(self)
 
     def available(self):
         return self.available_ok
 
     def health(self, timeout=None):
+        self.health_calls += 1
+        if FakeLocalVoice.health_error is not None:
+            raise FakeLocalVoice.health_error
         return dict(self.health_payload)
 
     def say_pcm(self, text, timeout=None):
@@ -393,7 +400,13 @@ class FakeLocalVoice:
         return self.say_result
 
     def warm(self, timeout=None):
+        if self.warm_error is not None:
+            raise self.warm_error
         self.warmed = True
+        return True
+
+    def idle(self, seconds, timeout=None):
+        self.idle_seconds.append(int(seconds))
         return True
 
 
@@ -627,6 +640,139 @@ class LocalVoiceClientTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         external.write_bytes(b"x")
         with mock.patch.dict(tts_mod.os.environ, {"KARA_LOCAL_VOICE_PYTHON": str(external)}):
             self.assertTrue(client.available(), "внешний python — рабочий путь, так и живём")
+
+
+class LocalWarmupTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Фоновый прогрев клона и его простой (task-101).
+
+    Замеры 20.11.2026: загрузка модели 11–31 с, выгрузка на 181–183 с простоя —
+    пауза в разговоре наказывала следующий ответ. Теперь модель греется в фоне
+    в начале хода, а простой настраивается из окна.
+    """
+
+    def setUp(self):
+        super().setUp()
+        FakeLocalVoice.instances = []
+        FakeLocalVoice.available_ok = True
+        FakeLocalVoice.health_payload = {"ok": True, "loaded": False}
+        FakeLocalVoice.health_error = None
+        #: Настоящий клиент — для проверки HTTP-разбора (ниже он подменён).
+        self.real_local_voice = tts_mod.LocalVoice
+        patcher = mock.patch.object(tts_mod, "LocalVoice", FakeLocalVoice)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _engine(self, mode="fallback"):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural", local_voice=mode)
+        engine.cache_enabled = False
+        return engine
+
+    def _wait_warm(self, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if FakeLocalVoice.instances and FakeLocalVoice.instances[0].warmed:
+                return True
+            time.sleep(0.02)
+        return bool(FakeLocalVoice.instances and FakeLocalVoice.instances[0].warmed)
+
+    def test_unloaded_model_is_warmed_in_background_without_waiting(self):
+        engine = self._engine()
+        started = time.perf_counter()
+        kicked = engine.kick_local_warmup()
+        elapsed = time.perf_counter() - started
+        self.assertTrue(kicked)
+        self.assertLess(elapsed, 0.2, "ход не должен ждать прогрев: %.2f с" % elapsed)
+        self.assertTrue(self._wait_warm(), "модель так и не прогрелась в фоне")
+        self.assertEqual(FakeLocalVoice.instances[0].health_calls, 1)
+
+    def test_loaded_model_is_not_warmed(self):
+        FakeLocalVoice.health_payload = {"ok": True, "loaded": True}
+        engine = self._engine()
+        self.assertTrue(engine.kick_local_warmup())
+        time.sleep(0.15)
+        self.assertFalse(FakeLocalVoice.instances[0].warmed, "загруженную модель не греем заново")
+
+    def test_without_component_nothing_is_called(self):
+        FakeLocalVoice.available_ok = False
+        engine = self._engine()
+        self.assertFalse(engine.kick_local_warmup())
+        self.assertFalse(engine.push_local_idle(5))
+
+    def test_warm_error_does_not_break_turn(self):
+        FakeLocalVoice.health_payload = {"ok": True, "loaded": False}
+        engine = self._engine()
+        self.assertTrue(engine.kick_local_warmup())
+        FakeLocalVoice.instances[0].warm_error = RuntimeError("служба упала")
+        time.sleep(0.2)
+        self.assertFalse(engine._local_warming, "флаг прогрева должен сняться")
+
+    def test_health_error_is_swallowed(self):
+        FakeLocalVoice.health_error = RuntimeError("нет связи")
+        engine = self._engine()
+        self.assertTrue(engine.kick_local_warmup())
+        time.sleep(0.2)
+        self.assertFalse(FakeLocalVoice.instances[0].warmed)
+        self.assertFalse(engine._local_warming)
+
+    def test_health_is_checked_no_more_than_once_per_interval(self):
+        engine = self._engine()
+        self.assertTrue(engine.kick_local_warmup())
+        self._wait_warm()
+        self.assertFalse(engine.kick_local_warmup(), "второй раз в окне интервала не проверяем")
+        self.assertEqual(FakeLocalVoice.instances[0].health_calls, 1)
+
+    def test_idle_is_pushed_as_seconds(self):
+        engine = self._engine()
+        self.assertTrue(engine.push_local_idle(7))
+        self.assertEqual(FakeLocalVoice.instances[0].idle_seconds, [420])
+
+    def test_idle_ignores_garbage(self):
+        engine = self._engine()
+        self.assertFalse(engine.push_local_idle("ерунда"))
+        self.assertFalse(engine.push_local_idle(0))
+        self.assertTrue(
+            all(not item.idle_seconds for item in FakeLocalVoice.instances),
+            "мусор не должен уходить в компонент",
+        )
+
+    def test_idle_unknown_endpoint_is_not_an_error(self):
+        """Старый компонент без /idle: 404 — просто живём дальше."""
+        with mock.patch.object(tts_mod, "LocalVoice", self.real_local_voice):
+            client = tts_mod.LocalVoice(str(self.tmp))
+            with mock.patch.object(
+                client, "_request", lambda path, payload=None, timeout=None: (404, {}, b"")
+            ):
+                self.assertFalse(client.idle(300))
+
+    def test_core_pushes_idle_on_settings_change(self):
+        """Ядро выставляет простой при применении настроек (и при старте)."""
+        from core import main as main_mod
+
+        engine = self._engine()
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.tts = engine
+        kara.settings = {}
+        kara.apply_voice_policy(
+            {"local_voice": "fallback", "local_voice_dir": "", "local_voice_idle": 3}
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not FakeLocalVoice.instances[0].idle_seconds:
+            time.sleep(0.02)
+        self.assertEqual(FakeLocalVoice.instances[0].idle_seconds, [180])
+
+    def test_core_does_not_push_idle_when_voice_off(self):
+        from core import main as main_mod
+
+        engine = self._engine(mode="off")
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.tts = engine
+        kara.settings = {}
+        kara.apply_voice_policy({"local_voice": "off", "local_voice_idle": 3})
+        time.sleep(0.15)
+        self.assertTrue(
+            all(not item.idle_seconds for item in FakeLocalVoice.instances),
+            "при выключенном голосе простой в компонент не шлём",
+        )
 
 
 if __name__ == "__main__":

@@ -1720,6 +1720,13 @@ class Kara:
         """
         # Новый ход: подробности в окно показываем заново, но один раз.
         self._details_shown = False
+        # Локальный клон: если модель выгружена — греем её В ФОНЕ, ответ не ждёт
+        # (загрузка 11–31 с, а пауза в разговоре дольше трёх минут выгружала
+        # модель и наказывала следующий ответ).
+        try:
+            self.tts.kick_local_warmup()
+        except Exception as e:  # noqa: BLE001 — прогрев не важнее ответа
+            _log.debug("Фоновый прогрев клона не запустился: %s", e.__class__.__name__)
         shot = self.pending_shot
         self.pending_shot = None
         self.note_known_urls(text)
@@ -2639,6 +2646,10 @@ class Kara:
                 " выключено" if self.tts.local_voice == "always" else "",
                 "" if self.tts.local_available() else " (компонент не найден — работаю как раньше)",
             )
+            # Простой компонента: настройка и служба не должны расходиться.
+            # В фоне — сохранение настроек не ждёт сеть; нет компонента или он
+            # не знает /idle — просто живём дальше.
+            self.tts.push_local_idle_async(values.get("local_voice_idle", 5))
 
     @staticmethod
     def _speaker_is_other(match) -> bool:
@@ -4214,6 +4225,11 @@ class Kara:
         loop = asyncio.get_running_loop()
         # Новый ход: подробности в окно показываем заново, но один раз.
         self._details_shown = False
+        # Чат из окна — тоже ход: локальный клон греем в фоне, ответ не ждёт.
+        try:
+            self.tts.kick_local_warmup()
+        except Exception as e:  # noqa: BLE001 — прогрев не важнее ответа
+            _log.debug("Фоновый прогрев клона не запустился: %s", e.__class__.__name__)
         # Замер хода: у чата те же этапы, кроме записи и распознавания.
         self._turn_timer = speech.TurnTimer().start("чат")
         timer = self._turn_timer

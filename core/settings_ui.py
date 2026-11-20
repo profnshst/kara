@@ -36,6 +36,22 @@ VOICE_MODE_LABELS = (
 )
 VOICE_MODE_BY_LABEL = {label: value for value, label in VOICE_MODE_LABELS}
 VOICE_MODE_DEFAULT = "fallback"
+#: Простой локального голоса по умолчанию, минуты (границы — как в config.py).
+DEFAULT_VOICE_IDLE_MINUTES = 5
+VOICE_IDLE_MIN_MINUTES = 1
+VOICE_IDLE_MAX_MINUTES = 60
+#: Что предлагаем в списке: любые минуты от 1 до 60 допустимы (config.py),
+#: но выбирать «37» из списка на 60 строк неудобно — даём разумные ступени.
+VOICE_IDLE_CHOICES = ("1", "2", "3", "5", "10", "15", "20", "30", "45", "60")
+
+
+def _idle_minutes(value) -> int:
+    """Минуты простоя из настроек: непонятное значение — по умолчанию."""
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_VOICE_IDLE_MINUTES
+    return min(max(minutes, VOICE_IDLE_MIN_MINUTES), VOICE_IDLE_MAX_MINUTES)
 
 
 def voice_mode_label(value) -> str:
@@ -787,6 +803,29 @@ def _build_general_tab(frame, kara, loop):
     voice_box.grid(row=row, column=1, columnspan=2, sticky="ew", pady=(10, 4))
     row += 1
 
+    # Простой клона (task-101): модель занимает 1,8 ГБ, поэтому её выгружают
+    # после паузы. Значение уходит в компонент через POST /idle, а при начале
+    # хода Кара греет модель заранее в фоне.
+    ttk.Label(frame, text="Освобождать память после, мин:").grid(
+        row=row, column=0, sticky="w", pady=(6, 4)
+    )
+    idle_minutes = _idle_minutes(cur.get("local_voice_idle", DEFAULT_VOICE_IDLE_MINUTES))
+    idle_choices = list(VOICE_IDLE_CHOICES)
+    if str(idle_minutes) not in idle_choices:
+        # Значение из файла настроек не теряем, даже если его нет в списке.
+        idle_choices.append(str(idle_minutes))
+    idle_var = tk.StringVar(value=str(idle_minutes))
+    ttk.Combobox(
+        frame, textvariable=idle_var, values=idle_choices, state="readonly", width=5
+    ).grid(row=row, column=1, sticky="w", pady=(6, 4))
+    ttk.Label(
+        frame,
+        text="простой, после которого локальный голос освобождает память (1–60)",
+        foreground="#666666",
+        justify="left",
+    ).grid(row=row, column=2, sticky="w", padx=(8, 0), pady=(6, 4))
+    row += 1
+
     voice_note = ttk.Label(
         frame, text="Локальный голос: проверяю…", foreground="#666666", justify="left"
     )
@@ -919,6 +958,8 @@ def _build_general_tab(frame, kara, loop):
             # Голос: подпись списка → значение настройки (off/fallback/always).
             # Непонятная подпись не сохраняется как мусор — остаётся «автоматически».
             "local_voice": VOICE_MODE_BY_LABEL.get(voice_var.get(), VOICE_MODE_DEFAULT),
+            # Простой клона: непонятное значение из поля не сохраняем мусором.
+            "local_voice_idle": _idle_minutes(idle_var.get()),
         }
         _, errors = apply_settings(patch, kara.settings)
         if errors:

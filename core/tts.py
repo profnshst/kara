@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -157,6 +158,10 @@ LOCAL_VOICE_PROBE_TIMEOUT = 1.5
 LOCAL_VOICE_SAY_TIMEOUT = 25.0
 #: Прогрев грузит модель (16 с) — это фоновая задача, предел щедрый.
 LOCAL_VOICE_WARM_TIMEOUT = 90.0
+#: Как часто можно спрашивать /health «загружена ли модель» при начале хода:
+#: дёргать службу на каждом ходу незачем (замеры: загрузка 11–31 с, простой
+#: 181–183 с — пауза в разговоре не должна наказывать следующий ответ).
+LOCAL_VOICE_HEALTH_INTERVAL = 5.0
 
 
 def _local_voice_dir(directory=None) -> Path:
@@ -305,6 +310,30 @@ class LocalVoice:
         _log.info("Прогрев локального голоса: %s", "готов" if ok else "отказ")
         return ok
 
+    def idle(self, seconds: int, timeout=LOCAL_VOICE_PROBE_TIMEOUT) -> bool:
+        """POST /idle: через сколько секунд простоя освобождать память.
+
+        Старый компонент может не знать этого эндпоинта (404) — это не ошибка:
+        просто оставляем его политику как есть и живём дальше.
+        """
+        try:
+            status, _headers, _body = self._request(
+                "/idle", {"seconds": int(seconds)}, timeout=timeout
+            )
+        except urllib.error.HTTPError as e:
+            _log.debug("Компонент не знает /idle (%s) — оставляю его простой как есть", e.code)
+            return False
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            _log.debug("Простой локального голоса не выставлен (%s)", e.__class__.__name__)
+            return False
+        ok = status == 200
+        _log.info(
+            "Простой локального голоса: %d с%s",
+            int(seconds),
+            "" if ok else " (компонент ответил %s)" % status,
+        )
+        return ok
+
 
 def _mp3_decoder():
     """Инкрементальный декодер MP3.
@@ -389,6 +418,10 @@ class Tts:
         self.local_voice_port = local_voice_port
         #: Клиент компонента создаётся лениво: пока он не нужен, сети нет.
         self._local = None
+        #: Когда последний раз спрашивали /health «загружена ли модель».
+        self._local_checked_at = 0.0
+        #: Идёт ли фоновый прогрев прямо сейчас (второй не запускаем).
+        self._local_warming = False
 
     def apply_local_voice(self, mode, directory: str = "", port=None) -> None:
         """Применяет настройки голоса на ходу (без перезапуска Кары)."""
@@ -415,6 +448,78 @@ class Tts:
     def cloud_allowed(self) -> bool:
         """Можно ли идти в облако: голос не «always» и предохранитель закрыт."""
         return self.local_voice != "always" and not self.cloud_blocked()
+
+    # --- прогрев клона и его простой ----------------------------------------
+
+    def kick_local_warmup(self) -> bool:
+        """Греет модель клона в ФОНЕ, если она выгружена. Не ждёт и не бросает.
+
+        Вызывается в начале хода: ответ уходит облаком за секунду-две, а модель
+        (загрузка 11–31 с) успевает подняться к моменту, когда клон реально
+        понадобится — при приступе облака. Службу спрашиваем не чаще, чем раз в
+        LOCAL_VOICE_HEALTH_INTERVAL секунд: на каждом ходу дёргать незачем.
+        """
+        try:
+            if not self.local_available():
+                return False
+            now = time.monotonic()
+            if now - self._local_checked_at < LOCAL_VOICE_HEALTH_INTERVAL:
+                return False
+            if self._local_warming:
+                return False
+            self._local_checked_at = now
+            self._local_warming = True
+        except Exception as e:  # noqa: BLE001 — прогрев не важнее ответа
+            _log.debug("Проверка прогрева клона не удалась: %s", e.__class__.__name__)
+            return False
+        threading.Thread(
+            target=self._warm_local_if_needed, name="kara-local-warm", daemon=True
+        ).start()
+        return True
+
+    def _warm_local_if_needed(self) -> None:
+        """Тело фонового прогрева: /health → при выгруженной модели /warm."""
+        try:
+            client = self._local_client()
+            health = client.health()
+            if health.get("loaded") is not False:
+                # Модель уже в памяти (или компонент не сообщает состояние) —
+                # грузить 1,8 ГБ заново не нужно.
+                return
+            _log.info("Модель клона выгружена — грею в фоне, ответ не ждёт")
+            if not client.warm():
+                _log.debug("Фоновый прогрев клона не удался")
+        except Exception as e:  # noqa: BLE001 — прогрев не важнее ответа
+            _log.debug("Фоновый прогрев клона не удался: %s", e.__class__.__name__)
+        finally:
+            self._local_warming = False
+
+    def push_local_idle(self, minutes) -> bool:
+        """Выставляет компоненту простой (минуты → секунды). Не бросает.
+
+        Компонента может не быть, а старый может не знать /idle — тогда просто
+        живём дальше: настройка уже сохранена, а служба останется со своей
+        политикой простоя.
+        """
+        try:
+            seconds = int(round(float(minutes) * 60))
+        except (TypeError, ValueError):
+            return False
+        if seconds <= 0:
+            return False
+        try:
+            if not self.local_available():
+                return False
+            return bool(self._local_client().idle(seconds))
+        except Exception as e:  # noqa: BLE001 — настройка важнее службы
+            _log.debug("Простой локального голоса не выставлен: %s", e.__class__.__name__)
+            return False
+
+    def push_local_idle_async(self, minutes) -> None:
+        """То же, но в фоне: сохранение настроек не должно ждать сеть."""
+        threading.Thread(
+            target=self.push_local_idle, args=(minutes,), name="kara-local-idle", daemon=True
+        ).start()
 
     def _communicate(self, text: str):
         """Клиент сервиса с НАШИМИ таймаутами (штатные — 10 и 60 секунд).

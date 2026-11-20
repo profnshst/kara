@@ -1,11 +1,14 @@
 import asyncio
 import hashlib
+import http.client
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import edge_tts
@@ -135,6 +138,174 @@ def remove(path) -> None:
         pass
 
 
+# --- локальный голос (клон Светланы) ----------------------------------------
+# Необязательная отдельная служба на 127.0.0.1. Порядок голоса в Каре:
+# облако (быстро, ~1 с) → этот клон → встроенный голос Windows.
+# Общение — штатным urllib: новых зависимостей в Каре не появляется.
+LOCAL_VOICE_HOST = "127.0.0.1"
+LOCAL_VOICE_PORT = 8756
+#: Имя папки компонента внутри данных Кары (переопределяется KARA_LOCAL_VOICE_DIR).
+LOCAL_VOICE_DIRNAME = "voice-local"
+#: Токен службы лежит в этой папке; без него /health отдаёт только {"ok":true}.
+LOCAL_VOICE_TOKEN = "token.txt"
+#: Частота локального PCM: служба отдаёт float32le, моно, 24 кГц.
+LOCAL_VOICE_RATE = 24000
+#: Проба живости: короткая, чтобы мёртвая служба не задерживала ход.
+LOCAL_VOICE_PROBE_TIMEOUT = 1.5
+#: Синтез: 3–4 с на 6–7 с речи, но после простоя модель грузится 13–16 с —
+#: поэтому предел с запасом (первый ответ после простоя греем заранее).
+LOCAL_VOICE_SAY_TIMEOUT = 25.0
+#: Прогрев грузит модель (16 с) — это фоновая задача, предел щедрый.
+LOCAL_VOICE_WARM_TIMEOUT = 90.0
+
+
+def _local_voice_dir(directory=None) -> Path:
+    """Папка компонента: настройка → KARA_LOCAL_VOICE_DIR → данные Кары."""
+    text = str(directory or os.environ.get("KARA_LOCAL_VOICE_DIR") or "").strip()
+    return Path(text) if text else (paths.DATA_DIR / LOCAL_VOICE_DIRNAME)
+
+
+def _local_voice_python(directory: Path):
+    """Есть ли чем запускать компонент: свой venv или внешний python.
+
+    У компонента может не быть своего venv (сейчас он ходит в чужой через
+    KARA_LOCAL_VOICE_PYTHON). Это нормально; если не нашлось ни того, ни
+    другого — компонента для нас нет, и Кара молча работает как раньше.
+    """
+    candidates = []
+    external = str(os.environ.get("KARA_LOCAL_VOICE_PYTHON") or "").strip()
+    if external:
+        candidates.append(Path(external))
+    candidates += [
+        directory / "venv" / "Scripts" / "python.exe",
+        directory / ".venv" / "Scripts" / "python.exe",
+        directory / "venv" / "bin" / "python",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+class LocalVoice:
+    """Клиент локального компонента голоса (XTTS-клон Светланы).
+
+    Компонент необязателен: нет папки/токена/python или служба молчит — просто
+    отвечаем «нет», и Кара идёт следующей ступенью. Никаких новых зависимостей:
+    только штатный urllib.
+    """
+
+    def __init__(self, directory=None, port=None):
+        self.directory = _local_voice_dir(directory)
+        env_port = str(os.environ.get("KARA_LOCAL_VOICE_PORT") or "").strip()
+        self.port = int(port or env_port or LOCAL_VOICE_PORT)
+        self._token = None
+
+    def token(self) -> str:
+        """Токен службы из token.txt (читается один раз за жизнь объекта)."""
+        if self._token is None:
+            try:
+                self._token = (
+                    self.directory / LOCAL_VOICE_TOKEN
+                ).read_text(encoding="utf-8").strip()
+            except OSError:
+                self._token = ""
+        return self._token
+
+    def available(self) -> bool:
+        """Есть ли компонент: папка, токен и python (свой venv или внешний)."""
+        if not self.directory.is_dir():
+            _log.debug("Локальный голос: нет папки %s", self.directory)
+            return False
+        if not self.token():
+            _log.debug("Локальный голос: нет %s", LOCAL_VOICE_TOKEN)
+            return False
+        if _local_voice_python(self.directory) is None:
+            _log.debug(
+                "Локальный голос: нет python (ни venv в папке, ни KARA_LOCAL_VOICE_PYTHON)"
+            )
+            return False
+        return True
+
+    def _request(self, path: str, payload=None, timeout=LOCAL_VOICE_PROBE_TIMEOUT):
+        """Один запрос к службе: (код, заголовки, тело). Ошибки — наружу."""
+        url = "http://%s:%d%s" % (LOCAL_VOICE_HOST, self.port, path)
+        headers = {"X-Kara-Token": self.token()}
+        data = None
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        request = urllib.request.Request(
+            url, data=data, headers=headers, method="POST" if data is not None else "GET"
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, dict(response.headers), response.read()
+
+    def health(self, timeout=LOCAL_VOICE_PROBE_TIMEOUT) -> dict:
+        """Подробности службы; пусто — если недоступна или ответила не 200."""
+        try:
+            status, _headers, body = self._request("/health", timeout=timeout)
+            if status != 200:
+                return {}
+            payload = json.loads(body.decode("utf-8") or "{}")
+            return payload if isinstance(payload, dict) else {}
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            _log.debug("Локальный голос: /health не ответил (%s)", e.__class__.__name__)
+            return {}
+
+    def say_pcm(self, text: str, timeout=LOCAL_VOICE_SAY_TIMEOUT):
+        """Синтез в сырой float32le mono. Возвращает (массив, частота) или None.
+
+        Ноль конвертаций: служба отдаёт ровно тот формат, который принимает
+        core/audio.py (float32 little-endian, моно, 24 кГц).
+        """
+        try:
+            status, headers, body = self._request(
+                "/say", {"text": text, "format": "pcm"}, timeout=timeout
+            )
+        except urllib.error.HTTPError as e:
+            _log.info("Локальный голос ответил %s — иду следующей ступенью", e.code)
+            return None
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            # ValueError — в том числе «токен не влез в заголовок»: компонент
+            # необязателен, поэтому это просто следующая ступень, а не падение.
+            _log.info(
+                "Локальный голос не ответил (%s) — иду следующей ступенью",
+                e.__class__.__name__,
+            )
+            return None
+        if status != 200 or not body:
+            _log.info("Локальный голос не дал звука (%s) — иду следующей ступенью", status)
+            return None
+        raw = numpy.frombuffer(body, dtype="<f4")
+        if raw.size == 0:
+            _log.info("Локальный голос вернул пустой звук — иду следующей ступенью")
+            return None
+        rate = LOCAL_VOICE_RATE
+        try:
+            rate = int(headers.get("X-Audio-Rate") or LOCAL_VOICE_RATE)
+        except (TypeError, ValueError):
+            rate = LOCAL_VOICE_RATE
+        return numpy.ascontiguousarray(raw, dtype="float32"), rate
+
+    def warm(self, timeout=LOCAL_VOICE_WARM_TIMEOUT) -> bool:
+        """Грузит модель заранее: первый ответ не платит 13–16 с за загрузку."""
+        try:
+            status, _headers, _body = self._request("/warm", {}, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            _log.info("Прогрев локального голоса: отказ %s — работаю как обычно", e.code)
+            return False
+        except (OSError, http.client.HTTPException) as e:
+            _log.info(
+                "Прогрев локального голоса не удался (%s) — работаю как обычно",
+                e.__class__.__name__,
+            )
+            return False
+        ok = status == 200
+        _log.info("Прогрев локального голоса: %s", "готов" if ok else "отказ")
+        return ok
+
+
 def _mp3_decoder():
     """Инкрементальный декодер MP3.
 
@@ -183,12 +354,18 @@ def _decode_mp3_file(path):
         container.close()
 
 
-class _CloudOnBreaker(RuntimeError):
-    """Облако не трогаем: предохранитель открыт. Ведёт прямо к встроенному голосу."""
+class _CloudSkipped(RuntimeError):
+    """Облако не трогаем: предохранитель открыт или голос выключен настройкой."""
 
 
 class Tts:
-    def __init__(self, voice: str):
+    def __init__(
+        self,
+        voice: str,
+        local_voice: str = "fallback",
+        local_voice_dir: str = "",
+        local_voice_port: int = None,
+    ):
         self._voice = voice
         #: True, если последний синтез сделан запасным голосом Windows.
         self.used_fallback = False
@@ -205,6 +382,39 @@ class Tts:
         self._fail_times: list = []
         #: До какого монотонного времени облако не трогаем (0.0 — можно звать).
         self._blocked_until = 0.0
+        #: Политика локального голоса (клон Светланы): off | fallback | always.
+        self.local_voice = str(local_voice or "fallback").strip().lower()
+        #: Папка компонента (пусто — %LOCALAPPDATA%\Kara\voice-local).
+        self.local_voice_dir = str(local_voice_dir or "")
+        self.local_voice_port = local_voice_port
+        #: Клиент компонента создаётся лениво: пока он не нужен, сети нет.
+        self._local = None
+
+    def apply_local_voice(self, mode, directory: str = "", port=None) -> None:
+        """Применяет настройки голоса на ходу (без перезапуска Кары)."""
+        mode = str(mode or "fallback").strip().lower()
+        if mode not in ("off", "fallback", "always"):
+            mode = "fallback"
+        directory = str(directory or "")
+        if (mode, directory, port) != (self.local_voice, self.local_voice_dir, self.local_voice_port):
+            # Папка или порт могли измениться — клиент собираем заново.
+            self._local = None
+        self.local_voice = mode
+        self.local_voice_dir = directory
+        self.local_voice_port = port
+
+    def _local_client(self) -> "LocalVoice":
+        if self._local is None:
+            self._local = LocalVoice(self.local_voice_dir or None, self.local_voice_port)
+        return self._local
+
+    def local_available(self) -> bool:
+        """Включён ли локальный голос и есть ли компонент (без обращения к сети)."""
+        return self.local_voice != "off" and self._local_client().available()
+
+    def cloud_allowed(self) -> bool:
+        """Можно ли идти в облако: голос не «always» и предохранитель закрыт."""
+        return self.local_voice != "always" and not self.cloud_blocked()
 
     def _communicate(self, text: str):
         """Клиент сервиса с НАШИМИ таймаутами (штатные — 10 и 60 секунд).
@@ -276,24 +486,33 @@ class Tts:
             pass
 
     async def warmup(self) -> bool:
-        """Готовит синтез заранее: поднимает сеанс связи холостой фразой.
+        """Готовит синтез заранее: сеанс облака и модель локального голоса.
 
         Зачем: первый синтез в сессии платит за установку соединения (по замерам
-        — секунды), и платить их в момент ответа пользователю незачем. Заодно это
-        проверка, что голос вообще работает, — до того, как человек ждёт ответ.
-        Фразу никто не слышит: файл сразу удаляется.
+        — секунды), а локальный компонент после простоя — ещё и 13–16 с за
+        загрузку модели. Платить это в момент ответа пользователю незачем.
 
         Никогда не бросает исключение: прогрев не важнее самой работы Кары.
-        Возвращает True, если сеанс поднялся. Вызывать лучше фоновой задачей при
+        Возвращает True, если голос готов. Вызывать лучше фоновой задачей при
         старте, чтобы не задерживать запуск.
         """
         if self._warmed:
             return True
+        started = time.monotonic()
+        local_ready = await self._warm_local()
+        if self.local_voice == "always":
+            # Облако выключено настройкой: греем только клон.
+            self._warmed = local_ready
+            _log.info(
+                "Прогрев синтеза (локальный голос): %.2f с (%s)",
+                time.monotonic() - started,
+                "готов" if local_ready else "не удался",
+            )
+            return local_ready
         if self.cloud_blocked():
             # Облако на предохранителе: прогревать нечего, сеанс не поднимем.
             _log.debug("Прогрев синтеза пропущен: облако на предохранителе")
             return False
-        started = time.monotonic()
         warmed = False
         try:
             path, _words = await self._synth_to_file(WARMUP_TEXT)
@@ -308,6 +527,19 @@ class Tts:
             "готов" if warmed else "не удался",
         )
         return warmed
+
+    async def _warm_local(self) -> bool:
+        """Греет локальный компонент в фоне: первый ответ не платит 13–16 с."""
+        if not self.local_available():
+            return False
+        loop = asyncio.get_running_loop()
+        try:
+            return bool(
+                await loop.run_in_executor(None, self._local_client().warm)
+            )
+        except Exception as e:  # noqa: BLE001 — компонент необязателен
+            _log.info("Прогрев локального голоса не удался (%s)", e.__class__.__name__)
+            return False
 
     async def _synth_once(self, text: str, out: Path) -> list:
         """Одна попытка синтеза; файл каждый раз перезаписывается с нуля."""
@@ -400,13 +632,14 @@ class Tts:
                 _log.debug("Кэш не отдался: %s", e.__class__.__name__)
         out = paths.temp_file(prefix=prefix, suffix=".mp3")
         try:
-            if self.cloud_blocked():
-                # Предохранитель открыт: не тратим тишину на заведомо мёртвый сервис.
-                _log.debug("Облако на предохранителе — сразу встроенный голос")
-                raise _CloudOnBreaker("облачный синтез на предохранителе")
+            if not self.cloud_allowed():
+                # Облако не трогаем: предохранитель открыт или голос выключен
+                # настройкой — сразу следующая ступень, без тишины.
+                _log.debug("Облако пропущено (режим голоса %s)", self.local_voice)
+                raise _CloudSkipped("облачный синтез пропущен")
             last = None
             for attempt in range(1, ATTEMPTS + 1):
-                if self.cloud_blocked():
+                if not self.cloud_allowed():
                     # Предохранитель открылся на предыдущем отказе: не тратим
                     # ещё ~3 с тишины на заведомо мёртвый сервис.
                     break
@@ -435,16 +668,21 @@ class Tts:
                 _log.warning(
                     "Синтез не удался (попытка %d/%d): %s", attempt, ATTEMPTS, last
                 )
-                if attempt < ATTEMPTS and not self.cloud_blocked():
+                if attempt < ATTEMPTS and self.cloud_allowed():
                     await asyncio.sleep(RETRY_PAUSE)
             if last is None:
-                raise _CloudOnBreaker("облачный синтез на предохранителе")
+                raise _CloudSkipped("облачный синтез пропущен")
             raise last
         except asyncio.CancelledError:
             remove(out)
             raise
         except BaseException as e:  # noqa: BLE001 — облако не отдало аудио
-            # Запасной путь: встроенный голос Windows. Без него Кара молчит
+            # Вторая ступень: локальный клон Светланы (если включён и доступен).
+            local = await self._try_local(text)
+            if local is not None:
+                remove(out)
+                return local
+            # Третья ступень: встроенный голос Windows. Без него Кара молчит
             # ровно тогда, когда сервис недоступен, — а это самое обидное.
             wav = paths.temp_file(prefix="kara_sapi_", suffix=".wav")
             loop = asyncio.get_running_loop()
@@ -455,9 +693,9 @@ class Tts:
                 except Exception as se:  # noqa: BLE001
                     _log.warning("Запасная озвучка не сработала: %s", se.__class__.__name__)
             if ok:
-                if isinstance(e, _CloudOnBreaker):
+                if isinstance(e, _CloudSkipped):
                     # Штатное поведение предохранителя: не пугаем владельца WARNING.
-                    _log.info("Говорю встроенным голосом Windows: облако на предохранителе")
+                    _log.info("Говорю встроенным голосом Windows: облако пропущено")
                 else:
                     _log.warning(
                         "Облачный голос недоступен (%s) — говорю встроенным голосом Windows",
@@ -469,6 +707,66 @@ class Tts:
             remove(out)
             remove(wav)
             raise
+
+    async def _try_local(self, text: str):
+        """Вторая ступень: локальный клон. None — не вышло, идём к встроенному.
+
+        Компонент необязателен и может быть мёртв: сначала короткая проба
+        живости (мёртвая служба не должна задерживать ход), потом сам синтез.
+        """
+        if self.local_voice == "off":
+            return None
+        client = self._local_client()
+        if not client.available():
+            return None
+        loop = asyncio.get_running_loop()
+        try:
+            health = await asyncio.wait_for(
+                loop.run_in_executor(None, client.health),
+                LOCAL_VOICE_PROBE_TIMEOUT + 1.0,
+            )
+        except (asyncio.TimeoutError, Exception):  # noqa: BLE001 — необязательный компонент
+            _log.info("Локальный голос не отвечает — иду на встроенный голос Windows")
+            return None
+        if not health.get("ok", False):
+            _log.info("Локальный голос нездоров — иду на встроенный голос Windows")
+            return None
+        try:
+            result = await asyncio.wait_for(
+                loop.run_in_executor(None, client.say_pcm, text),
+                LOCAL_VOICE_SAY_TIMEOUT + 2.0,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — необязательный компонент
+            _log.info(
+                "Локальный голос не дал звука (%s) — иду на встроенный голос Windows",
+                e.__class__.__name__,
+            )
+            return None
+        if not result:
+            _log.info("Локальный голос не дал звука — иду на встроенный голос Windows")
+            return None
+        pcm, rate = result
+        rate = int(rate or LOCAL_VOICE_RATE)
+        out = paths.temp_file(prefix="kara_local_", suffix=".wav")
+        try:
+            import soundfile as sf  # noqa: PLC0415 — уже в поставке, тяжёлый импорт
+
+            sf.write(str(out), pcm, rate, subtype="FLOAT")
+        except Exception as e:  # noqa: BLE001 — не записалось, значит дальше
+            _log.info(
+                "Локальный звук не записался (%s) — иду на встроенный голос",
+                e.__class__.__name__,
+            )
+            remove(out)
+            return None
+        _log.info(
+            "Говорю локальным голосом (клон Светланы): %.1f с звука, %d Гц",
+            len(pcm) / float(rate or 1),
+            rate,
+        )
+        return str(out), []
 
     async def _stream_once(self, text: str):
         """Один проход потока edge-tts: отдаёт (PCM mono, частота) и копит слова.
@@ -523,10 +821,11 @@ class Tts:
         if not text or not text.strip():
             raise ValueError("нечего синтезировать: пустой текст")
         self.last_stream_broken = False
-        if self.cloud_blocked():
-            # Предохранитель открыт: поток не пробуем, вызывающий сразу возьмёт
-            # встроенный голос (файловый путь тоже видит предохранитель).
-            _log.debug("Поток синтеза пропущен: облако на предохранителе")
+        if not self.cloud_allowed():
+            # Облако не трогаем (предохранитель или режим «always»): поток не
+            # пробуем, вызывающий сразу возьмёт локальный клон либо встроенный
+            # голос (файловый путь видит ту же политику).
+            _log.debug("Поток синтеза пропущен: облако не используется (%s)", self.local_voice)
             return
         # Кэш: короткая фраза уже синтезировалась — отдаём её без сети.
         cached = self._cache_lookup(text)

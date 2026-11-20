@@ -796,6 +796,9 @@ class Kara:
         # Настройки голоса применяем сразу: выключенный модуль не должен даже
         # поднимать движок, а пороги — расходиться с тем, что видит владелец.
         self.apply_voice_settings()
+        # И политику синтеза (облако → локальный клон → встроенный голос):
+        # переключатель local_voice должен работать с первого хода.
+        self.apply_voice_policy()
 
     def note_known_urls(self, *texts) -> None:
         """Запоминает адреса из сообщения пользователя и скачанных страниц."""
@@ -2063,6 +2066,8 @@ class Kara:
                 self.mouse_ptt.set_button(int(self.settings.get("ptt_mouse", 0) or 0))
             # Голос: включение и пороги применяются на ходу, без перезапуска.
             self.apply_voice_settings()
+            # Политика синтеза (облако → клон → встроенный) — тоже на ходу.
+            self.apply_voice_policy()
             # Режим окна применяем сразу: галочка в «Настройках…» должна
             # действовать без перезапуска Кары.
             await self.send_avatar_mode()
@@ -2611,6 +2616,29 @@ class Kara:
                 instance.set_thresholds(low, high)
         except Exception as e:  # noqa: BLE001 — настройки не должны ломать старт
             _log.warning("Настройки голоса не применились: %s", e.__class__.__name__)
+
+    def apply_voice_policy(self, settings=None) -> None:
+        """Переносит политику голоса (облако → клон → встроенный) в синтез.
+
+        Настройки читаются из `local_voice` (off/fallback/always) и
+        `local_voice_dir`. Компонент может отсутствовать — это штатно, поэтому
+        никаких предупреждений: синтез просто идёт ступенью ниже.
+        """
+        values = settings if isinstance(settings, dict) else self.settings
+        try:
+            self.tts.apply_local_voice(
+                values.get("local_voice", "fallback"),
+                values.get("local_voice_dir", ""),
+            )
+        except Exception as e:  # noqa: BLE001 — голос не важнее работы
+            _log.warning("Политика локального голоса не применилась: %s", e.__class__.__name__)
+            return
+        if self.tts.local_voice != "off":
+            _log.info(
+                "Голос: облако%s, локальный клон%s",
+                " выключено" if self.tts.local_voice == "always" else "",
+                "" if self.tts.local_available() else " (компонент не найден — работаю как раньше)",
+            )
 
     @staticmethod
     def _speaker_is_other(match) -> bool:

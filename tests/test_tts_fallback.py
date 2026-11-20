@@ -364,5 +364,270 @@ class BreakerTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(called, [], "поток полез в облако при открытом предохранителе")
 
 
+class FakeLocalVoice:
+    """Подмена локального компонента голоса: в сеть не ходит."""
+
+    available_ok = True
+    health_payload = {"ok": True, "loaded": True, "sample_rate": 24000}
+    say_result = None
+    instances = []
+
+    def __init__(self, directory=None, port=None):
+        self.directory = directory
+        self.port = port
+        self.available_ok = FakeLocalVoice.available_ok
+        self.health_payload = dict(FakeLocalVoice.health_payload)
+        self.say_result = FakeLocalVoice.say_result
+        self.said = []
+        self.warmed = False
+        FakeLocalVoice.instances.append(self)
+
+    def available(self):
+        return self.available_ok
+
+    def health(self, timeout=None):
+        return dict(self.health_payload)
+
+    def say_pcm(self, text, timeout=None):
+        self.said.append(text)
+        return self.say_result
+
+    def warm(self, timeout=None):
+        self.warmed = True
+        return True
+
+
+def _pcm(seconds=0.1, rate=24000):
+    import numpy
+
+    return numpy.zeros(int(seconds * rate), dtype="float32"), rate
+
+
+class LocalVoicePolicyTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Третья ступень голоса (task-98): облако → клон Светланы → встроенный.
+
+    Служба подменяется целиком: в сеть тесты не ходят, звук не играют.
+    """
+
+    def setUp(self):
+        super().setUp()
+        FakeLocalVoice.instances = []
+        FakeLocalVoice.available_ok = True
+        FakeLocalVoice.health_payload = {"ok": True, "loaded": True}
+        FakeLocalVoice.say_result = _pcm()
+        self.sapi_called = []
+        patcher = mock.patch.object(tts_mod, "LocalVoice", FakeLocalVoice)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _engine(self, mode="fallback"):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural", local_voice=mode)
+        engine.cache_enabled = False
+        return engine
+
+    def _cloud_boom(self, counter):
+        async def boom(text, out):
+            counter["calls"] += 1
+            raise RuntimeError("No audio was received")
+
+        return boom
+
+    def _cloud_ok(self, counter):
+        async def ok(text, out):
+            counter["calls"] += 1
+            Path(out).write_bytes(b"ID3" + b"\x00" * 16)
+            return []
+
+        return ok
+
+    def _sapi(self):
+        return (
+            mock.patch.object(tts_mod, "sapi_available", lambda: True),
+            mock.patch.object(
+                tts_mod,
+                "sapi_wav",
+                lambda text, out: self.sapi_called.append(text) or _fake_audio(out),
+            ),
+        )
+
+    def test_off_never_touches_local_component(self):
+        counter = {"calls": 0}
+        engine = self._engine(mode="off")
+        engine._synth_once = self._cloud_ok(counter)
+        path, _ = asyncio.run(engine.synth_cued("проверка"))
+        self.assertTrue(path.endswith(".mp3"), path)
+        self.assertEqual(FakeLocalVoice.instances, [], "выключенный клон не должен даже создаваться")
+        Path(path).unlink()
+
+    def test_component_absent_cloud_works_as_before(self):
+        FakeLocalVoice.available_ok = False
+        counter = {"calls": 0}
+        engine = self._engine()
+        engine._synth_once = self._cloud_ok(counter)
+        path, _ = asyncio.run(engine.synth_cued("проверка"))
+        self.assertTrue(path.endswith(".mp3"), path)
+        self.assertEqual(counter["calls"], 1)
+        self.assertTrue(
+            all(not item.said for item in FakeLocalVoice.instances),
+            "клон не должен синтезировать, когда облако работает",
+        )
+        Path(path).unlink()
+
+    def test_cloud_failure_goes_to_local_clone(self):
+        counter = {"calls": 0}
+        engine = self._engine()
+        engine._synth_once = self._cloud_boom(counter)
+        with self.assertLogs("kara.tts", level="INFO") as logs:
+            with self._sapi()[0], self._sapi()[1]:
+                path, words = asyncio.run(engine.synth_cued("проверка клона"))
+        self.assertTrue(path.endswith(".wav"), "ожидался звук клона: %s" % path)
+        self.assertEqual(words, [], "у клона нет меток слов")
+        self.assertEqual(FakeLocalVoice.instances[0].said, ["проверка клона"])
+        self.assertIn("клон Светланы", "\n".join(logs.output))
+        self.assertFalse(engine.used_fallback, "клон — не запасной голос Windows")
+        self.assertEqual(self.sapi_called, [], "SAPI не нужен, если клон ответил")
+        import soundfile as sf
+
+        data, rate = sf.read(path)
+        self.assertEqual(int(rate), 24000)
+        self.assertGreater(len(data), 0)
+        Path(path).unlink()
+
+    def test_local_failure_falls_to_windows_voice(self):
+        FakeLocalVoice.health_payload = {"ok": False}
+        counter = {"calls": 0}
+        engine = self._engine()
+        engine._synth_once = self._cloud_boom(counter)
+        with self.assertLogs("kara.tts", level="INFO") as logs:
+            with self._sapi()[0], self._sapi()[1]:
+                path, _ = asyncio.run(engine.synth_cued("проверка"))
+        self.assertTrue(path.endswith(".wav"), path)
+        self.assertEqual(self.sapi_called, ["проверка"], "должна была сработать SAPI")
+        self.assertTrue(engine.used_fallback)
+        self.assertIn("нездоров", "\n".join(logs.output))
+        Path(path).unlink()
+
+    def test_local_say_no_audio_falls_to_windows_voice(self):
+        FakeLocalVoice.say_result = None  # как 500/таймаут: звука нет
+        counter = {"calls": 0}
+        engine = self._engine()
+        engine._synth_once = self._cloud_boom(counter)
+        with self.assertLogs("kara.tts", level="INFO") as logs:
+            with self._sapi()[0], self._sapi()[1]:
+                path, _ = asyncio.run(engine.synth_cued("проверка"))
+        self.assertEqual(self.sapi_called, ["проверка"])
+        self.assertIn("не дал звука", "\n".join(logs.output))
+        Path(path).unlink()
+
+    def test_always_never_calls_cloud(self):
+        counter = {"calls": 0}
+        engine = self._engine(mode="always")
+        engine._synth_once = self._cloud_boom(counter)
+        with self._sapi()[0], self._sapi()[1]:
+            path, _ = asyncio.run(engine.synth_cued("только клон"))
+        self.assertEqual(counter["calls"], 0, "в режиме always облако не вызывается")
+        self.assertTrue(path.endswith(".wav"), path)
+        self.assertEqual(FakeLocalVoice.instances[0].said, ["только клон"])
+        Path(path).unlink()
+
+    def test_breaker_open_uses_local_clone_not_windows_voice(self):
+        counter = {"calls": 0}
+        engine = self._engine()
+        engine._synth_once = self._cloud_boom(counter)
+        engine._blocked_until = time.monotonic() + 60.0  # предохранитель открыт
+        with self.assertLogs("kara.tts", level="INFO"):
+            with self._sapi()[0], self._sapi()[1]:
+                path, _ = asyncio.run(engine.synth_cued("приступ облака"))
+        self.assertEqual(counter["calls"], 0, "при открытом предохранителе облако не трогаем")
+        self.assertTrue(path.endswith(".wav"), path)
+        self.assertEqual(FakeLocalVoice.instances[0].said, ["приступ облака"])
+        self.assertEqual(self.sapi_called, [], "клон есть — SAPI не нужна")
+        Path(path).unlink()
+
+    def test_breaker_open_without_component_uses_windows_voice(self):
+        FakeLocalVoice.available_ok = False
+        engine = self._engine()
+        engine._blocked_until = time.monotonic() + 60.0
+        with self._sapi()[0], self._sapi()[1]:
+            path, _ = asyncio.run(engine.synth_cued("без клона"))
+        self.assertEqual(self.sapi_called, ["без клона"])
+        Path(path).unlink()
+
+    def test_warmup_warms_local_component(self):
+        engine = self._engine()
+        engine._synth_once = self._cloud_ok({"calls": 0})
+
+        async def drain():
+            return await engine.warmup()
+
+        asyncio.run(drain())
+        self.assertTrue(FakeLocalVoice.instances[0].warmed, "клон должен прогреваться при старте")
+
+    def test_always_warmup_does_not_warm_cloud(self):
+        counter = {"calls": 0}
+        engine = self._engine(mode="always")
+        engine._synth_once = self._cloud_boom(counter)
+
+        async def drain():
+            return await engine.warmup()
+
+        asyncio.run(drain())
+        self.assertEqual(counter["calls"], 0, "в режиме always облако не греем")
+        self.assertTrue(FakeLocalVoice.instances[0].warmed)
+
+
+class LocalVoiceClientTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Разбор ответа службы: сырой float32le, моно, 24 кГц (без конвертаций)."""
+
+    def _client(self, directory):
+        return tts_mod.LocalVoice(str(directory))
+
+    def _service(self, client, status=200, headers=None, body=b""):
+        return mock.patch.object(
+            client, "_request", lambda path, payload=None, timeout=None: (status, headers or {}, body)
+        )
+
+    def test_pcm_is_float32le_24k(self):
+        import numpy
+
+        samples = numpy.array([0.0, 0.5, -0.5, 1.0], dtype="<f4")
+        client = self._client(self.tmp)
+        with self._service(client, 200, {"X-Audio-Rate": "24000"}, samples.tobytes()):
+            pcm, rate = client.say_pcm("проверка")
+        self.assertEqual(rate, 24000)
+        self.assertEqual(len(pcm), 4)
+        self.assertAlmostEqual(float(pcm[3]), 1.0, places=5)
+        self.assertEqual(str(pcm.dtype), "float32")
+
+    def test_rate_defaults_to_24000_without_header(self):
+        import numpy
+
+        client = self._client(self.tmp)
+        with self._service(client, 200, {}, numpy.zeros(8, dtype="<f4").tobytes()):
+            _pcm, rate = client.say_pcm("проверка")
+        self.assertEqual(rate, 24000)
+
+    def test_service_error_returns_none(self):
+        client = self._client(self.tmp)
+        with self._service(client, 500, {}, b'{"ok":false}'):
+            self.assertIsNone(client.say_pcm("проверка"))
+
+    def test_component_absent_without_folder(self):
+        client = self._client(self.tmp / "нет-такой-папки")
+        self.assertFalse(client.available())
+
+    def test_component_present_with_external_python(self):
+        folder = self.tmp / "voice-local"
+        folder.mkdir()
+        (folder / tts_mod.LOCAL_VOICE_TOKEN).write_text("токен\n", encoding="utf-8")
+        client = self._client(folder)
+        with mock.patch.dict(tts_mod.os.environ, {"KARA_LOCAL_VOICE_PYTHON": ""}):
+            self.assertFalse(client.available(), "без python компонента нет")
+        external = self.tmp / "python.exe"
+        external.write_bytes(b"x")
+        with mock.patch.dict(tts_mod.os.environ, {"KARA_LOCAL_VOICE_PYTHON": str(external)}):
+            self.assertTrue(client.available(), "внешний python — рабочий путь, так и живём")
+
+
 if __name__ == "__main__":
     unittest.main()

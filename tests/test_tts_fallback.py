@@ -234,5 +234,135 @@ class SingleAttemptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertNotIn("WARNING", text)
 
 
+class BreakerTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Предохранитель облака (task-96): при приступе сразу встроенный голос.
+
+    Замер 20.11.2026: сервис отказывал приступами (8 отказов на 8 фраз), отказ
+    приходит за ~3 с. Прежняя схема (три попытки с паузами) давала на ход
+    14–43 с тишины. Теперь: два отказа в окне 30 с → облако не трогаем 60 с.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        self.engine.cache_enabled = False
+
+    def _sapi(self, ok=True):
+        """Подмена встроенного голоса: пишет файл, в сеть/звук не ходит."""
+        return (
+            mock.patch.object(tts_mod, "sapi_available", lambda: True),
+            mock.patch.object(tts_mod, "sapi_wav", lambda text, out: _fake_audio(out) if ok else False),
+        )
+
+    def _cloud_boom(self, counter):
+        async def boom(text, out):
+            counter["calls"] += 1
+            raise RuntimeError("No audio was received")
+
+        return boom
+
+    def test_two_attempts_not_three(self):
+        """Файловый путь: две попытки, пауза 0,5–0,7 с (за 0,2 сервис не очнётся)."""
+        self.assertEqual(tts_mod.ATTEMPTS, 2, "попыток должно быть ровно две")
+        self.assertTrue(
+            0.5 <= tts_mod.RETRY_PAUSE <= 0.7,
+            "пауза повторa должна быть 0,5–0,7 с: %.2f" % tts_mod.RETRY_PAUSE,
+        )
+        counter = {"calls": 0}
+        self.engine._synth_once = self._cloud_boom(counter)
+        avail, wav = self._sapi()
+        with avail, wav:
+            asyncio.run(self.engine.synth_cued("проверка"))
+        self.assertEqual(counter["calls"], 2, "облако спросили %d раз вместо 2" % counter["calls"])
+
+    def test_two_failures_open_breaker_and_next_utterance_skips_cloud(self):
+        """Два отказа в окне → облако не зовём, сразу встроенный голос."""
+        counter = {"calls": 0}
+        self.engine._synth_once = self._cloud_boom(counter)
+        avail, wav = self._sapi()
+        with avail, wav:
+            with self.assertLogs("kara.tts", level="INFO") as logs:
+                asyncio.run(self.engine.synth_cued("первая фраза"))
+                self.assertTrue(self.engine.cloud_blocked(), "предохранитель не открылся")
+                first_calls = counter["calls"]
+                path, words = asyncio.run(self.engine.synth_cued("вторая фраза"))
+            text = "\n".join(logs.output)
+
+        self.assertEqual(path[-4:], ".wav", "вторая фраза должна звучать встроенным голосом")
+        self.assertEqual(counter["calls"], first_calls, "облако всё-таки спросили при открытом предохранителе")
+        self.assertEqual(first_calls, 2)
+        self.assertIn("отключён на 60 с", text)
+        Path(path).unlink()
+
+    def test_breaker_has_no_warning_on_normal_behaviour(self):
+        """Открытие предохранителя — штатное поведение: только INFO."""
+        counter = {"calls": 0}
+        self.engine._synth_once = self._cloud_boom(counter)
+        self.engine._blocked_until = time.monotonic() + 60.0  # предохранитель уже открыт
+        avail, wav = self._sapi()
+        with avail, wav:
+            with self.assertLogs("kara.tts", level="INFO") as logs:
+                asyncio.run(self.engine.synth_cued("проверка"))
+        text = "\n".join(logs.output)
+        self.assertNotIn("WARNING", text, "штатное поведение не должно пугать: %s" % text)
+
+    def test_breaker_expires_and_cloud_is_tried_again(self):
+        """Окно истекло → снова пробуем облако (и успех закрывает предохранитель)."""
+        counter = {"calls": 0}
+
+        async def ok(text, out):
+            counter["calls"] += 1
+            Path(out).write_bytes(b"ID3" + b"\x00" * 16)
+            return []
+
+        self.engine._blocked_until = time.monotonic() - 1.0  # окно истекло
+        self.engine._synth_once = ok
+        path, words = asyncio.run(self.engine.synth_cued("проверка"))
+        self.assertTrue(path.endswith(".mp3"), path)
+        self.assertEqual(counter["calls"], 1, "после окна облако снова должно вызываться")
+        self.assertFalse(self.engine.cloud_blocked(), "успех должен закрывать предохранитель")
+        Path(path).unlink()
+
+    def test_success_resets_failure_counter(self):
+        """Один отказ — не повод: следующий синтез снова идёт в облако."""
+        state = {"calls": 0, "fail_once": True}
+
+        async def flaky(text, out):
+            state["calls"] += 1
+            if state["fail_once"]:
+                state["fail_once"] = False
+                raise RuntimeError("No audio was received")
+            Path(out).write_bytes(b"ID3" + b"\x00" * 16)
+            return []
+
+        self.engine._synth_once = flaky
+        with mock.patch.object(tts_mod, "RETRY_PAUSE", 0):
+            path, words = asyncio.run(self.engine.synth_cued("первая"))
+            self.assertFalse(self.engine.cloud_blocked(), "одного отказа мало для предохранителя")
+            self.assertEqual(self.engine._fail_times, [], "успех должен сбросить счётчик")
+            path2, _ = asyncio.run(self.engine.synth_cued("вторая"))
+        self.assertEqual(state["calls"], 3, "вторая фраза должна снова идти в облако")
+        self.assertTrue(path.endswith(".mp3") and path2.endswith(".mp3"))
+        Path(path).unlink()
+        Path(path2).unlink()
+
+    def test_stream_is_skipped_when_breaker_open(self):
+        """Поток тоже не трогает облако при открытом предохранителе."""
+        self.engine._blocked_until = time.monotonic() + 60.0
+        called = []
+
+        async def stream_once(text):
+            called.append(text)
+            yield None
+
+        self.engine._stream_once = stream_once
+
+        async def drain():
+            return [chunk async for chunk in self.engine.synth_stream("проверка")]
+
+        self.assertEqual(asyncio.run(drain()), [])
+        self.assertEqual(called, [], "поток полез в облако при открытом предохранителе")
+
+
 if __name__ == "__main__":
     unittest.main()

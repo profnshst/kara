@@ -17,8 +17,22 @@ _log = log.get("kara.tts")
 
 # Сервис edge-tts периодически закрывает поток без единого байта аудио
 # (NoAudioReceived): это транзиентный сбой сервиса, а не ошибка текста.
-ATTEMPTS = 3
-RETRY_PAUSE = 0.2
+# Файловый путь: ДВЕ попытки, а не три (замер 20.11.2026: при приступе отказ
+# приходит за ~3 с — третья попытка это ещё ~3 с тишины впустую). Пауза 0,6 с:
+# за 0,2 с сервис не успевает очнуться, а 0,5–0,7 — успевает (повтор проходил).
+ATTEMPTS = 2
+RETRY_PAUSE = 0.6
+
+# --- предохранитель против приступов облака --------------------------------
+# edge-tts — бесплатная неофициальная конечная точка: отказывает приступами
+# (20.11.2026: 8 отказов NoAudioReceived на 8 фраз, при этом в здоровом
+# состоянии ответ 0,8–1,3 с). Долбить сервис и ждать в такой приступ
+# бессмысленно: два отказа в коротком окне — значит дальше будет только
+# тишина, поэтому уходим на встроенный голос Windows и BREAKER_HOLD секунд
+# облако не трогаем. Это штатное поведение: в журнал пишем INFO, не WARNING.
+BREAKER_WINDOW = 30.0   # за какое окно считаем отказы облака, секунды
+BREAKER_THRESHOLD = 2   # столько отказов в окне открывает предохранитель
+BREAKER_HOLD = 60.0     # сколько не трогаем облако, секунды
 
 # --- обрывы потока: СВОИ таймауты вместо штатных секунд-минут ----------------
 # Причина задержек, найденная 20.11.2026: у edge_tts.Communicate по умолчанию
@@ -169,6 +183,10 @@ def _decode_mp3_file(path):
         container.close()
 
 
+class _CloudOnBreaker(RuntimeError):
+    """Облако не трогаем: предохранитель открыт. Ведёт прямо к встроенному голосу."""
+
+
 class Tts:
     def __init__(self, voice: str):
         self._voice = voice
@@ -183,6 +201,10 @@ class Tts:
         #: Оборвался ли последний поток ПОСЛЕ того, как уже пошёл звук: тогда
         #: вызывающий дополняет остаток фразы из файла.
         self.last_stream_broken = False
+        #: Предохранитель облака: времена последних отказов (монотонные секунды).
+        self._fail_times: list = []
+        #: До какого монотонного времени облако не трогаем (0.0 — можно звать).
+        self._blocked_until = 0.0
 
     def _communicate(self, text: str):
         """Клиент сервиса с НАШИМИ таймаутами (штатные — 10 и 60 секунд).
@@ -267,6 +289,10 @@ class Tts:
         """
         if self._warmed:
             return True
+        if self.cloud_blocked():
+            # Облако на предохранителе: прогревать нечего, сеанс не поднимем.
+            _log.debug("Прогрев синтеза пропущен: облако на предохранителе")
+            return False
         started = time.monotonic()
         warmed = False
         try:
@@ -300,6 +326,41 @@ class Tts:
                         }
                     )
         return words
+
+    # --- предохранитель от приступов облака ----------------------------------
+
+    def cloud_blocked(self) -> bool:
+        """Открыт ли предохранитель: облако сейчас не трогаем."""
+        return self._blocked_until > time.monotonic()
+
+    def reset_breaker(self) -> None:
+        """Сбрасывает предохранитель и счётчик отказов (проверки, ручной сброс)."""
+        self._fail_times = []
+        self._blocked_until = 0.0
+
+    def _note_cloud_failure(self) -> None:
+        """Считает отказ облака: два отказа в окне — предохранитель на минуту."""
+        now = time.monotonic()
+        self._fail_times = [t for t in self._fail_times if now - t <= BREAKER_WINDOW]
+        self._fail_times.append(now)
+        if len(self._fail_times) < BREAKER_THRESHOLD or self._blocked_until > now:
+            return
+        self._blocked_until = now + BREAKER_HOLD
+        _log.info(
+            "Облачный синтез отключён на %.0f с: %d отказа за %.0f с — отвечаю "
+            "встроенным голосом Windows",
+            BREAKER_HOLD,
+            len(self._fail_times),
+            BREAKER_WINDOW,
+        )
+
+    def _note_cloud_success(self) -> None:
+        """Успех облака: счётчик отказов сброшен, предохранитель закрыт."""
+        was_blocked = self._blocked_until > 0.0
+        self._fail_times = []
+        self._blocked_until = 0.0
+        if was_blocked:
+            _log.info("Облачный синтез снова работает — возвращаюсь к облачному голосу")
 
     async def synth_cued(self, text: str, prefix: str = "kara_") -> tuple:
         """Синтезирует РЕЧЬ КАРЫ в наш временный каталог; возвращает (путь, слова).
@@ -339,16 +400,26 @@ class Tts:
                 _log.debug("Кэш не отдался: %s", e.__class__.__name__)
         out = paths.temp_file(prefix=prefix, suffix=".mp3")
         try:
+            if self.cloud_blocked():
+                # Предохранитель открыт: не тратим тишину на заведомо мёртвый сервис.
+                _log.debug("Облако на предохранителе — сразу встроенный голос")
+                raise _CloudOnBreaker("облачный синтез на предохранителе")
             last = None
             for attempt in range(1, ATTEMPTS + 1):
+                if self.cloud_blocked():
+                    # Предохранитель открылся на предыдущем отказе: не тратим
+                    # ещё ~3 с тишины на заведомо мёртвый сервис.
+                    break
                 try:
                     words = await self._synth_once(text, out)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
                     last = e
+                    self._note_cloud_failure()
                 else:
                     if out.stat().st_size > 0:
+                        self._note_cloud_success()
                         if self.used_fallback:
                             # Облако вернулось — возвращаемся к основному голосу,
                             # чтобы Кара не осталась «на запасном» до перезапуска.
@@ -360,11 +431,14 @@ class Tts:
                             pass
                         return str(out), words
                     last = RuntimeError("сервис вернул ответ без аудио")
+                    self._note_cloud_failure()
                 _log.warning(
                     "Синтез не удался (попытка %d/%d): %s", attempt, ATTEMPTS, last
                 )
-                if attempt < ATTEMPTS:
-                    await asyncio.sleep(RETRY_PAUSE * attempt)
+                if attempt < ATTEMPTS and not self.cloud_blocked():
+                    await asyncio.sleep(RETRY_PAUSE)
+            if last is None:
+                raise _CloudOnBreaker("облачный синтез на предохранителе")
             raise last
         except asyncio.CancelledError:
             remove(out)
@@ -381,10 +455,14 @@ class Tts:
                 except Exception as se:  # noqa: BLE001
                     _log.warning("Запасная озвучка не сработала: %s", se.__class__.__name__)
             if ok:
-                _log.warning(
-                    "Облачный голос недоступен (%s) — говорю встроенным голосом Windows",
-                    e,
-                )
+                if isinstance(e, _CloudOnBreaker):
+                    # Штатное поведение предохранителя: не пугаем владельца WARNING.
+                    _log.info("Говорю встроенным голосом Windows: облако на предохранителе")
+                else:
+                    _log.warning(
+                        "Облачный голос недоступен (%s) — говорю встроенным голосом Windows",
+                        e,
+                    )
                 self.used_fallback = True
                 remove(out)
                 return str(wav), []
@@ -445,6 +523,11 @@ class Tts:
         if not text or not text.strip():
             raise ValueError("нечего синтезировать: пустой текст")
         self.last_stream_broken = False
+        if self.cloud_blocked():
+            # Предохранитель открыт: поток не пробуем, вызывающий сразу возьмёт
+            # встроенный голос (файловый путь тоже видит предохранитель).
+            _log.debug("Поток синтеза пропущен: облако на предохранителе")
+            return
         # Кэш: короткая фраза уже синтезировалась — отдаём её без сети.
         cached = self._cache_lookup(text)
         if cached is not None:
@@ -473,6 +556,7 @@ class Tts:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 — облако шумит: идём файловым путём
+            self._note_cloud_failure()
             _log.info(
                 "Поток синтеза не удался (%s) — играю файловым путём",
                 e.__class__.__name__,
@@ -481,6 +565,9 @@ class Tts:
                 # Часть уже звучит: повторять нельзя (будет дубль) — помечаем
                 # обрыв, вызывающий дополнит остаток из файла.
                 self.last_stream_broken = True
+        else:
+            if produced:
+                self._note_cloud_success()
         finally:
             try:
                 await agen.aclose()

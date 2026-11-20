@@ -132,7 +132,7 @@ class TtsTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Path(path).read_bytes(), b"B" * 200)
         self.assertEqual(len(words), 1)
         self.assertEqual(len(leftovers(self.tempdir)), 1)
-        self.assertIn("попытка 1/3", "\n".join(logs.output))
+        self.assertIn("попытка 1/%d" % tts.ATTEMPTS, "\n".join(logs.output))
 
     async def test_synth_gives_up_and_cleans_up(self):
         FakeCommunicate.scripts = [[RuntimeError("сервис молчит")]]

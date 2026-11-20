@@ -27,6 +27,64 @@ WINDOW_TITLE = "Настройки — Кара"
 THRESHOLD_STEP = 0.05
 THRESHOLD_MIN = 0.05
 THRESHOLD_MAX = 0.95
+# --- голос: три ступени (task-98/99) --------------------------------------
+#: Подписи режима голоса в окне. Значения — строго из core/config.py.
+VOICE_MODE_LABELS = (
+    ("off", "Только облачный голос"),
+    ("fallback", "Автоматически: облако, при сбое — локальный клон"),
+    ("always", "Только локальный голос (клон)"),
+)
+VOICE_MODE_BY_LABEL = {label: value for value, label in VOICE_MODE_LABELS}
+VOICE_MODE_DEFAULT = "fallback"
+
+
+def voice_mode_label(value) -> str:
+    """Подпись для текущего значения настройки (непонятное — как «автоматически»)."""
+    text = str(value or "").strip().lower()
+    for mode, label in VOICE_MODE_LABELS:
+        if mode == text:
+            return label
+    return dict(VOICE_MODE_LABELS)[VOICE_MODE_DEFAULT]
+
+
+def local_voice_status(directory=None, port=None, timeout: float = 1.5) -> str:
+    """Строка о локальном голосе для настроек: понятно человеку, без падений.
+
+    Смотрит папку компонента и, если он есть, спрашивает /health по loopback с
+    коротким таймаутом. Никогда не бросает: необязательный компонент не должен
+    ломать окно настроек.
+    """
+    try:
+        from .tts import LOCAL_VOICE_TOKEN, LocalVoice
+
+        client = LocalVoice(directory or None, port)
+        folder = client.directory
+        if not folder.is_dir():
+            return (
+                "не установлен (папки voice-local нет). "
+                "Как поставить — в её README.md рядом с папкой."
+            )
+        if not (folder / LOCAL_VOICE_TOKEN).is_file():
+            return "папка есть, но нет token.txt — компонент не готов"
+        if not client.available():
+            return (
+                "установлен, но нет своего python/venv — служба не запустится "
+                "(нужен KARA_LOCAL_VOICE_PYTHON или venv в папке)"
+            )
+        health = client.health(timeout=timeout)
+        if health.get("ok"):
+            loaded = health.get("loaded")
+            if loaded is True:
+                return "установлен, служба запущена, модель загружена"
+            if loaded is False:
+                return "установлен, служба запущена, модель загрузится при первом обращении"
+            return "установлен, служба запущена"
+        return "установлен, служба остановлена"
+    except Exception as e:  # noqa: BLE001 — окно важнее диагностики компонента
+        _log.debug("Состояние локального голоса не проверено: %s", e.__class__.__name__)
+        return "не удалось проверить (компонент необязательный — Кара работает и без него)"
+
+
 #: Пояснение на вкладке «Доступ»: режим говорит про ЗАПИСЬ, чтение свободно везде.
 ACCESS_NOTE = (
     "Читать Кара может где угодно: любой точный путь на любом диске, а файл по имени "
@@ -714,6 +772,60 @@ def _build_general_tab(frame, kara, loop):
     frame.columnconfigure(1, weight=1)
     row += 1
 
+    # Режим голоса (task-98/99): облако → локальный клон → встроенный голос.
+    # Настройка уже применяется на ходу (Kara.apply_voice_policy), окну
+    # достаточно сохранить значение.
+    ttk.Label(frame, text="Голос Кары:").grid(row=row, column=0, sticky="w", pady=(10, 4))
+    voice_var = tk.StringVar(value=voice_mode_label(cur.get("local_voice", VOICE_MODE_DEFAULT)))
+    voice_box = ttk.Combobox(
+        frame,
+        textvariable=voice_var,
+        values=[label for _mode, label in VOICE_MODE_LABELS],
+        state="readonly",
+        width=44,
+    )
+    voice_box.grid(row=row, column=1, columnspan=2, sticky="ew", pady=(10, 4))
+    row += 1
+
+    voice_note = ttk.Label(
+        frame, text="Локальный голос: проверяю…", foreground="#666666", justify="left"
+    )
+    voice_note.grid(row=row, column=0, columnspan=3, sticky="w")
+    row += 1
+    voice_dir = str(cur.get("local_voice_dir", "") or "").strip()
+    if voice_dir:
+        ttk.Label(
+            frame, text="Папка компонента: %s" % voice_dir, foreground="#666666", justify="left"
+        ).grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+
+    def _probe_local_voice() -> None:
+        """Спрашивает /health в фоне: окно не должно ждать сеть.
+
+        В Tk из чужого потока нельзя даже after(): поток только кладёт строку в
+        словарь, а подпись обновляет главный поток по таймеру.
+        """
+        status["text"] = local_voice_status(voice_dir or None)
+
+    def _poll_status() -> None:
+        if status["text"] is None:
+            try:
+                voice_note.after(200, _poll_status)
+            except Exception:  # noqa: BLE001 — окно закрыли
+                pass
+            return
+        try:
+            voice_note.configure(text=status["text"])
+        except Exception:  # noqa: BLE001 — окно закрыли
+            pass
+
+    status = {"text": None}
+    threading.Thread(target=_probe_local_voice, name="kara-voice-status", daemon=True).start()
+    try:
+        voice_note.after(200, _poll_status)
+    except Exception:  # noqa: BLE001 — в проверках без главного цикла
+        pass
+
     autostart_var = tk.BooleanVar(value=_autostart_enabled())
 
     def _autostart_changed() -> None:
@@ -804,6 +916,9 @@ def _build_general_tab(frame, kara, loop):
             "chat_key": vars_["chat_key"].get().lower(),
             "tts_volume": round(vol_var.get() / 100.0, 2),
             "ptt_mouse": MOUSE_PTT_VALUES.get(vars_["ptt_mouse"].get(), 0),
+            # Голос: подпись списка → значение настройки (off/fallback/always).
+            # Непонятная подпись не сохраняется как мусор — остаётся «автоматически».
+            "local_voice": VOICE_MODE_BY_LABEL.get(voice_var.get(), VOICE_MODE_DEFAULT),
         }
         _, errors = apply_settings(patch, kara.settings)
         if errors:

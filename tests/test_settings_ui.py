@@ -673,6 +673,249 @@ class AccessFallbackTests(SettingsUiTestCase, unittest.TestCase):
         self.assertEqual(kara._access_mode(), "read")
 
 
+class VoiceModeWindowTests(SettingsWindowTests):
+    """Режим голоса виден в «Общих» (task-99): три подписи и строка состояния."""
+
+    def voice_combo(self, widget):
+        """Находит список режима голоса по его значениям."""
+        labels = [label for _mode, label in settings_ui.VOICE_MODE_LABELS]
+        try:
+            if widget.winfo_class() == "TCombobox":
+                values = [str(item) for item in widget.cget("values")]
+                if values == labels:
+                    return widget
+        except Exception:  # noqa: BLE001 — у прочих виджетов values нет
+            pass
+        for child in widget.winfo_children():
+            found = self.voice_combo(child)
+            if found is not None:
+                return found
+        return None
+
+    def test_voice_controls_are_in_general_tab(self):
+        root = self.build_window()
+        texts = self.widget_texts(root)
+        self.assertIn("Голос Кары:", texts, "нет подписи списка режима голоса")
+        self.assertTrue(
+            any(str(item).startswith("Локальный голос:") for item in texts),
+            "нет строки состояния компонента",
+        )
+        combo = self.voice_combo(root)
+        self.assertIsNotNone(combo, "нет списка режима голоса")
+        self.assertEqual(str(combo.cget("state")), "readonly", "список должен быть только для выбора")
+
+    def test_voice_combo_shows_current_value(self):
+        """Текущее значение видно в списке: always и значение по умолчанию.
+
+        Два окна строим в разных проверках: у второго корня Tk переменные
+        попадают в чужой интерпретатор (StringVar без master), а в жизни окно
+        настроек одно — проверяем каждое состояние отдельно.
+        """
+        kara = self.make_kara()
+        kara.settings["local_voice"] = "always"
+        root = self.build_window(kara)
+        combo = self.voice_combo(root)
+        self.assertIsNotNone(combo)
+        self.assertEqual(combo.get(), "Только локальный голос (клон)")
+
+    def test_voice_combo_shows_default_value(self):
+        kara = self.make_kara()
+        self.assertEqual(kara.settings["local_voice"], "fallback")
+        root = self.build_window(kara)
+        combo = self.voice_combo(root)
+        self.assertIsNotNone(combo)
+        self.assertEqual(
+            combo.get(), "Автоматически: облако, при сбое — локальный клон"
+        )
+
+    def test_unknown_value_does_not_break_window(self):
+        kara = self.make_kara()
+        kara.settings["local_voice"] = "что-то странное"
+        root = self.build_window(kara)
+        combo = self.voice_combo(root)
+        self.assertIsNotNone(combo, "окно не собралось с непонятным значением")
+        self.assertEqual(
+            combo.get(),
+            "Автоматически: облако, при сбое — локальный клон",
+            "непонятное значение показываем как значение по умолчанию",
+        )
+
+    def test_all_three_labels_present(self):
+        root = self.build_window()
+        combo = self.voice_combo(root)
+        values = [str(item) for item in combo.cget("values")]
+        self.assertEqual(
+            values,
+            ["Только облачный голос",
+             "Автоматически: облако, при сбое — локальный клон",
+             "Только локальный голос (клон)"],
+        )
+
+    def test_custom_component_path_is_shown_as_text(self):
+        kara = self.make_kara()
+        kara.settings["local_voice_dir"] = r"D:\voice-local"
+        root = self.build_window(kara)
+        self.assertIn("Папка компонента: D:\\voice-local", self.widget_texts(root))
+
+
+class RecordingKara(FakeKara):
+    """Ядро-двойник, которое запоминает присланные настройки."""
+
+    def __init__(self):
+        super().__init__()
+        self.patches = []
+
+    async def handle_gui(self, payload):
+        if payload.get("type") == "save_settings":
+            self.patches.append(dict(payload.get("settings") or {}))
+
+
+class VoiceModeSaveTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
+    """Выбор в списке сохраняется правильным значением настройки."""
+
+    def build_window(self, kara):
+        import tkinter as tk
+
+        original = tk.Tk.mainloop
+        tk.Tk.mainloop = lambda self: None
+        try:
+            root = settings_ui.open_settings_window(kara, asyncio.get_running_loop())
+        except tk.TclError as e:  # нет дисплея
+            self.skipTest("tkinter недоступен: %s" % e)
+        finally:
+            tk.Tk.mainloop = original
+        self.addCleanup(self._destroy, root)
+        return root
+
+    @staticmethod
+    def _destroy(root):
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def voice_combo(self, widget):
+        labels = [label for _mode, label in settings_ui.VOICE_MODE_LABELS]
+        try:
+            if widget.winfo_class() == "TCombobox":
+                values = [str(item) for item in widget.cget("values")]
+                if values == labels:
+                    return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.voice_combo(child)
+            if found is not None:
+                return found
+        return None
+
+    def find_by_text(self, widget, text):
+        try:
+            if str(widget.cget("text")) == text:
+                return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.find_by_text(child, text)
+            if found is not None:
+                return found
+        return None
+
+    async def _save_with(self, label):
+        kara = RecordingKara()
+        root = self.build_window(kara)
+        combo = self.voice_combo(root)
+        self.assertIsNotNone(combo, "нет списка режима голоса")
+        combo.set(label)
+        save = self.find_by_text(root, "Сохранить")
+        self.assertIsNotNone(save, "нет кнопки «Сохранить»")
+        save.invoke()
+        await asyncio.sleep(0.05)
+        self.assertTrue(kara.patches, "настройки не ушли в ядро")
+        return kara.patches[-1]
+
+    async def test_choice_always_is_saved(self):
+        patch = await self._save_with("Только локальный голос (клон)")
+        self.assertEqual(patch.get("local_voice"), "always")
+
+    async def test_choice_off_is_saved(self):
+        patch = await self._save_with("Только облачный голос")
+        self.assertEqual(patch.get("local_voice"), "off")
+
+    async def test_choice_fallback_is_saved(self):
+        patch = await self._save_with("Автоматически: облако, при сбое — локальный клон")
+        self.assertEqual(patch.get("local_voice"), "fallback")
+
+    async def test_garbage_label_is_not_saved_as_is(self):
+        kara = RecordingKara()
+        root = self.build_window(kara)
+        combo = self.voice_combo(root)
+        combo.set("какая-то ерунда")  # так подпись может прийти из старого окна
+        save = self.find_by_text(root, "Сохранить")
+        save.invoke()
+        await asyncio.sleep(0.05)
+        self.assertTrue(kara.patches)
+        self.assertEqual(
+            kara.patches[-1].get("local_voice"), "fallback", "мусор не должен сохраняться"
+        )
+
+
+class LocalVoiceStatusTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Строка состояния компонента: понятная и никогда не бросает."""
+
+    def test_missing_component_says_not_installed(self):
+        text = settings_ui.local_voice_status(directory=str(self.tmp / "нет-такой-папки"))
+        self.assertIn("не установлен", text)
+        self.assertIn("README.md", text, "подскажем, где взять компонент")
+
+    def test_folder_without_token(self):
+        folder = self.tmp / "voice-local"
+        folder.mkdir()
+        text = settings_ui.local_voice_status(directory=str(folder))
+        self.assertIn("token.txt", text)
+
+    def test_folder_with_token_but_no_python(self):
+        folder = self.tmp / "voice-local"
+        folder.mkdir()
+        (folder / "token.txt").write_text("токен\n", encoding="utf-8")
+        with mock.patch.dict("os.environ", {"KARA_LOCAL_VOICE_PYTHON": ""}):
+            text = settings_ui.local_voice_status(directory=str(folder))
+        self.assertIn("нет своего python", text)
+
+    def test_installed_with_python_and_closed_service(self):
+        """Служба не запущена: говорим «остановлена», не падая."""
+        folder = self.tmp / "voice-local"
+        folder.mkdir()
+        (folder / "token.txt").write_text("токен\n", encoding="utf-8")
+        external = self.tmp / "python.exe"
+        external.write_bytes(b"x")
+        import socket
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+        probe.close()
+        with mock.patch.dict("os.environ", {"KARA_LOCAL_VOICE_PYTHON": str(external)}):
+            text = settings_ui.local_voice_status(
+                directory=str(folder), port=closed_port, timeout=0.3
+            )
+        self.assertTrue(
+            text.startswith("установлен, служба"),
+            "ожидалась строка про службу: %s" % text,
+        )
+
+    def test_never_raises_on_weird_path(self):
+        weird = str(self.tmp / "файл-а-не-папка")
+        (self.tmp / "файл-а-не-папка").write_text("x", encoding="utf-8")
+        self.assertIsInstance(settings_ui.local_voice_status(directory=weird), str)
+
+    def test_voice_mode_labels_match_config_values(self):
+        """Подписи окна и значения настроек не должны разъезжаться."""
+        values = [mode for mode, _label in settings_ui.VOICE_MODE_LABELS]
+        self.assertEqual(values, ["off", "fallback", "always"])
+        self.assertEqual(settings_ui.VOICE_MODE_DEFAULT, config.DEFAULTS["local_voice"])
+
+
 class HelperTests(SettingsUiTestCase, unittest.TestCase):
     def test_note_ignores_missing_bridge_and_loop(self):
         settings_ui.note(SimpleNamespace(), None, "текст")  # не бросает

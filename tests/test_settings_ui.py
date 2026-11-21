@@ -1072,9 +1072,13 @@ class VoiceEngineWindowTests(SettingsWindowTests):
         self.assertIsNotNone(self.engine_widget(root), "нет списка движка")
 
     def test_engine_list_shows_default(self):
+        """По умолчанию — выбор владельца по слуху (F5), а не быстрый XTTS."""
         root = self.build_window()
         field = self.engine_widget(root)
-        self.assertEqual(field.get(), "Быстрый (XTTS)")
+        self.assertIn("F5", field.get())
+        self.assertEqual(
+            field.get(), settings_ui.voice_engine_label(config.DEFAULTS["local_voice_engine"])
+        )
 
     def test_engine_list_shows_current_value(self):
         kara = self.make_kara()
@@ -1089,7 +1093,7 @@ class VoiceEngineWindowTests(SettingsWindowTests):
         root = self.build_window(kara)
         field = self.engine_widget(root)
         self.assertIsNotNone(field, "окно не собралось с непонятным движком")
-        self.assertEqual(field.get(), "Быстрый (XTTS)", "непонятное показываем как умолчание")
+        self.assertIn("F5", field.get(), "непонятное показываем как умолчание (F5)")
 
     def test_voice_off_explains_when_engine_applies(self):
         kara = self.make_kara()
@@ -1173,7 +1177,7 @@ class VoiceEngineSaveTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase)
 
     async def test_garbage_label_is_not_saved(self):
         patch = await self._save_with("какая-то ерунда")
-        self.assertEqual(patch.get("local_voice_engine"), "xtts-v2")
+        self.assertEqual(patch.get("local_voice_engine"), "f5-ru")
 
 
 class VoiceEngineStatusTests(_kara_testbase.KaraTestCase, unittest.TestCase):
@@ -1214,11 +1218,14 @@ class VoiceEngineStatusTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
 
 class VoiceEngineConfigTests(_kara_testbase.KaraTestCase, unittest.TestCase):
-    """Границы настройки движка — в config.py."""
+    """Умолчание и границы настройки движка — в config.py."""
 
-    def test_default_is_xtts(self):
-        self.assertEqual(config.DEFAULTS["local_voice_engine"], "xtts-v2")
+    def test_default_is_f5_the_owners_choice(self):
+        """По умолчанию F5: владелец выбрал его по слуху (XTTS назвал неприемлемым)."""
+        self.assertEqual(config.DEFAULTS["local_voice_engine"], "f5-ru")
         self.assertIn("local_voice_engine", config.FIELD_NAMES)
+        # И первым в списке движков идёт то же значение — окно не должно врать.
+        self.assertEqual(config.LOCAL_VOICE_ENGINES[0], config.DEFAULTS["local_voice_engine"])
 
     def test_known_values_are_accepted(self):
         for raw in ("xtts-v2", "f5-ru", "F5-RU"):
@@ -1234,7 +1241,7 @@ class VoiceEngineConfigTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             {"local_voice_engine": "ерунда"}, config.DEFAULTS
         )
         self.assertIn("local_voice_engine", errors)
-        self.assertEqual(merged["local_voice_engine"], "xtts-v2")
+        self.assertEqual(merged["local_voice_engine"], "f5-ru")
 
 
 class HelperTests(SettingsUiTestCase, unittest.TestCase):

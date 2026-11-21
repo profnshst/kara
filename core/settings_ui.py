@@ -43,13 +43,15 @@ VOICE_IDLE_MAX_MINUTES = 60
 #: Что предлагаем в списке: любые минуты от 1 до 60 допустимы (config.py),
 #: но выбирать «37» из списка на 60 строк неудобно — даём разумные ступени.
 VOICE_IDLE_CHOICES = ("1", "2", "3", "5", "10", "15", "20", "30", "45", "60")
-#: Движки локального голоса (значения — строго из core/config.py).
+#: Движки локального голоса (значения — строго из core/config.py, порядок как у
+#: LOCAL_VOICE_ENGINES: первым выбор владельца по слуху).
 VOICE_ENGINE_LABELS = (
-    ("xtts-v2", "Быстрый (XTTS)"),
     ("f5-ru", "Красивый (F5) — выбран по слуху, медленнее"),
+    ("xtts-v2", "Быстрый (XTTS)"),
 )
 VOICE_ENGINE_BY_LABEL = {label: value for value, label in VOICE_ENGINE_LABELS}
-VOICE_ENGINE_DEFAULT = "xtts-v2"
+#: Значение по умолчанию — как в config.DEFAULTS (сверяется тестом).
+VOICE_ENGINE_DEFAULT = "f5-ru"
 #: Короткие подписи движка — для строки состояния компонента (там длинные
 #: подписи списка не помещаются).
 VOICE_ENGINE_SHORT = {"xtts-v2": "XTTS (быстрый)", "f5-ru": "F5 (красивый)"}

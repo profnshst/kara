@@ -315,10 +315,31 @@ class PromptSoulTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         # А правила и границы остались в коде.
         self.assertIn("## Твои границы", llm_mod.SYSTEM_PROMPT)
 
+    def test_prompt_requires_feminine_forms_about_herself(self):
+        """Жёсткое правило: о себе только женский род (требование владельца).
+
+        Голос у Кары женский, и мужские формы («сделал», «готов», «проверил»)
+        слышны сразу — это правило живёт в коде, а не в soul.md: файл правит
+        владелец, а правило обязано быть всегда.
+        """
+        prompt = llm_mod.SYSTEM_PROMPT
+        self.assertIn("О себе говори ТОЛЬКО в женском роде", prompt)
+        self.assertIn("я сделала", prompt)
+        self.assertIn("я проверила", prompt)
+        self.assertIn("грубая ошибка", prompt)
+        # И правило идёт в блоке обязательных правил, а не где-то в конце.
+        boundaries = prompt.index("## Твои границы")
+        self.assertLess(prompt.index("О себе говори ТОЛЬКО в женском роде"), boundaries + 400)
+
     def test_without_soul_there_is_a_short_fallback(self):
         prompt = self.make_llm(None)._system_prompt()
         self.assertIn("душа", prompt.lower())
-        self.assertLess(len(prompt), 20000)
+        # Порог — гигиена, а не предел модели: в полном наборе блоки инструментов
+        # из реестра дорастают примерно на 1,8 тыс. знаков, поэтому запас держим
+        # с оглядкой (21 тыс. знаков ≈ 7 тыс. токенов при контексте модели в
+        # десятки тысяч). Если порог придётся поднимать ещё — это повод
+        # пересмотреть промпт, а не молча растить.
+        self.assertLess(len(prompt), 21000)
 
 
 class SoulToolTests(_kara_testbase.KaraTestCase, unittest.TestCase):

@@ -1445,7 +1445,33 @@ class Kara:
     async def _idle(self) -> None:
         """Гарантированно возвращает аватар в покой и запускает уборку памяти."""
         await self._send({"type": "state", "state": "idle"})
+        self.maybe_snapshot_memory()
         self.maybe_compact_memory()
+
+    # --- архив памяти (просьба владельца 21.11.2026) ------------------------
+
+    def maybe_snapshot_memory(self) -> None:
+        """Раз в день делает копию памяти в архив, если память изменилась.
+
+        Копии НЕ уходят в промпт: они лежат отдельно и читаются только по
+        запросу («вспомнить»). Проверка дешёвая — отпечаток файла и дата
+        последней копии, поэтому её можно звать на каждый покой.
+        """
+        today = time.strftime("%Y-%m-%d")
+        if getattr(self, "_memory_snapshot_day", "") == today:
+            return
+        try:
+            result = self._memory_module().snapshot()
+        except Exception as e:  # noqa: BLE001 — архив не важнее разговора
+            _log.warning("Архив памяти: копия не удалась (%s)", e.__class__.__name__)
+            return
+        if not result:
+            # Пометка дня ставится только после удачной копии. Иначе первый же
+            # покой «съедал» день: пустая память или разовый сбой ввода-вывода
+            # отменяли архив до полуночи.
+            return
+        self._memory_snapshot_day = today
+        _log.info("Архив памяти: %s", result)
 
     # --- уборка памяти (просьба владельца 17.11.2026) -----------------------
 
@@ -1488,6 +1514,15 @@ class Kara:
             if not new_text:
                 _log.info("Уборка памяти: модель ничего не вернула — файл не тронут")
                 return
+            # Перед уборкой — копия в архив: уборка может слить или потерять
+            # факты, и к ней всегда должно быть к чему вернуться.
+            try:
+                module.snapshot(force=True, reason="before-compaction")
+            except Exception as e:  # noqa: BLE001 — уборка важнее архива
+                _log.warning(
+                    "Архив памяти: копия перед уборкой не сделана (%s)",
+                    e.__class__.__name__,
+                )
             result = module.replace_all(new_text)
             _log.info("Уборка памяти: %s", result)
             # Прозрачность: владелец должен видеть, что память переписали.
@@ -2941,6 +2976,10 @@ class Kara:
             if result.startswith("Запомнила"):
                 self._note_to_gui("Запомнила: %s" % text)
             return result
+        if action == "recall":
+            query = str(args.get("query") or "").strip()
+            deep = bool(args.get("deep"))
+            return memory_mod.recall(query, deep=deep)
         if action in ("replace", "forget"):
             find = str(args.get("find") or "").strip()
             if not find:
@@ -2954,7 +2993,7 @@ class Kara:
             if result.startswith("Запомнила") or "заменила" in result.lower():
                 self._note_to_gui("Память обновлена: %s" % text)
             return result
-        return "Не поняла действие памяти: нужно add, replace, forget или list."
+        return "Не поняла действие памяти: нужно add, replace, forget, list или recall."
 
     def _save_dir(self) -> Path:
         """Папка для созданных файлов: Documents\\Кара (учитываем OneDrive)."""

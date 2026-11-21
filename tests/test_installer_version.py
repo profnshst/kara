@@ -1,4 +1,4 @@
-"""Контракт установщика (kara.iss + update_stop.ps1).
+r"""Контракт установщика (kara.iss + update_stop.ps1).
 
 Пункт поручения 15.11.2026 про обновление поверх работающей Кары:
 * версия читается из реестра (DisplayVersion); та же/новее — внятный отказ;
@@ -48,6 +48,16 @@ class InstallerVersionTests(unittest.TestCase):
         self.assertIn('Source: "update_stop.ps1"; DestDir: "{tmp}"; Flags: dontcopy', ISS)
         self.assertIn("-InstallDir", ISS)
 
+    def test_stop_path_is_normalized(self):
+        r"""InstallLocation приходит с обратным слэшем; в кавычках он ломает путь.
+
+        Установка 21.11.2026 упала именно так: помощник получил путь с
+        обрезанной кавычкой («...\Kara»), не нашёл папку и молча ничего не
+        погасил — установщик не смог заменить работающий Kara.exe.
+        """
+        self.assertIn("function NormalizeDir", ISS)
+        self.assertIn("AppDir := NormalizeDir(GetAppDir());", ISS)
+
     def test_fresh_install_has_no_check(self):
         """Без установленной версии проверка не мешает первой установке."""
         pos = ISS.index("function InitializeSetup")
@@ -55,8 +65,14 @@ class InstallerVersionTests(unittest.TestCase):
         self.assertIn("Installed = ''", fn)
 
     def test_user_data_not_touched(self):
-        lowered = ISS.lower()
-        section = lowered[lowered.index("[uninstalldelete]"):lowered.index("[code]")]
+        # Секции ищем по строке-заголовку, а не по первому вхождению текста:
+        # «[Code]» упоминается и в комментарии, и такое упоминание раньше
+        # обрезало секцию удаления до пустой строки.
+        start = re.search(r"(?m)^\[UninstallDelete\]\s*$", ISS)
+        end = re.search(r"(?m)^\[Code\]\s*$", ISS)
+        self.assertIsNotNone(start, "в установщике нет секции [UninstallDelete]")
+        self.assertIsNotNone(end, "в установщике нет секции [Code]")
+        section = ISS[start.end():end.start()].lower()
         self.assertIn('name: "{app}"', section)
         self.assertNotIn("localappdata\\kara", section)
         # Секция удаления не содержит ничего, кроме папки установки: ключ
@@ -66,6 +82,18 @@ class InstallerVersionTests(unittest.TestCase):
     def test_version_still_single_sourced(self):
         self.assertRegex(BUILD, r'"/DMyAppVersion=\$version"')
         self.assertIn("ISCC", BUILD)
+
+    def test_build_stages_voice_references(self):
+        r"""Эталоны голоса в git не хранятся — build.ps1 берёт их с машины сборки.
+
+        Кара должна ставиться «из коробки»: без эталона клону нечего подражать,
+        поэтому установщик обязан их принести. При этом в git записей нет
+        (tests/test_voice_privacy.py), так что чистая копия репозитория берёт
+        их из установленного компонента, а при -RequireVoiceTts требует.
+        """
+        self.assertIn("Kara\\voice-local\\voice", BUILD)
+        self.assertIn("Эталонов голоса нет", BUILD)
+        self.assertIn("$RequireVoiceTts", BUILD)
 
 
 class StopHelperTests(unittest.TestCase):
@@ -81,6 +109,15 @@ class StopHelperTests(unittest.TestCase):
     def test_empty_or_missing_dir_is_noop(self):
         self.assertIn("IsNullOrWhiteSpace($InstallDir)", STOP)
         self.assertIn("Test-Path -LiteralPath $root", STOP)
+
+    def test_trailing_backslash_and_quote_normalized(self):
+        r"""Путь из реестра с обратным слэшем на конце не должен обрезаться.
+
+        В кавычках хвостовой "\" экранирует кавычку, и Windows передаёт путь
+        без закрывающей кавычки — помощник молча выходит, ничего не погасив.
+        """
+        self.assertIn("$InstallDir.Trim().Trim('\"')", STOP)
+        self.assertIn("$InstallDir.TrimEnd('\\')", STOP)
 
     def test_exit_codes(self):
         self.assertIn("exit 1", STOP)

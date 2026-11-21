@@ -14,6 +14,8 @@
 core/log.py пишет и файл на диске, и stdout. В лог идут только длины и счётчики.
 """
 
+import hashlib
+import json
 import os
 import re
 import threading
@@ -402,6 +404,237 @@ def backup() -> str:
     return str(target)
 
 
+# --- архив памяти (просьба владельца 21.11.2026) --------------------------
+# Зачем: уборка памяти сливает и иногда теряет факты (проверка 21.11.2026
+# нашла 4 потерянных), а «вспомнить» — это поиск по текущей памяти и по её
+# прошлым копиям. Копии лежат в отдельной папке и в промпт НЕ идут: их читают
+# только по запросу через remember action=recall. Копия делается не чаще раза
+# в день и только если память изменилась (сравниваем отпечаток файла).
+ARCHIVE_DIR_NAME = "memory-archive"
+ARCHIVE_INDEX_NAME = "index.json"
+#: Сколько копий хранить. По одной в день — год истории, это ~9 МБ текста.
+ARCHIVE_KEEP = 365
+#: Сколько фактов отдавать модели за один запрос «вспомнить».
+RECALL_MAX_HITS = 12
+
+
+def archive_dir() -> Path:
+    """Папка архива памяти (создаётся по требованию)."""
+    return paths.DATA_DIR / ARCHIVE_DIR_NAME
+
+
+def _archive_index_path() -> Path:
+    return archive_dir() / ARCHIVE_INDEX_NAME
+
+
+def _read_archive_index() -> list:
+    """Список копий архива. Битый или отсутствующий индекс — пустой список."""
+    try:
+        raw = _archive_index_path().read_text(encoding="utf-8")
+    except OSError:
+        return []
+    try:
+        rows = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def _write_archive_index(rows: list) -> None:
+    """Атомарная запись индекса: обрыв не оставит половину файла."""
+    path = _archive_index_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    try:
+        temp.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(temp, path)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _prune_archive(rows: list) -> None:
+    """Оставить только ARCHIVE_KEEP последних копий (список правится на месте)."""
+    extra = len(rows) - ARCHIVE_KEEP
+    if extra <= 0:
+        return
+    for row in rows[:extra]:
+        try:
+            (archive_dir() / str(row.get("file") or "")).unlink()
+        except OSError:
+            pass
+    del rows[:extra]
+
+
+def snapshot(force: bool = False, reason: str = "daily") -> str:
+    """Сделать копию памяти в архив. Возвращает описание или пустую строку.
+
+    Копия делается НЕ чаще раза в день и только если память изменилась:
+    отпечаток файла сравнивается с последней копией. `force=True` — копировать
+    даже сегодняшнюю (перед уборкой, чтобы было к чему вернуться).
+    """
+    with _LOCK:
+        data = _read_bytes()
+        if not data:
+            return ""
+        digest = _sha256(data)
+        rows = _read_archive_index()
+        last = rows[-1] if rows else {}
+        if not force and last.get("sha256") == digest:
+            return ""
+        if not force and last.get("date") == time.strftime("%Y-%m-%d"):
+            return ""
+        stamp = time.strftime("%Y-%m-%d-%H%M%S")
+        name = "memory-%s.md" % stamp
+        target = archive_dir() / name
+        # Имя с точностью до секунды: две копии подряд (force перед уборкой)
+        # не должны затирать друг друга — тогда добавляем счётчик.
+        counter = 2
+        while target.exists():
+            name = "memory-%s-%d.md" % (stamp, counter)
+            target = archive_dir() / name
+            counter += 1
+        temp = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.with_name(target.name + ".tmp")
+            temp.write_bytes(data)
+            os.replace(temp, target)
+        except OSError as e:
+            if temp is not None:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            _log.warning("Архив памяти: копия не создана (%s)", e.__class__.__name__)
+            return ""
+        sections = _parse_sections(_decode(data))
+        count = sum(len(items) for items in sections.values())
+        rows.append(
+            {
+                "date": time.strftime("%Y-%m-%d"),
+                "time": time.strftime("%H:%M:%S"),
+                "file": name,
+                "bytes": len(data),
+                "facts": count,
+                "sha256": digest,
+                "reason": reason,
+            }
+        )
+        _prune_archive(rows)
+        try:
+            _write_archive_index(rows)
+        except OSError as e:
+            _log.warning("Архив памяти: индекс не записан (%s)", e.__class__.__name__)
+            # Копия без строки в индексе — мусор: её никто не найдёт при
+            # «вспомнить». Убираем, чтобы папка не росла впустую.
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return ""
+        _log.info("Архив памяти: копия %s (%d фактов, %d байт)", name, count, len(data))
+        return "Копия памяти сохранена: %s (%d %s)" % (name, count, _facts_word(count))
+
+
+def archive_list() -> list:
+    """Копии архива: дата, файл, число фактов, размер."""
+    return [dict(row) for row in _read_archive_index()]
+
+
+def archive_stats() -> str:
+    """Человеческая сводка архива — для настроек и проверок."""
+    rows = _read_archive_index()
+    if not rows:
+        return "Архив памяти пуст."
+    total = sum(int(row.get("bytes") or 0) for row in rows)
+    return "Архив памяти: %d %s, %.1f КБ, с %s по %s." % (
+        len(rows),
+        _copies_word(len(rows)),
+        total / 1024.0,
+        rows[0].get("date", "?"),
+        rows[-1].get("date", "?"),
+    )
+
+
+def _recall_hits(words: set, facts_list: list, limit: int) -> list:
+    """Факты, в которых есть слова запроса. Сортировка — по числу совпадений."""
+    scored = []
+    for fact in facts_list:
+        score = 0
+        for word in _words(fact):
+            for needle in words:
+                if _related(word, needle):
+                    score += 1
+                    break
+        if score:
+            scored.append((score, fact))
+    scored.sort(key=lambda item: -item[0])
+    return [fact for _score, fact in scored[:limit]]
+
+
+def _archive_recall(words: set, limit: int) -> list:
+    """Поиск по прошлым копиям. Возвращает [(дата, факт)] без повторов."""
+    seen = set()
+    found = []
+    for row in reversed(_read_archive_index()):
+        try:
+            text = (archive_dir() / str(row.get("file") or "")).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for group in _parse_sections(text).values():
+            for fact in group:
+                if fact in seen:
+                    continue
+                if not _recall_hits(words, [fact], 1):
+                    continue
+                seen.add(fact)
+                found.append((str(row.get("date") or "?"), fact))
+                if len(found) >= limit:
+                    return found
+    return found
+
+
+def recall(query: str = "", deep: bool = False) -> str:
+    """Вспомнить: поиск по текущей памяти, при deep — и по прошлым копиям.
+
+    Ничего не меняет. Текущая память ищется ВСЕГДА (в промпт попадает лишь
+    выборка), архив — по запросу или если в текущей памяти ничего не нашлось.
+    """
+    words = _question_words(str(query or ""))
+    if not words:
+        return "Вспомнить: назовите слова, по которым искать."
+    hits = _recall_hits(words, facts(), RECALL_MAX_HITS)
+    parts = []
+    if hits:
+        parts.append("В текущей памяти:")
+        parts.extend("- " + fact for fact in hits)
+    if deep or not hits:
+        archived = _archive_recall(words, RECALL_MAX_HITS)
+        if archived and hits:
+            # Копия содержит то же, что текущая память. Не повторяем уже
+            # показанные факты: иначе ответ «вспомнить» дублирует сам себя.
+            known = {_normalize(fact).casefold() for fact in hits}
+            archived = [
+                (date, fact)
+                for date, fact in archived
+                if _normalize(fact).casefold() not in known
+            ]
+        if archived:
+            parts.append("В прошлых копиях памяти:")
+            parts.extend("- [%s] %s" % (date, fact) for date, fact in archived)
+    if not parts:
+        return "По запросу ничего не нашла ни в памяти, ни в её копиях."
+    return "\n".join(parts)
+
+
 # --- нормализация и лимиты ---------------------------------------------
 
 def _normalize(fact) -> str:
@@ -542,6 +775,15 @@ def _facts_word(count: int) -> str:
     if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
         return "факта"
     return "фактов"
+
+
+def _copies_word(count: int) -> str:
+    """«1 копия», «2 копии», «5 копий» — про архив, а не про факты."""
+    if count % 10 == 1 and count % 100 != 11:
+        return "копия"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return "копии"
+    return "копий"
 
 
 def _full_bytes_reply(used: int, limit: int) -> str:

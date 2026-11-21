@@ -18,7 +18,13 @@ param(
   # Требовать модель распознавания говорящего. По умолчанию её отсутствие — только
   # предупреждение: голос это необязательная надстройка, без модели Кара тихо
   # работает как раньше. Для релиза с голосом собирайте с -RequireVoiceModel.
-  [switch]$RequireVoiceModel
+  [switch]$RequireVoiceModel,
+  # Компонент локального голоса (F5-TTS, папка voice-local): чекпойнт 1,3 ГБ.
+  # Без него Кара работает, но локальный голос недоступен — остаётся облако.
+  [switch]$RequireVoiceTts,
+  # Откуда взять чекпойнт F5, если он не лежит в репозитории (в git его нет).
+  # По умолчанию — из установленного компонента на машине сборки.
+  [string]$VoiceTtsModelDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -139,6 +145,66 @@ if (Test-Path -LiteralPath $voiceModel) {
 } else {
   Write-Warning "Модели распознавания говорящего нет — поставка выйдет без него (модуль тихо выключится)"
 }
+
+# --- компонент локального голоса (F5-TTS) ---
+# Отдельная папка voice-local ставится в %LOCALAPPDATA%\Kara\voice-local, а не в {app}:
+# там живут venv, модели и настройки — они переживают переустановку Кары.
+# Чекпойнт F5 (1,3 ГБ) в git не хранится, поэтому берём его с машины сборки.
+Step "Компонент локального голоса (voice-local)"
+$voiceLocalSrc = Join-Path $root 'voice-local'
+$voiceLocalStage = Join-Path $root 'installer\stage\VoiceLocal'
+if (-not (Test-Path -LiteralPath $voiceLocalSrc)) { throw "Нет папки компонента: $voiceLocalSrc" }
+if (Test-Path -LiteralPath $voiceLocalStage) { Remove-Item -LiteralPath $voiceLocalStage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $voiceLocalStage | Out-Null
+# Только исходники: venv, логи, токен и кэш Python в поставку не идут.
+Copy-Item -Path (Join-Path $voiceLocalSrc '*') -Destination $voiceLocalStage -Recurse -Force `
+  -Exclude 'venv', 'logs', 'token.txt', 'config.json.broken', '__pycache__', '*.pyc', '*.pyo'
+# Эталоны голоса (*.wav) — бинарные записи, в git их не храним (tests/test_voice_privacy.py).
+# На машине сборки они лежат в установленном компоненте, поэтому недостающие берём оттуда:
+# иначе чистая копия репозитория собрала бы поставку без эталонов и клон не заговорил бы.
+$refDst = Join-Path $voiceLocalStage 'voice'
+$refCount = @(Get-ChildItem -LiteralPath $refDst -Recurse -File -Filter '*.wav' -ErrorAction SilentlyContinue).Count
+if ($refCount -eq 0) {
+  $refSrc = Join-Path $env:LOCALAPPDATA 'Kara\voice-local\voice'
+  if (Test-Path -LiteralPath $refSrc) {
+    $copied = 0
+    Get-ChildItem -LiteralPath $refSrc -Recurse -File -Filter '*.wav' | ForEach-Object {
+      $rel = $_.FullName.Substring($refSrc.Length).TrimStart('\')
+      $dst = Join-Path $refDst $rel
+      # Split-Path не принимает -LiteralPath вместе с -Parent, а пути с [ ] ломают -Path.
+      New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($dst)) | Out-Null
+      Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+      $copied++
+    }
+    Write-Host ("Эталоны голоса из установленного компонента: {0} файлов" -f $copied) -ForegroundColor Green
+  }
+}
+$refCount = @(Get-ChildItem -LiteralPath $refDst -Recurse -File -Filter '*.wav' -ErrorAction SilentlyContinue).Count
+if ($refCount -eq 0) {
+  if ($RequireVoiceTts) {
+    throw "Нет эталонов голоса (*.wav) для клона. Положите их в voice-local\voice или установите компонент (папка $env:LOCALAPPDATA\Kara\voice-local)."
+  }
+  Write-Warning "Эталонов голоса нет — локальный клон не сможет подражать тембру"
+}
+$ckptName = 'model_1800_ema.pt'
+$ckptCandidates = @()
+if ($VoiceTtsModelDir) { $ckptCandidates += (Join-Path $VoiceTtsModelDir $ckptName) }
+$ckptCandidates += (Join-Path $env:LOCALAPPDATA "Kara\voice-local\models\f5-ru\$ckptName")
+$ckptCandidates += (Join-Path $voiceLocalSrc "models\f5-ru\$ckptName")
+$ckptSrc = $ckptCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$ckptDst = Join-Path $voiceLocalStage 'models\f5-ru'
+New-Item -ItemType Directory -Force -Path $ckptDst | Out-Null
+if ($ckptSrc) {
+  Copy-Item -LiteralPath $ckptSrc -Destination (Join-Path $ckptDst $ckptName) -Force
+  Write-Host ("Чекпойнт F5 в стенде: {0:N0} МБ" -f ((Get-Item -LiteralPath $ckptSrc).Length / 1MB)) -ForegroundColor Green
+} elseif ($RequireVoiceTts) {
+  throw "Нет чекпойнта F5 ($ckptName). Укажите -VoiceTtsModelDir или положите файл в voice-local\models\f5-ru\."
+} else {
+  Write-Warning "Чекпойнта F5 нет — поставка выйдет без локального голоса (останется облако)"
+}
+Get-ChildItem -LiteralPath $voiceLocalStage -Recurse -Force -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -eq '__pycache__' -or $_.Extension -in '.pyc', '.pyo' } |
+  ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 
 # --- Godot-экспорт ---
 if (-not $SkipExport) {

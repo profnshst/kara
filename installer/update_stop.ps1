@@ -1,4 +1,4 @@
-# Гасит процессы установленной Кары перед обновлением поверх (зовёт kara.iss).
+﻿# Гасит процессы установленной Кары перед обновлением поверх (зовёт kara.iss).
 #
 # Убирает ТОЛЬКО то, что живёт в папке установки (-InstallDir): стенд
 # разработки и чужие копии не трогаем — у них свои корни. Данные
@@ -11,7 +11,14 @@ param(
 )
 $ErrorActionPreference = 'SilentlyContinue'
 if ([string]::IsNullOrWhiteSpace($InstallDir)) { exit 0 }
-$root = $InstallDir.TrimEnd('\').ToLowerInvariant()
+# Установщик берёт путь из реестра, а там он с обратным слэшем на конце.
+# В кавычках такой хвост Windows считает экранированием кавычки и обрезает
+# путь, поэтому нормализуем: без хвостовых кавычек и обратных слэшей.
+$InstallDir = $InstallDir.Trim().Trim('"')
+if ($InstallDir.Length -gt 3) {
+    $InstallDir = $InstallDir.TrimEnd('\')
+}
+$root = $InstallDir.ToLowerInvariant()
 if (-not (Test-Path -LiteralPath $root)) { exit 0 }
 
 function Get-ProtectedPids {

@@ -37,6 +37,16 @@ Name: "autostart"; Description: "Запускать Кара при входе �
 Source: "stage\Kara\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 ; Помощник остановки живёт во временном каталоге установщика и в {app} не попадает.
 Source: "update_stop.ps1"; DestDir: "{tmp}"; Flags: dontcopy
+; --- Компонент локального голоса (F5-TTS) ---------------------------------
+; Ставится НЕ в {app}, а в данные пользователя: папка переживает переустановку
+; Кары, как память и настройки. Чекпойнт F5 (1,3 ГБ) кладёт build.ps1 в
+; stage\VoiceLocal\models; если его там нет, установщик всё равно собирается
+; (skipifsourcedoesntexist), а install.ps1 затем честно скажет, чего не хватает.
+; config.json владельца и веса моделей (*.pt) и токен службы НЕ перезаписываем:
+; настройки голоса не должны слетать при обновлении, а 1,3 ГБ — качаться заново.
+Source: "stage\VoiceLocal\*"; DestDir: "{localappdata}\Kara\voice-local"; Excludes: "config.json,token.txt,*.pt"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
+Source: "stage\VoiceLocal\config.json"; DestDir: "{localappdata}\Kara\voice-local"; Flags: onlyifdoesntexist skipifsourcedoesntexist
+Source: "stage\VoiceLocal\models\*.pt"; DestDir: "{localappdata}\Kara\voice-local\models"; Flags: recursesubdirs createallsubdirs onlyifdoesntexist skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; IconFilename: "{app}\assets\icon\kara.ico"; Comment: "Кара — голосовой ассистент"
@@ -44,12 +54,28 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B //
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: "wscript.exe //B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; Flags: uninsdeletevalue; Tasks: autostart
+; Служба локального голоса поднимается при входе в Windows — всегда, без галочки:
+; без неё Кара на новом компьютере ответит встроенным голосом вместо клона.
+; Файл запуска лежит в папке компонента, загрузка окружения — в его start.ps1.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "KaraVoiceLocal"; ValueData: "wscript.exe //B //Nologo ""{localappdata}\Kara\voice-local\voice_launch.vbs"""; Flags: uninsdeletevalue
 
 [Run]
 Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; Description: "Запустить Кара"; Flags: postinstall skipifsilent runasoriginaluser nowait
+; Зависимости компонента голоса (torch с CUDA, coqui-tts, f5-tts, ruaccent —
+; около 10 ГБ) ставятся ПОСЛЕ установки и отдельным окном: визард не должен
+; висеть 10–20 минут. Скрипт сам найдёт Python (в конце — комплектный Python
+; Кары) и честно скажет, если не нашёл. runasoriginaluser — окружение и
+; автозапуск службы живут в профиле пользователя, а не в администратора.
+; Шелл выбираем в [Code]: pwsh 7, а если его нет — Windows PowerShell.
+Filename: "pwsh.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist; Check: HasPowerShellSeven
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait; Check: HasNoPowerShellSeven
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
+; {localappdata}\Kara\voice-local здесь НЕТ намеренно: это данные пользователя
+; (настройки голоса, эталоны, веса моделей 1,3 ГБ), как и %LOCALAPPDATA%\Kara.
+; Удаление Кары не должно их уносить: переустановка идёт поверх, а модель не
+; качается заново.
 
 [Code]
 var
@@ -145,12 +171,28 @@ begin
     Result := ExpandConstant('{app}');
 end;
 
+{ InstallLocation в реестре пишется с обратным слэшем на конце. Если передать
+  такой путь в кавычках, Windows считает "\" перед кавычкой экранированием и
+  обрезает путь до "...\Kara" — помощник его не находит и молча ничего не
+  гасит, а установка падает на заблокированном файле. Поэтому хвостовые
+  обратные слэши и кавычки срезаем до передачи. }
+function NormalizeDir(const S: String): String;
+var
+  T: String;
+begin
+  T := Trim(S);
+  while (Length(T) > 0) and ((T[Length(T)] = '\') or (T[Length(T)] = '"')) do
+    Delete(T, Length(T), 1);
+  if (Length(T) = 2) and (T[2] = ':') then
+    T := T + '\';
+  Result := T;
+end;
 procedure StopInstalledKara();
 var
   ResultCode: Integer;
   AppDir: String;
 begin
-  AppDir := GetAppDir();
+  AppDir := NormalizeDir(GetAppDir());
   if not DirExists(AppDir) then
     Exit;
   if not FileExists(ExpandConstant('{tmp}') + '\update_stop.ps1') then
@@ -319,4 +361,32 @@ begin
       Удалить ключ вручную можно так:
         <app>\python\python.exe <app>\scripts\set_key.py --clear }
   end;
+end;
+
+{ --- Какой PowerShell звать для установки зависимостей голоса ------------- }
+{ Скрипты компонента лежат в UTF-8 без BOM, а Windows PowerShell 5.1 читает их
+  как cp1251 и падает на кириллице. Поэтому сначала пробуем pwsh 7 и только
+  если его нет — Windows PowerShell: install.ps1 сам умеет работать без общих
+  функций компонента, поэтому 5.1 тоже справится. }
+function ExecPowerShell(const Exe: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := False;
+  try
+    Result := Exec(Exe, '-NoProfile -Command "exit 0"', '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  except
+    Result := False;
+  end;
+end;
+
+function HasPowerShellSeven(): Boolean;
+begin
+  Result := ExecPowerShell('pwsh.exe');
+end;
+
+function HasNoPowerShellSeven(): Boolean;
+begin
+  Result := not HasPowerShellSeven();
 end;

@@ -640,7 +640,11 @@ class RepositoryTests(KaraTestCase, unittest.TestCase):
 
     def test_gitignore_excludes_model_and_build_environment(self):
         for path in ("voice/ecapa.onnx", "voice/ecapa.onnx.part", "voice/ecapa.onnx.sha256",
-                     ".build-voice/x", "installer/stage/Kara/x", ".voice-samples/x.wav"):
+                     ".build-voice/x", "installer/stage/Kara/x", ".voice-samples/x.wav",
+                     # Эталоны клона — записи, как и модель: в git их не храним,
+                     # в поставку их кладёт build.ps1 с машины сборки.
+                     "voice-local/voice/reference-4s.wav",
+                     "voice-local/voice/variants/calm/reference.wav"):
             with self.subTest(path=path):
                 proc = self.git("check-ignore", path)
                 self.assertEqual(proc.returncode, 0, "%s не исключён .gitignore" % path)

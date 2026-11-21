@@ -1,0 +1,22 @@
+# Зависимости локального голоса Кары (XTTS v2).
+#
+# torch ставится ОТДЕЛЬНОЙ строкой с индексом CUDA — см. install.ps1.
+# ВАЖНО: `pip install f5-tts`/`coqui-tts` из обычного PyPI может подменить
+# CUDA-сборку torch на CPU-сборку. Поэтому torch фиксируется первым и
+# проверяется после установки (install.ps1 делает это явно).
+torch==2.9.1
+torchaudio==2.9.1
+coqui-tts==0.28.0
+# torchcodec и six нужны coqui-tts на импорте, но pip их не подтягивает сам:
+# без torchcodec падает с «install it with Coqui's codec extra», без six —
+# ModuleNotFoundError в TTS.tts.utils.text.punctuation. Найдено 20.11.2026 при
+# проверке установки С НУЛЯ (в лаборатории оба пакета были, поэтому там работало).
+torchcodec
+six
+soundfile==0.14.0
+numpy<3
+# --- ударения и «ё» для F5 (движок f5-ru) ------------------------------------
+# RUAccent: расстановка ударений с обработкой омографов + восстановление «ё».
+# Работает на CPU через onnxruntime, видеокарту не занимает. Лицензия MIT.
+# Модели кладутся в models\ruaccent (см. README).
+ruaccent

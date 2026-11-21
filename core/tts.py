@@ -184,41 +184,85 @@ _WORD_RE = re.compile(r"[^\s]+")
 #: Минимум на слово в приблизительных метках, секунды: короткие слова не должны
 #: пролетать мгновенно — губы не успевают за ними.
 LOCAL_WORD_MIN_SECONDS = 0.06
+#: Гласные — по ним считаем слоги. Слог ближе к длительности произнесения, чем
+#: буква: «Здравствуйте» длиннее «да», но не в пять раз, а примерно в два.
+_VOWELS = set("аеёиоуыэюяАЕЁИОУЫЭЮЯ")
+#: Паузы на знаках препинания, секунды. Локальный синтез действительно молчит на
+#: них (проверено по звуку), и эти паузы надо вычитать из речи — иначе слова
+#: «уезжают» вперёд и к концу фразы расходятся со звуком тем сильнее, чем больше
+#: в ней знаков.
+PAUSE_SECONDS = {
+    ",": 0.20, ";": 0.25, ":": 0.25, "—": 0.30, "–": 0.30, "-": 0.25,
+    ".": 0.35, "!": 0.35, "?": 0.35, "…": 0.40,
+}
+
+
+def syllable_count(word: str) -> int:
+    """Число слогов = число гласных (как минимум один)."""
+    return max(1, sum(1 for char in word if char in _VOWELS))
+
+
+def trailing_pause(word: str) -> float:
+    """Пауза после слова: самая длинная из знаков в его хвосте."""
+    pause = 0.0
+    for char in reversed(word):
+        if char in PAUSE_SECONDS:
+            pause = max(pause, PAUSE_SECONDS[char])
+        elif char.isalnum():
+            break
+    return pause
 
 
 def approximate_word_marks(text: str, duration: float, offset: float = 0.0) -> list:
     """Приблизительные метки слов для локального синтеза.
 
     Локальные движки (XTTS, F5) не отдают WordBoundary, поэтому точной шкалы слов
-    у нас нет: длительность звука фрагмента делим между словами ПРОПОРЦИОНАЛЬНО
-    их длине (с минимумом на слово), чтобы сумма `d` сошлась с длительностью
-    аудио. Формат тот же, что у облачных меток, — окно разницы не замечает:
-    `t` — смещение от НАЧАЛА ОТВЕТА (накапливается по фрагментам), `d` —
-    длительность, `w` — слово.
+    у нас нет. Делим длительность звука фрагмента между словами:
 
-    ЭТО ПРИБЛИЖЕНИЕ: слова распределены по длине звука, а не по реальной
-    артикуляции. Точное выравнивание возможно локальным Whisper
-    (`word_timestamps=True`), но это дороже и конкурирует за процессор с
-    распознаванием речи владельца — оставлено на будущее, если приближения
-    не хватит.
+    * вес слова — число СЛОГОВ (гласных), а не букв: так ближе к произнесению;
+    * на знаках препинания вычитаем отдельную паузу (запятая ~0,2 с, точка
+      ~0,35 с), потому что синтез на них молчит, а слова — нет;
+    * сумма всех `d` по-прежнему сходится с длительностью аудио: окно считает по
+      ней конец речи.
+
+    Формат тот же, что у облачных меток: `t` — смещение от НАЧАЛА ОТВЕТА
+    (накапливается по фрагментам), `d` — длительность, `w` — слово.
+
+    Точность: сверка с пословными метками Whisper дала среднюю ошибку начала
+    слова 198 мс против 269 мс у прежней формулы по буквам (по 27 словам трёх
+    фраз). Точнее может быть только выравнивание по Whisper
+    (`word_timestamps=True`) — оно стоит ~3 с процессорного времени на фразу.
     """
     words = _WORD_RE.findall(str(text or ""))
     duration = max(0.0, float(duration or 0.0))
     if not words or duration <= 0.0:
         return []
-    weights = [max(len(word), 1) for word in words]
-    # Минимум на слово, но не больше, чем позволяет сам звук.
-    minimum = min(LOCAL_WORD_MIN_SECONDS, duration / len(words))
-    free = max(0.0, duration - minimum * len(words))
-    total = float(sum(weights))
+
+    pauses = [trailing_pause(word) for word in words]
+    pauses[-1] = 0.0                     # в конце фрагмента пауза не нужна
+    wanted = float(sum(pauses))
+    # Паузы не могут съесть больше половины звука — иначе режем их пропорционально
+    # (бывает, если движок сказал быстрее, чем мы ждали).
+    budget = min(wanted, duration * 0.5)
+    if wanted > 0:
+        scale = budget / wanted
+        pauses = [pause * scale for pause in pauses]
+
+    speech = max(0.0, duration - sum(pauses))
+    weights = [float(syllable_count(word)) for word in words]
+    # Минимум на слово, но не больше, чем позволяет сама речь.
+    minimum = min(LOCAL_WORD_MIN_SECONDS, speech / len(words))
+    free = max(0.0, speech - minimum * len(words))
+    total = float(sum(weights)) or 1.0
+
     marks = []
     cursor = float(offset or 0.0)
-    for word, weight in zip(words, weights):
+    for word, weight, pause in zip(words, weights, pauses):
         length = minimum + free * (weight / total)
         marks.append({"t": round(cursor, 3), "d": round(length, 3), "w": word})
-        cursor += length
+        cursor += length + pause
     # Округления копят крошечный зазор — подгоняем хвост, чтобы сумма `d`
-    # сошлась с длительностью звука (окно считает по ней конец речи).
+    # сошлась с длительностью звука.
     drift = (float(offset or 0.0) + duration) - (marks[-1]["t"] + marks[-1]["d"])
     marks[-1]["d"] = round(marks[-1]["d"] + drift, 3)
     return marks

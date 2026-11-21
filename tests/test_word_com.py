@@ -315,6 +315,35 @@ class RunWordTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertNotIn("Traceback", text)
         self.assertLess(len(text), 400, "текст ошибки должен быть коротким")
 
+    def test_word_never_runs_inside_our_process(self):
+        """Word поднимается ТОЛЬКО отдельным процессом — это наша защита.
+
+        Владелец 20.11.2026: падал Word COM (`mso30win32client.dll`) — но в своём
+        процессе, а Кара осталась жива (в watchdog.log в 19:49 нет ни одной
+        записи о смерти ядра). Инвариант: в ядре нет in-process COM к Office.
+        Если однажды кто-то заменит PowerShell на win32com.Dispatch, падение
+        Office утащит и Кару — этот тест держит границу.
+        """
+        source = Path(word_com.__file__).read_text(encoding="utf-8")
+        for forbidden in ("win32com", "comtypes", "Dispatch(", "EnsureDispatch", "pythoncom"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(
+                    forbidden, source, "Office COM обязан жить в отдельном процессе"
+                )
+        self.assertIn("subprocess.Popen", source, "Word запускается отдельным процессом")
+
+    def test_launch_failure_is_human_error(self):
+        """Не удалось запустить PowerShell — человеческий текст, а не OSError."""
+        with mock.patch.object(word_com, "_powershell_exe", lambda: "powershell.exe"), \
+                mock.patch.object(
+                    word_com.subprocess, "Popen", side_effect=OSError(2, "нет доступа")
+                ):
+            with self.assertRaises(DocError) as ctx:
+                word_com._run_word("Write-Output 1", timeout=5.0)
+        text = str(ctx.exception)
+        self.assertIn("Не смогла запустить Word", text)
+        self.assertNotIn("Traceback", text)
+
     def test_zero_timeout_is_rejected(self):
         with self.assertRaises(DocError) as ctx:
             word_com._run_word("exit 0", timeout=0)

@@ -9,6 +9,8 @@
 import asyncio
 import json
 import sys
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -1482,6 +1484,120 @@ class VoiceTuningConfigTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         )
         self.assertIn("local_voice_timbre", errors)
         self.assertEqual(merged["local_voice_timbre"], "energetic")
+
+
+class TkThreadSafetyTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Tk живёт в одном потоке (аварии 21.11.2026 в tcl86t.dll).
+
+    Механизм падения: окно настроек крутило mainloop в одном потоке, а диалоги
+    создавали НОВЫЕ корни Tk из чужих потоков; объекты Tcl с циклами ссылок
+    освобождал сборщик мусора — в любом потоке. Отсюда abort в tcl86t.dll.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self._reset_host)
+
+    @staticmethod
+    def _reset_host():
+        settings_ui._tk_busy = False
+        settings_ui._tk_thread = None
+        while not settings_ui._tk_jobs.empty():
+            settings_ui._tk_jobs.get_nowait()
+
+    def _no_tk_root(self):
+        """Подмена tkinter.Tk: если её позовут — тест падает с понятным текстом."""
+        import tkinter
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("из этого места корень Tk создавать нельзя")
+
+        return mock.patch.object(tkinter, "Tk", forbidden)
+
+    def test_ask_yes_no_does_not_touch_tk(self):
+        import inspect
+
+        source = inspect.getsource(settings_ui.ask_yes_no)
+        self.assertNotIn("tkinter", source, "диалог «да/нет» не должен трогать Tk")
+        calls = []
+
+        class FakeUser32:
+            @staticmethod
+            def MessageBoxW(hwnd, text, title, flags):
+                calls.append((text, title, flags))
+                return 6  # IDYES
+
+        import ctypes
+
+        with mock.patch.object(
+            ctypes, "windll", SimpleNamespace(user32=FakeUser32), create=True
+        ), self._no_tk_root():
+            self.assertTrue(settings_ui.ask_yes_no("Кара", "Удалить память?"))
+        self.assertTrue(calls, "Win32-диалог не вызван")
+
+    def test_message_box_does_not_touch_tk(self):
+        import inspect
+
+        source = inspect.getsource(settings_ui.message_box)
+        self.assertNotIn("tkinter", source, "сообщение не должно трогать Tk")
+
+    def test_job_from_foreign_thread_runs_in_tk_thread(self):
+        seen = {}
+
+        def job():
+            seen["thread"] = threading.current_thread().name
+            seen["mine"] = threading.current_thread() is not threading.main_thread()
+
+        self.assertTrue(settings_ui.submit_to_tk(job, wait=True, timeout=3.0))
+        self.assertEqual(seen.get("thread"), "kara-tk")
+        self.assertTrue(seen.get("mine"), "задание должно уйти из чужого потока")
+
+    def test_second_window_is_not_opened_while_mainloop_runs(self):
+        kara = SimpleNamespace(settings=dict(config.DEFAULTS))
+        with self._no_tk_root():
+            with mock.patch.object(settings_ui, "tk_busy", lambda: True):
+                self.assertIsNone(
+                    settings_ui.open_settings_window(kara, None),
+                    "второе окно при открытом первом открывать нельзя",
+                )
+
+    def test_run_guarded_runs_handler_in_tk_thread(self):
+        done = threading.Event()
+        seen = {}
+
+        def handler():
+            seen["thread"] = threading.current_thread().name
+            done.set()
+
+        settings_ui.run_guarded("Проверка", handler)
+        self.assertTrue(done.wait(3.0), "обработчик не выполнился")
+        self.assertEqual(seen.get("thread"), "kara-tk")
+
+    def test_run_guarded_is_refused_while_window_is_open(self):
+        called = []
+        with mock.patch.object(settings_ui, "tk_busy", lambda: True):
+            settings_ui.run_guarded("Проверка", lambda: called.append(1))
+        time.sleep(0.2)
+        self.assertEqual(called, [], "при открытом окне обработчик не запускаем")
+
+    def test_only_one_tk_root_in_settings_ui(self):
+        """В core/settings_ui.py корень Tk создаётся ровно в одном месте."""
+        source = Path(settings_ui.__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count("tk.Tk()"), 1, "должен быть один корень Tk")
+        self.assertEqual(source.count("mainloop()"), 1, "и один mainloop")
+
+    def test_apikey_uses_win32_dialog_on_windows(self):
+        """Ввод ключа на Windows идёт в Win32, а Tk-путь остаётся только запасным."""
+        from core import apikey
+
+        if sys.platform != "win32":
+            self.skipTest("проверяем Windows-ветку")
+        with mock.patch.object(
+            apikey, "_dialog_win32", return_value="sk-ключ"
+        ) as win32, mock.patch.object(apikey, "_dialog_tk") as tk_path:
+            self.assertEqual(apikey._dialog(), "sk-ключ")
+        win32.assert_called_once()
+        self.assertFalse(tk_path.called, "Tk-диалог из чужого потока больше не зовём")
 
 
 class HelperTests(SettingsUiTestCase, unittest.TestCase):

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import sys
 from pathlib import Path
 
 from openai import OpenAI
@@ -194,6 +195,19 @@ def insert_from_clipboard(entry, widget=None) -> str:
 
 
 def _dialog() -> str:
+    """Ввод ключа. На Windows — только Win32, без Tk.
+
+    Tcl/Tk не потокобезопасен, а этот диалог зовут из рабочего потока ядра
+    (main.py: asyncio.to_thread(prompt_and_apply)). Раньше здесь создавался
+    отдельный корень Tk из чужого потока — прямой путь к падению в tcl86t.dll
+    (живые аварии 21.11.2026). Win32-диалог живёт в своём потоке и Tcl не трогает.
+    """
+    if sys.platform == "win32":
+        return _dialog_win32()
+    return _dialog_tk()
+
+
+def _dialog_tk() -> str:
     try:
         import tkinter as tk
 
@@ -440,18 +454,10 @@ def _dialog_win32() -> str:
 
 
 def _alert(text: str) -> None:
-    try:
-        import tkinter as tk
-        from tkinter import messagebox
+    """Сообщение о ключе — Win32: Tk здесь не нужен и опасен (см. _dialog)."""
+    from . import settings_ui
 
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showinfo("Кара — API-ключ", text, parent=root)
-        root.destroy()
-    except Exception:
-        import ctypes
-
-        ctypes.windll.user32.MessageBoxW(None, text, "Кара — API-ключ", 0x00040040)
+    settings_ui.message_box("Кара — API-ключ", text)
 
 
 def prompt_and_apply(kara, loop) -> None:

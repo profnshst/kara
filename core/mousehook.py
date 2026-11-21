@@ -18,8 +18,22 @@
     loop.call_soon_threadsafe(events.put_nowait, "press")
 
 Никакой блокирующей работы (сеть, звук, диск, ожидания, sleep) в колбэках быть
-не должно. Если колбэк бросит исключение, оно будет залогировано, хук уцелеет и
-мышь продолжит работать.
+не должно. Если колбэк бросит исключение — в том числе BaseException, — оно
+будет залогировано внутри колбэка, хук уцелеет и мышь продолжит работать:
+исключение, покинувшее колбэк низкоуровневого хука, возвращается в Windows уже
+мимо Python и может унести процесс.
+
+ПОЧЕМУ В ХУКЕ НЕТ PYTHON-ОБЪЕКТОВ НА КАЖДОЕ СОБЫТИЕ
+---------------------------------------------------
+Движения мыши система отдаёт сотнями в секунду, поэтому любая аллокация в
+горячем пути приближает сборку мусора, а GC внутри низкоуровневого хука — то
+место, где ядро реально падало (task-111, ``faults.log``: кадр
+``mousehook.py: call_next`` + пометка «Garbage-collecting», код 0x80000003).
+Поэтому:
+* третий аргумент колбэка — адрес структуры (``c_void_p``), а не объект;
+* ``MSLLHOOKSTRUCT`` читается только для XBUTTON (кнопки 4/5), то есть на
+  нажатия, а не на каждое движение мыши;
+* ``CallNextHookEx`` получает обычные числа, без ``ctypes.cast``.
 
 МЫШЬ У ДРУГИХ ПРИЛОЖЕНИЙ НЕ ОТБИРАЕТСЯ
 -------------------------------------
@@ -42,6 +56,7 @@
 """
 
 import ctypes
+import logging
 import sys
 import threading
 
@@ -109,9 +124,17 @@ class MSG(ctypes.Structure):
 
 # WINFUNCTYPE есть только на Windows; на остальных платформах модуль всё равно
 # обязан импортироваться (см. требование про available() == False).
+#
+# Третий аргумент — АДРЕС структуры (c_void_p), а не POINTER(MSLLHOOKSTRUCT):
+# тогда ctypes отдаёт в колбэк обычное число и не создаёт Python-объект на
+# КАЖДОЕ событие мыши (движения мыши система отдаёт сотнями в секунду). Это не
+# микрооптимизация: объекты в колбэке приближают сборку мусора, а GC внутри
+# низкоуровневого хука — то место, где падало ядро (разбор — task-111,
+# faults.log: `mousehook.py:196 call_next` + «Garbage-collecting»). Структуру
+# читаем только для XBUTTON, где она действительно нужна.
 _CALLBACK_FACTORY = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
 HOOKPROC = _CALLBACK_FACTORY(
-    ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.POINTER(MSLLHOOKSTRUCT)
+    ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p
 )
 
 
@@ -155,7 +178,7 @@ class _Win32Api:
             ctypes.c_void_p,
             ctypes.c_int,
             ctypes.c_size_t,
-            ctypes.c_ssize_t,
+            ctypes.c_void_p,  # адрес MSLLHOOKSTRUCT как число: без объектов в хуке
         ]
         u.GetMessageW.restype = ctypes.c_int
         u.GetMessageW.argtypes = [
@@ -255,6 +278,38 @@ def _coerce_button(button):
             if text == str(value):
                 return value
     return None
+
+
+def _safe_log(level: int, message: str, *args) -> None:
+    """Логирование из потока хука.
+
+    Ошибка самого логирования (закрытый поток при выходе процесса, сбой
+    форматирования) не имеет права покинуть колбэк хука: исключение из
+    низкоуровневого колбэка Windows — это уже не наш `try`, а падение процесса.
+    """
+    try:
+        _log.log(level, message, *args)
+    except BaseException:
+        pass
+
+
+def _safe_exception(message: str) -> None:
+    """`_safe_log`, но с трейсбеком — только для ошибок внутри хука."""
+    try:
+        _log.exception(message)
+    except BaseException:
+        pass
+
+
+def _mouse_info(l_param):
+    """MSLLHOOKSTRUCT по адресу из хука. None, если адреса нет.
+
+    Вызывается ТОЛЬКО для XBUTTON-сообщений: для остальных событий (а это
+    основная масса — движения мыши) объект не создаётся вовсе.
+    """
+    if not l_param:
+        return None
+    return ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
 
 
 class MousePtt:
@@ -403,18 +458,22 @@ class MousePtt:
             return
         if ready is not None:
             ready.wait(_INSTALL_TIMEOUT)
-        thread_id = self._thread_id
-        if thread_id:
-            try:
-                _win_api().post_quit(thread_id)
-            except Exception as e:
-                _log.warning("Не удалось послать WM_QUIT потоку хука мыши: %s", e)
+        # WM_QUIT будит GetMessageW. Очередь создаётся в потоке хука заранее
+        # (ensure_queue), но поток мог не успеть — поэтому пробуем дважды, а
+        # между попытками снимаем хук, чтобы события не шли в остановленный цикл.
+        for _attempt in range(2):
+            if self._post_quit() and thread.is_alive():
+                thread.join(_JOIN_TIMEOUT)
+            if not thread.is_alive():
+                break
+            self._force_unhook()
+            if thread.is_alive():
+                thread.join(_JOIN_TIMEOUT)
         if thread.is_alive():
-            thread.join(_JOIN_TIMEOUT)
-        if thread.is_alive():
-            _log.warning(
-                "Поток хука мыши не завершился за %.1f с — снимаю хук принудительно",
-                _JOIN_TIMEOUT,
+            _log.error(
+                "Поток хука мыши не завершился за %.1f с; хук снят принудительно, "
+                "поток-демон доживёт до выхода процесса",
+                _JOIN_TIMEOUT * 2,
             )
         self._force_unhook()
         with self._lock:
@@ -423,6 +482,17 @@ class MousePtt:
             self._running = False
             self._ready = None
             self._proc = None
+
+    def _post_quit(self) -> bool:
+        """Просит поток хука выйти из цикла сообщений. Никогда не бросает."""
+        thread_id = self._thread_id
+        if not thread_id:
+            return False
+        try:
+            return bool(_win_api().post_quit(thread_id))
+        except BaseException as e:  # noqa: BLE001
+            _log.warning("Не удалось послать WM_QUIT потоку хука мыши: %s", e)
+            return False
 
     def _force_unhook(self) -> None:
         hook = self._hook
@@ -495,15 +565,22 @@ class MousePtt:
                     _log.warning("Не удалось снять хук мыши: %s", e)
 
     def _hook_proc(self, n_code, w_param, l_param):
-        """Обработчик WH_MOUSE_LL. Выполняется в потоке хука — быстро и без бросков."""
+        """Обработчик WH_MOUSE_LL. Вызывается Windows из нашего потока хука.
+
+        Тело обязано быть безобидным для процесса: любое исключение внутри
+        колбэка низкоуровневого хука — включая BaseException — ловится здесь, а
+        CallNextHookEx вызывается ВСЕГДА (иначе мышь «залипнет» у чужих
+        приложений). Горячий путь (движения мыши) не создаёт Python-объектов:
+        структура читается только для XBUTTON.
+        """
         try:
             if n_code == HC_ACTION:
-                message = int(w_param)
-                if message in _X_BUTTON_MESSAGES:
-                    info = l_param.contents if l_param else None
-                    target = self._button
-                    if info is not None and target:
-                        xbutton = (int(info.mouseData) >> 16) & 0xFFFF
+                message = w_param if type(w_param) is int else int(w_param)
+                target = self._button
+                if message in _X_BUTTON_MESSAGES and target:
+                    info = _mouse_info(l_param)
+                    if info is not None:
+                        xbutton = (info.mouseData >> 16) & 0xFFFF
                         if _XBUTTON_TO_BUTTON.get(xbutton) == target:
                             callback = (
                                 self._on_press
@@ -512,18 +589,24 @@ class MousePtt:
                             )
                             if callback is not None:
                                 callback()
-        except Exception:
-            # Ошибка пользовательского колбэка не должна ломать мышь и хук.
-            _log.exception("Ошибка в колбэке хука мыши (хук продолжает работать)")
-        return self._call_next(n_code, w_param, l_param)
+        except BaseException:  # noqa: BLE001 — хук не имеет права бросать
+            _safe_exception("Ошибка в колбэке хука мыши (хук продолжает работать)")
+        try:
+            return self._call_next(n_code, w_param, l_param)
+        except BaseException:  # noqa: BLE001 — последний рубеж перед Windows
+            return 0
 
     def _call_next(self, n_code, w_param, l_param) -> int:
+        """CallNextHookEx, который не умеет бросать исключения наружу."""
         try:
-            raw = 0
-            if l_param:
-                pointer = ctypes.cast(l_param, ctypes.c_void_p)
-                raw = pointer.value or 0
-            return int(_win_api().call_next(self._hook, int(n_code), int(w_param), int(raw)))
-        except Exception as e:
-            _log.warning("CallNextHookEx недоступен: %s", e)
+            return int(
+                _win_api().call_next(
+                    self._hook,
+                    n_code if type(n_code) is int else int(n_code),
+                    w_param if type(w_param) is int else int(w_param),
+                    l_param or 0,
+                )
+            )
+        except BaseException as e:  # noqa: BLE001 — в том числе KeyboardInterrupt
+            _safe_log(logging.WARNING, "CallNextHookEx недоступен: %s", e)
             return 0

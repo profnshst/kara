@@ -82,10 +82,11 @@ class FakeWin32:
                 self._cond.wait(remaining)
             if self._quit.is_set() and not self._pending:
                 return 0  # WM_QUIT
-            code, message, pointer = self._pending.pop(0)
+            code, message, address, _info = self._pending.pop(0)
         proc = self.hook_proc
         if proc is not None:
-            proc(code, message, pointer)
+            # Windows отдаёт в колбэк адрес структуры (c_void_p), а не объект.
+            proc(code, message, address)
         return 1
 
     def ensure_queue(self):
@@ -107,6 +108,12 @@ class FakeWin32:
             self._cond.notify_all()
         return True
 
+    def release(self):
+        """Отпускает поток хука, даже если WM_QUIT до него не дошёл (для тестов)."""
+        with self._cond:
+            self._quit.set()
+            self._cond.notify_all()
+
     def current_thread_id(self):
         return self.thread_id
 
@@ -124,16 +131,17 @@ class FakeWin32:
         info = mousehook.MSLLHOOKSTRUCT()
         info.mouseData = mouse_data
         with self._cond:
-            self._pending.append((code, message, ctypes.pointer(info)))
+            # Структуру держим рядом с адресом: иначе ctypes освободит память.
+            self._pending.append((code, message, ctypes.addressof(info), info))
             self._cond.notify_all()
 
     def fire(self, message, xbutton, code=mousehook.HC_ACTION):
         """Прямой вызов колбэка хука (как это делает Windows)."""
         info = mousehook.MSLLHOOKSTRUCT()
         info.mouseData = (xbutton & 0xFFFF) << 16
-        pointer = ctypes.pointer(info)
-        result = self.hook_proc(code, message, pointer)
-        return result, pointer
+        address = ctypes.addressof(info)
+        result = self.hook_proc(code, message, address)
+        return result, address
 
 
 class MouseHookTestMixin(_kara_testbase.KaraTestCase):
@@ -344,13 +352,83 @@ class EventDeliveryTests(MouseHookTestMixin, unittest.TestCase):
 class CallNextHookExTests(MouseHookTestMixin, unittest.TestCase):
     def test_return_value_is_call_next_hook_ex(self):
         self.arm(mousehook.BUTTON_BACK)
-        result, pointer = self.fake.fire(mousehook.WM_XBUTTONDOWN, mousehook.XBUTTON1)
+        result, address = self.fake.fire(mousehook.WM_XBUTTONDOWN, mousehook.XBUTTON1)
         self.assertEqual(result, FakeWin32.NEXT_RETURN)
         handle, code, w_param, l_param = self.fake.next_calls[-1]
         self.assertEqual(handle, self.fake.hook_handle)
         self.assertEqual(code, mousehook.HC_ACTION)
         self.assertEqual(w_param, mousehook.WM_XBUTTONDOWN)
-        self.assertEqual(l_param, ctypes.addressof(pointer.contents))
+        self.assertEqual(l_param, address, "адрес структуры до CallNextHookEx дожил без изменений")
+
+    def test_hot_path_passes_through_without_ctypes_objects(self):
+        """Движения мыши (основная масса событий) не должны создавать объекты.
+
+        `ctypes.cast` в горячем пути приближал сборку мусора внутри
+        низкоуровневого хука — именно там падало ядро (task-111). Проверяем
+        подменой: если cast всё-таки вызовут, тест упадёт.
+        """
+        self.arm(mousehook.BUTTON_BACK)
+
+        def forbidden_cast(*args, **kwargs):
+            raise AssertionError("ctypes.cast в горячем пути хука")
+
+        with mock.patch.object(mousehook.ctypes, "cast", forbidden_cast):
+            result = self.fake.hook_proc(mousehook.HC_ACTION, 0x0200, 0)  # WM_MOUSEMOVE
+        self.assertEqual(result, FakeWin32.NEXT_RETURN)
+        self.assertEqual(self.presses, [])
+        self.assertEqual(len(self.fake.next_calls), 1)
+
+    def test_base_exception_from_callback_does_not_escape(self):
+        """Даже SystemExit/KeyboardInterrupt не должны покидать колбэк хука."""
+        def raiser(error):
+            def callback():
+                raise error
+
+            return callback
+
+        for error in (SystemExit("выход"), KeyboardInterrupt(), BaseException("корень")):
+            with self.subTest(error=type(error).__name__):
+                ptt = mousehook.MousePtt(raiser(error), None)
+                self.addCleanup(ptt.stop)
+                ptt.set_button(mousehook.BUTTON_BACK)
+                ptt.start()
+                with self.assertLogs("kara.mousehook", level="ERROR"):
+                    result, _ = self.fake.fire(
+                        mousehook.WM_XBUTTONDOWN, mousehook.XBUTTON1
+                    )
+                self.assertEqual(result, FakeWin32.NEXT_RETURN)
+                ptt.stop()
+
+    def test_logging_failure_does_not_escape_the_hook(self):
+        """Если само логирование падает, хук всё равно возвращает управление."""
+        class BrokenLog:
+            def log(self, *args, **kwargs):
+                raise RuntimeError("лог сломан")
+
+            def exception(self, *args, **kwargs):
+                raise RuntimeError("лог сломан")
+
+        def boom():
+            raise RuntimeError("колбэк сломался")
+
+        self.ptt = mousehook.MousePtt(boom, self._on_release)
+        self.arm(mousehook.BUTTON_BACK)
+        with mock.patch.object(mousehook, "_log", BrokenLog()):
+            result, address = self.fake.fire(mousehook.WM_XBUTTONDOWN, mousehook.XBUTTON1)
+        self.assertEqual(result, FakeWin32.NEXT_RETURN)
+        self.assertEqual(self.fake.next_calls[-1][3], address)
+
+    def test_failing_call_next_does_not_escape_and_returns_zero(self):
+        self.arm(mousehook.BUTTON_BACK)
+
+        def broken(*args, **kwargs):
+            raise OSError("CallNextHookEx сломался")
+
+        self.fake.call_next = broken
+        with self.assertLogs("kara.mousehook", level="WARNING"):
+            result, _ = self.fake.fire(mousehook.WM_XBUTTONDOWN, mousehook.XBUTTON1)
+        self.assertEqual(result, 0)
+        self.assertEqual(len(self.presses), 1, "колбэк всё равно должен был сработать")
 
     def test_call_next_hook_ex_called_for_ignored_events_too(self):
         self.arm(mousehook.BUTTON_BACK)
@@ -468,6 +546,41 @@ class LifecycleTests(MouseHookTestMixin, unittest.TestCase):
         self.arm(mousehook.BUTTON_BACK)
         self.ptt.stop()
         self.assertEqual(self.fake.unhooked, [0x7777])
+
+    def test_stop_retries_wm_quit_when_first_post_fails(self):
+        """Первый WM_QUIT мог уйти до создания очереди — stop() повторяет."""
+        self.arm(mousehook.BUTTON_BACK)
+        real_post = self.fake.post_quit
+        calls = {"n": 0}
+
+        def flaky(thread_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return False  # очередь ещё не готова
+            return real_post(thread_id)
+
+        self.fake.post_quit = flaky
+        with mock.patch.object(mousehook, "_JOIN_TIMEOUT", 0.05):
+            self.ptt.stop()
+        self.assertGreaterEqual(calls["n"], 2, "повтора WM_QUIT не было")
+        self.assertNotIn(mousehook.THREAD_NAME, self.hook_thread_names())
+        self.assertEqual(self.fake.unhooked, [self.fake.hook_handle])
+
+    def test_stop_force_unhooks_when_thread_does_not_exit(self):
+        """Если поток не проснулся, хук всё равно снимаем и пишем ошибку."""
+        self.arm(mousehook.BUTTON_BACK)
+        thread = [t for t in threading.enumerate() if t.name == mousehook.THREAD_NAME][0]
+        self.fake.post_quit = lambda thread_id: False  # WM_QUIT не доходит
+        try:
+            with mock.patch.object(mousehook, "_JOIN_TIMEOUT", 0.05):
+                with self.assertLogs("kara.mousehook", level="ERROR"):
+                    self.ptt.stop()
+            self.assertEqual(self.fake.unhooked, [self.fake.hook_handle], "хук не снят")
+            self.assertIsNone(self.ptt._thread, "осталась ссылка на поток")
+        finally:
+            self.fake.release()  # отпускаем поток, чтобы тест не оставлял его
+            thread.join(2.0)
+        self.assertFalse(thread.is_alive())
 
 
 class PlatformTests(MouseHookTestMixin, unittest.TestCase):

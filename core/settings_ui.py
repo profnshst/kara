@@ -14,6 +14,8 @@
 """
 
 import asyncio
+import gc
+import queue
 import threading
 from pathlib import Path
 
@@ -216,10 +218,104 @@ ACCESS_NOTE = (
 )
 
 
-# --- диалоги и запуск обработчиков ---------------------------------------
+# --- единственный владелец Tk (аварии 21.11.2026) -------------------------
+# Tcl/Tk НЕ потокобезопасен, а объекты Tk с циклами ссылок уничтожает сборщик
+# мусора — в любом потоке. Живые аварии: поток хука мыши делал сборку мусора,
+# рядом стоял поток Tk с mainloop, и процесс падал в tcl86t.dll (0x80000003).
+# Поэтому правило простое: Tk трогает ТОЛЬКО этот выделенный поток.
+#   * простые диалоги (сообщение, «да/нет», ввод ключа) — вообще без Tk (Win32);
+#   * окно настроек создаётся, крутит mainloop и уничтожается в этом потоке;
+#   * задания из чужих потоков кладутся в очередь и Tk не касаются.
+_tk_jobs: "queue.Queue" = queue.Queue()
+_tk_thread = None
+_tk_busy = False
+_tk_lock = threading.Lock()
+
+
+def tk_busy() -> bool:
+    """Идёт ли mainloop: пока окно открыто, второго корня Tk не создаём."""
+    with _tk_lock:
+        return _tk_busy
+
+
+def tk_thread_name() -> str:
+    """Имя потока-владельца Tk (для проверок и журнала)."""
+    return _tk_thread.name if _tk_thread is not None else ""
+
+
+def submit_to_tk(func, wait: bool = False, timeout: float = None) -> bool:
+    """Просит поток Tk выполнить задание. Из чужого потока Tk не трогаем.
+
+    False — поток занят открытым окном (mainloop): это предохранитель вместо
+    второго корня Tk, а не ошибка.
+    """
+    if tk_busy():
+        _log.info("Поток Tk занят окном — задание пропущено")
+        return False
+    done = threading.Event() if wait else None
+    _tk_jobs.put((func, done))
+    _ensure_tk_thread()
+    if done is not None:
+        done.wait(timeout)
+    return True
+
+
+def _ensure_tk_thread() -> None:
+    """Поднимает поток-владелец Tk, если его нет.
+
+    start() вызывается ВНЕ замка: в проверках threading.Thread подменяют
+    синхронным, и тогда поток-владелец выполняется прямо здесь — если бы замок
+    был удержан, он ждал бы его же и тест повис бы навсегда.
+    """
+    global _tk_thread
+    with _tk_lock:
+        if _tk_thread is not None and _tk_thread.is_alive():
+            return
+        thread = threading.Thread(target=_tk_worker, name="kara-tk", daemon=True)
+        _tk_thread = thread
+    thread.start()
+
+
+def _tk_worker() -> None:
+    """Поток-владелец Tk: выполняет задания по одному.
+
+    Пока задание выполняется (например, окно крутит mainloop), поток занят, и
+    второй корень Tk не создаётся (см. tk_busy). Когда очередь пуста, поток
+    завершается — следующий запрос поднимет его снова. Так Tk никогда не
+    трогают из чужого потока, а циклы виджетов собираются здесь же.
+    """
+    global _tk_thread
+    while True:
+        try:
+            job = _tk_jobs.get(timeout=0.2)
+        except queue.Empty:
+            with _tk_lock:
+                if _tk_jobs.empty():
+                    _tk_thread = None
+                    return
+            continue
+        if job is None:
+            with _tk_lock:
+                _tk_thread = None
+            return
+        func, done = job
+        try:
+            func()
+        except Exception as e:  # noqa: BLE001 — задание не должно убивать поток Tk
+            _log.exception("Задание окна завершилось ошибкой")
+            message_box(WINDOW_TITLE, "Не получилось выполнить: %s" % e)
+        finally:
+            if done is not None:
+                done.set()
+            # ВАЖНО: сборку мусора здесь НЕ зовём. Если окно успел создать другой
+            # поток (так делают проверки и scripts/check_dialogs.ps1), сборка
+            # циклов Tk в этом потоке уронит процесс с «Tcl_AsyncDelete: async
+            # handler deleted by the wrong thread». Циклы собирает тот поток,
+            # который создал окно — см. open_settings_window.
+
 
 def message_box(title: str, text: str) -> None:
-    """Сообщение пользователю средствами Win32 — работает и без tkinter."""
+    """Сообщение пользователю средствами Win32 — без Tk: он не потокобезопасен."""
     try:
         import ctypes
 
@@ -231,36 +327,26 @@ def message_box(title: str, text: str) -> None:
 def ask_yes_no(title: str, text: str) -> bool:
     """Подтверждение пользователя перед необратимым действием.
 
-    Без tkinter идём в Win32; если и это не вышло — отвечаем «нет»: удалять
-    профиль голоса или память молча, «раз не спросили», нельзя.
+    Только Win32: раньше здесь создавался отдельный корень Tk из чужого потока,
+    а это прямой путь к падению в tcl86t.dll. Если спросить не вышло — отвечаем
+    «нет»: удалять профиль голоса или память молча, «раз не спросили», нельзя.
     """
-    try:
-        import tkinter as tk
-        from tkinter import messagebox
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        try:
-            return bool(messagebox.askyesno(title, text, parent=root))
-        finally:
-            root.destroy()
-    except Exception as e:  # noqa: BLE001 — tkinter может отсутствовать в сборке
-        _log.warning("Диалог подтверждения недоступен: %s", e.__class__.__name__)
     try:
         import ctypes
 
         flags = 0x00000004 | 0x00000020 | 0x00040000  # YESNO | ICONQUESTION | TOPMOST
         return ctypes.windll.user32.MessageBoxW(0, text, title, flags) == 6  # IDYES
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — без Win32 диалога нет
+        _log.warning("Диалог подтверждения недоступен: %s", e.__class__.__name__)
         return False
 
 
 def run_guarded(name: str, func, *args) -> None:
-    """Выполняет обработчик в отдельном потоке, но не глотает ошибки молча.
+    """Выполняет обработчик окна в потоке Tk и не глотает ошибки молча.
 
-    Иначе исключение (например, отсутствие tkinter) означало бы, что кнопка
-    просто ничего не делает — со стороны это выглядит как «не открывается».
+    Раньше здесь запускался НОВЫЙ поток на каждый обработчик — и окно настроек
+    с mainloop оказывалось в одном из них, а диалоги создавали Tk в других.
+    Теперь все задания окна идут в единственный поток Tk (см. выше).
     """
 
     def runner() -> None:
@@ -270,7 +356,8 @@ def run_guarded(name: str, func, *args) -> None:
             _log.exception("Обработчик «%s» завершился ошибкой", name)
             message_box("Кара — %s" % name, "Не получилось выполнить: %s" % e)
 
-    threading.Thread(target=runner, daemon=True).start()
+    if not submit_to_tk(runner):
+        _log.info("Обработчик «%s» не запущен: поток Tk занят окном", name)
 
 
 def _settings_unavailable(error) -> None:
@@ -1416,7 +1503,16 @@ TABS = (
 
 
 def open_settings_window(kara, loop):
-    """Окно «Настройки…» с вкладками. Возвращает корень (нужно тестам)."""
+    """Окно «Настройки…» с вкладками. Возвращает корень (нужно тестам).
+
+    Вызывать ТОЛЬКО из потока Tk (см. submit_to_tk): Tcl не потокобезопасен, и
+    второй корень Tk при живом mainloop — прямой путь к падению процесса.
+    """
+    global _tk_busy
+    if tk_busy():
+        # Второе окно при открытом первом: не создаём второй корень Tk.
+        _log.info("Окно настроек уже открыто — второе не создаю")
+        return None
     try:
         import tkinter as tk
         from tkinter import ttk
@@ -1446,5 +1542,16 @@ def open_settings_window(kara, loop):
         ttk.Button(bottom, text="Сохранить", command=save_general).pack(side="left", padx=4)
     ttk.Button(bottom, text="Закрыть", command=root.destroy).pack(side="right", padx=4)
 
-    root.mainloop()
+    with _tk_lock:
+        _tk_busy = True
+    try:
+        root.mainloop()
+    finally:
+        with _tk_lock:
+            _tk_busy = False
+        # Циклы ссылок Tk собираем ЗДЕСЬ, в потоке-владельце: если их подберёт
+        # сборщик мусора в другом потоке, освобождение Tcl-объектов уронит
+        # процесс (аварии 21.11.2026 в tcl86t.dll).
+        gc.collect()
+    return root
     return root

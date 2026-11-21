@@ -178,6 +178,8 @@ FIELD_NAMES = {
     "local_voice_dir": "Папка локального голоса",
     "local_voice_idle": "Освобождать память после, мин",
     "local_voice_engine": "Движок локального голоса",
+    "local_voice_speed": "Скорость речи локального голоса",
+    "local_voice_timbre": "Тембр локального голоса",
 }
 
 
@@ -326,12 +328,28 @@ DEFAULTS = {
     # неприемлемым. xtts-v2 остаётся доступным в списке (быстрее, RTF 0,50) — как
     # запасной, если модели F5 нет. Выбор уходит в компонент через POST /engine.
     "local_voice_engine": "f5-ru",
+    # Скорость речи клона: 0.85 — текущий выбор владельца (он четыре раза просил
+    # поменять темп руками). Значение уходит в компонент через POST /speed;
+    # допустимые границы компонента — 0.5…1.5, поэтому своё число зажимаем.
+    "local_voice_speed": 0.85,
+    # Тембр (эталон) клона: energetic — выбор владельца по слуху. Имена — те,
+    # что компонент знает в references; уходит через POST /reference.
+    "local_voice_timbre": "energetic",
 }
 
 #: Допустимые движки локального голоса (значения настройки local_voice_engine).
 #: Порядок — как в списке окна: первым идёт выбор владельца (f5-ru), xtts-v2
 #: остаётся запасным, если модели F5 нет.
 LOCAL_VOICE_ENGINES = ("f5-ru", "xtts-v2")
+
+#: Что предлагаем в списке скоростей: все проверены на целостность фраз.
+#: Своё число из файла настроек не теряется — окно добавит его в список.
+LOCAL_VOICE_SPEEDS = (0.80, 0.85, 0.90, 0.95, 1.00, 1.10)
+#: Границы скорости у компонента (POST /speed): своё число зажимаем в них.
+LOCAL_VOICE_SPEED_MIN = 0.5
+LOCAL_VOICE_SPEED_MAX = 1.5
+#: Имена эталонов (тембров) в компоненте — ровно как в его references.
+LOCAL_VOICE_TIMBRES = ("even", "energetic", "calm", "question", "moderate")
 
 
 def _known_modes() -> tuple:
@@ -499,6 +517,25 @@ def apply_settings(patch, base=None):
                 s[field] = v
             else:
                 errors[field] = "%s: быстрый (XTTS) или красивый (F5)" % FIELD_NAMES[field]
+        elif field == "local_voice_speed":
+            # Скорость речи клона: число зажимаем в границы компонента (0.5…1.5),
+            # мусор не применяем — остаётся прежнее значение.
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                errors[field] = "%s: число от 0,5 до 1,5" % FIELD_NAMES[field]
+            else:
+                s[field] = round(
+                    min(max(v, LOCAL_VOICE_SPEED_MIN), LOCAL_VOICE_SPEED_MAX), 2
+                )
+        elif field == "local_voice_timbre":
+            # Тембр: имя эталона из компонента. Непонятное не применяем —
+            # остаётся прежнее, и владелец видит ошибку.
+            v = str(raw).strip().lower() if isinstance(raw, str) else ""
+            if v in LOCAL_VOICE_TIMBRES:
+                s[field] = v
+            else:
+                errors[field] = "%s: выбери из списка тембров" % FIELD_NAMES[field]
     source = base if base is not None else DEFAULTS
     # Пороги проверяем вместе: по отдельности каждый может быть верным,
     # а вместе они бессмысленны (нижний обязан быть меньше верхнего).

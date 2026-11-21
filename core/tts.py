@@ -154,9 +154,17 @@ LOCAL_VOICE_TOKEN = "token.txt"
 LOCAL_VOICE_RATE = 24000
 #: Проба живости: короткая, чтобы мёртвая служба не задерживала ход.
 LOCAL_VOICE_PROBE_TIMEOUT = 1.5
-#: Синтез: 3–4 с на 6–7 с речи, но после простоя модель грузится 13–16 с —
-#: поэтому предел с запасом (первый ответ после простоя греем заранее).
-LOCAL_VOICE_SAY_TIMEOUT = 25.0
+#: Синтез фрагмента. Замер 21.11.2026 (живая жалоба владельца): после выгрузки по
+#: простою модель грузится до 30 с, плюс синтез до 3 с — прежние 25 с обрывали
+#: именно загрузку, и Кара падала на встроенный голос Windows (в режиме «только
+#: локальный» владелец сразу слышал чужой голос). Поэтому:
+#: первый фрагмент ждём щедро (он и платит за загрузку), следующие — меньше:
+#: модель уже в памяти, и такая пауза означала бы настоящую поломку.
+LOCAL_VOICE_SAY_TIMEOUT = 60.0
+LOCAL_VOICE_SAY_TIMEOUT_WARM = 45.0
+#: Через сколько секунд ожидания объяснить в журнале, что клон грузит модель:
+#: иначе по журналу виден только таймаут, а причина — загрузка.
+LOCAL_VOICE_SLOW_WARN = 3.0
 #: Прогрев грузит модель (16 с) — это фоновая задача, предел щедрый.
 LOCAL_VOICE_WARM_TIMEOUT = 90.0
 #: Как часто можно спрашивать /health «загружена ли модель» при начале хода:
@@ -407,6 +415,38 @@ class LocalVoice:
         )
         return ok
 
+    def speed(self, value, timeout=LOCAL_VOICE_PROBE_TIMEOUT) -> bool:
+        """POST /speed: скорость речи клона (0.5…1.5 у компонента)."""
+        try:
+            status, _headers, _body = self._request(
+                "/speed", {"value": float(value)}, timeout=timeout
+            )
+        except urllib.error.HTTPError as e:
+            _log.debug("Компонент не знает /speed (%s) — оставляю его темп как есть", e.code)
+            return False
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as e:
+            _log.debug("Скорость локального голоса не выбрана (%s)", e.__class__.__name__)
+            return False
+        ok = status == 200
+        _log.info("Скорость локального голоса: %.2f%s", float(value), "" if ok else " (отказ %s)" % status)
+        return ok
+
+    def reference(self, name: str, timeout=LOCAL_VOICE_PROBE_TIMEOUT) -> bool:
+        """POST /reference: тембр (эталон) клона по имени из его references."""
+        try:
+            status, _headers, _body = self._request(
+                "/reference", {"name": str(name)}, timeout=timeout
+            )
+        except urllib.error.HTTPError as e:
+            _log.debug("Компонент не знает /reference (%s) — оставляю его тембр как есть", e.code)
+            return False
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            _log.debug("Тембр локального голоса не выбран (%s)", e.__class__.__name__)
+            return False
+        ok = status == 200
+        _log.info("Тембр локального голоса: %s%s", name, "" if ok else " (отказ %s)" % status)
+        return ok
+
     def warm(self, timeout=LOCAL_VOICE_WARM_TIMEOUT) -> bool:
         """Грузит модель заранее: первый ответ не платит 13–16 с за загрузку."""
         try:
@@ -655,6 +695,35 @@ class Tts:
         """То же, но в фоне: сохранение настроек не должно ждать сеть."""
         threading.Thread(
             target=self.push_local_engine, args=(name,), name="kara-local-engine", daemon=True
+        ).start()
+
+    def push_local_tuning(self, speed, timbre) -> bool:
+        """Отправляет компоненту скорость речи и тембр. Не бросает.
+
+        Оба запроса — к необязательной службе: нет компонента, старый без /speed
+        и /reference, таймаут — просто живём дальше, настройка у Кары сохранена.
+        """
+        if not self.local_available():
+            return False
+        client = self._local_client()
+        sent = False
+        try:
+            sent = bool(client.speed(float(speed))) or sent
+        except (TypeError, ValueError):
+            pass
+        try:
+            sent = bool(client.reference(str(timbre or "").strip().lower())) or sent
+        except Exception as e:  # noqa: BLE001 — служба не важнее настроек
+            _log.debug("Тембр не отправлен: %s", e.__class__.__name__)
+        return sent
+
+    def push_local_tuning_async(self, speed, timbre) -> None:
+        """То же, но в фоне: сохранение настроек не должно ждать сеть."""
+        threading.Thread(
+            target=self.push_local_tuning,
+            args=(speed, timbre),
+            name="kara-local-tuning",
+            daemon=True,
         ).start()
 
     def _communicate(self, text: str):
@@ -973,10 +1042,9 @@ class Tts:
             _log.info("Локальный голос нездоров — иду на встроенный голос Windows")
             return None
         try:
-            result = await asyncio.wait_for(
-                loop.run_in_executor(None, client.say_pcm, text),
-                LOCAL_VOICE_SAY_TIMEOUT + 2.0,
-            )
+            # Тот же путь, что и у фрагментов: щедрый предел на загрузку модели
+            # после простоя и понятная строка в журнале, если ждать приходится.
+            result = await self._synth_local_fragment(client, text, LOCAL_VOICE_SAY_TIMEOUT)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 — необязательный компонент
@@ -1122,13 +1190,35 @@ class Tts:
 
     # --- локальный поток по фрагментам --------------------------------------
 
-    async def _synth_local_fragment(self, client, fragment: str):
-        """Один фрагмент через локальный компонент: (pcm, rate) или None."""
+    async def _synth_local_fragment(self, client, fragment: str, timeout: float = None):
+        """Один фрагмент через локальный компонент: (pcm, rate) или None.
+
+        Долгое ожидание объясняем в журнале: после простоя клон грузит модель до
+        30 с, и без такой строки в логе виден только таймаут, а причина — нет.
+        """
+        limit = float(timeout or LOCAL_VOICE_SAY_TIMEOUT)
         loop = asyncio.get_running_loop()
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, client.say_pcm, fragment),
-            LOCAL_VOICE_SAY_TIMEOUT + 2.0,
-        )
+        future = loop.run_in_executor(None, client.say_pcm, fragment)
+
+        async def _explain_wait() -> None:
+            await asyncio.sleep(LOCAL_VOICE_SLOW_WARN)
+            if not future.done():
+                _log.info(
+                    "Клон загружает модель — жду (после простоя это до 30 с), ответ не потерян"
+                )
+
+        watcher = asyncio.ensure_future(_explain_wait())
+        try:
+            return await asyncio.wait_for(future, limit)
+        except asyncio.TimeoutError:
+            _log.info(
+                "Локальный синтез не ответил за %.0f с (модель так и не загрузилась?) — "
+                "иду следующей ступенью",
+                limit,
+            )
+            raise
+        finally:
+            watcher.cancel()
 
     async def _local_stream(self, text: str):
         """Поток локального клона: синтез по фрагментам, звук — сразу.
@@ -1154,8 +1244,13 @@ class Tts:
         client = self._local_client()
         pending = None
         for index, fragment in enumerate(fragments):
+            # Первый фрагмент может платить за загрузку модели после простоя —
+            # ему щедрый предел; остальным хватает меньшего (модель уже в памяти).
+            limit = LOCAL_VOICE_SAY_TIMEOUT if index == 0 else LOCAL_VOICE_SAY_TIMEOUT_WARM
             if pending is None:
-                pending = asyncio.ensure_future(self._synth_local_fragment(client, fragment))
+                pending = asyncio.ensure_future(
+                    self._synth_local_fragment(client, fragment, limit)
+                )
             try:
                 result = await pending
             except asyncio.CancelledError:
@@ -1175,7 +1270,9 @@ class Tts:
             # Следующий фрагмент — в работу заранее: он поедет, пока играет этот.
             if index + 1 < len(fragments):
                 pending = asyncio.ensure_future(
-                    self._synth_local_fragment(client, fragments[index + 1])
+                    self._synth_local_fragment(
+                        client, fragments[index + 1], LOCAL_VOICE_SAY_TIMEOUT_WARM
+                    )
                 )
             else:
                 pending = None

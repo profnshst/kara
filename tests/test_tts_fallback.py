@@ -385,6 +385,8 @@ class FakeLocalVoice:
         self.warm_error = None
         self.idle_seconds = []
         self.engine_names = []
+        self.speeds = []
+        self.references = []
         self.health_calls = 0
         FakeLocalVoice.instances.append(self)
 
@@ -413,6 +415,14 @@ class FakeLocalVoice:
 
     def engine(self, name, timeout=None):
         self.engine_names.append(str(name))
+        return True
+
+    def speed(self, value, timeout=None):
+        self.speeds.append(float(value))
+        return True
+
+    def reference(self, name, timeout=None):
+        self.references.append(str(name))
         return True
 
 
@@ -1032,6 +1042,129 @@ class LocalFragmentStreamTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertLess(seen[0], seen[-1])
 
 
+class LocalTimeoutTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Предел ожидания локального синтеза (правка 21.11.2026).
+
+    Живая жалоба владельца: модель клона выгрузилась по простою (887 с > 300 с),
+    пришёл запрос, началась загрузка — и прежние 25 с истекли раньше, чем пришёл
+    звук. В режиме «только локальный» облака в цепочке нет, поэтому владелец
+    сразу услышал встроенный голос Windows.
+    """
+
+    def setUp(self):
+        super().setUp()
+        FakeLocalVoice.instances = []
+        FakeLocalVoice.available_ok = True
+        FakeLocalVoice.health_payload = {"ok": True, "loaded": True}
+        FakeLocalVoice.say_result = _pcm(0.05)
+        self.sapi_called = []
+        #: Подменяем синтез у класса-двойника — возвращаем как было, иначе
+        #: подмена утечёт в другие проверки файла.
+        original_say = FakeLocalVoice.say_pcm
+        self.addCleanup(lambda: setattr(FakeLocalVoice, "say_pcm", original_say))
+        patcher = mock.patch.object(tts_mod, "LocalVoice", FakeLocalVoice)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _engine(self, mode="always"):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural", local_voice=mode)
+        engine.cache_enabled = False
+        return engine
+
+    def _sapi(self):
+        return (
+            mock.patch.object(tts_mod, "sapi_available", lambda: True),
+            mock.patch.object(
+                tts_mod,
+                "sapi_wav",
+                lambda text, out: self.sapi_called.append(text) or _fake_audio(out),
+            ),
+        )
+
+    def test_timeout_covers_model_load_and_synthesis(self):
+        """Загрузка после простоя до 30 с + синтез до 3 с должны укладываться."""
+        self.assertGreaterEqual(
+            tts_mod.LOCAL_VOICE_SAY_TIMEOUT,
+            30.0 + 3.0,
+            "предел обязан покрывать загрузку модели и синтез",
+        )
+        self.assertGreaterEqual(tts_mod.LOCAL_VOICE_SAY_TIMEOUT_WARM, 30.0)
+        self.assertLess(
+            tts_mod.LOCAL_VOICE_SAY_TIMEOUT_WARM,
+            tts_mod.LOCAL_VOICE_SAY_TIMEOUT,
+            "первому фрагменту (он платит за загрузку) предел больше",
+        )
+
+    def test_delayed_answer_does_not_fall_back_to_windows_voice(self):
+        """Медленный, но живой клон — не повод менять голос."""
+        engine = self._engine()
+        FakeLocalVoice.say_pcm = staticmethod(
+            lambda text, timeout=None: (time.sleep(0.4), _pcm(0.05))[1]
+        )
+        with mock.patch.object(tts_mod, "LOCAL_VOICE_SAY_TIMEOUT", 1.5), mock.patch.object(
+            tts_mod, "LOCAL_VOICE_SAY_TIMEOUT_WARM", 1.5
+        ):
+            with self._sapi()[0], self._sapi()[1]:
+                path, _ = asyncio.run(engine.synth_cued("Медленный, но живой клон."))
+        self.assertTrue(path.endswith(".wav"), "ожидался звук клона: %s" % path)
+        self.assertEqual(self.sapi_called, [], "встроенный голос тут не нужен")
+        self.assertFalse(engine.used_fallback)
+        Path(path).unlink()
+
+    def test_silent_component_still_falls_back(self):
+        """А тот, кто не отвечает вовсе, по-прежнему уступает место SAPI."""
+        engine = self._engine()
+        FakeLocalVoice.say_pcm = staticmethod(
+            lambda text, timeout=None: (time.sleep(0.5), _pcm(0.05))[1]
+        )
+        with mock.patch.object(tts_mod, "LOCAL_VOICE_SAY_TIMEOUT", 0.15), mock.patch.object(
+            tts_mod, "LOCAL_VOICE_SAY_TIMEOUT_WARM", 0.15
+        ):
+            with self.assertLogs("kara.tts", level="INFO") as logs:
+                with self._sapi()[0], self._sapi()[1]:
+                    path, _ = asyncio.run(engine.synth_cued("Клон молчит."))
+        self.assertEqual(self.sapi_called, ["Клон молчит."], "должна была сработать SAPI")
+        self.assertIn("не ответил за", "\n".join(logs.output))
+        Path(path).unlink()
+
+    def test_long_wait_is_explained_in_the_journal(self):
+        """По журналу должно быть видно причину: «клон загружает модель»."""
+        engine = self._engine()
+        FakeLocalVoice.say_pcm = staticmethod(
+            lambda text, timeout=None: (time.sleep(0.3), _pcm(0.05))[1]
+        )
+        with mock.patch.object(tts_mod, "LOCAL_VOICE_SLOW_WARN", 0.05), mock.patch.object(
+            tts_mod, "LOCAL_VOICE_SAY_TIMEOUT", 1.5
+        ):
+            with self.assertLogs("kara.tts", level="INFO") as logs:
+                chunks = []
+                async def drain():
+                    async for chunk in engine.synth_stream("Клон грузит модель."):
+                        chunks.append(chunk)
+                asyncio.run(drain())
+        self.assertTrue(chunks, "звук клона должен был дойти")
+        self.assertIn("загружает модель", "\n".join(logs.output))
+
+    def test_stream_timeout_leaves_remainder_for_next_step(self):
+        """Обрыв по таймауту на потоке: остаток уходит следующей ступенью."""
+        engine = self._engine()
+        FakeLocalVoice.say_pcm = staticmethod(
+            lambda text, timeout=None: (time.sleep(0.5), _pcm(0.05))[1]
+        )
+        with mock.patch.object(tts_mod, "LOCAL_VOICE_SAY_TIMEOUT", 0.15), mock.patch.object(
+            tts_mod, "LOCAL_VOICE_SAY_TIMEOUT_WARM", 0.15
+        ):
+            chunks = []
+
+            async def drain():
+                async for chunk in engine.synth_stream("Первое. Второе."):
+                    chunks.append(chunk)
+
+            asyncio.run(drain())
+        self.assertEqual(chunks, [])
+        self.assertEqual(engine.last_stream_remainder, "Первое. Второе.")
+
+
 class LocalEngineTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     """Выбор движка локального голоса (task-107): XTTS / F5."""
 
@@ -1106,6 +1239,89 @@ class LocalEngineTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertTrue(
             all(not item.engine_names for item in FakeLocalVoice.instances),
             "при выключенном голосе движок в компонент не шлём",
+        )
+
+
+class LocalTuningTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Скорость речи и тембр клона (task-110): отправка в компонент."""
+
+    def setUp(self):
+        super().setUp()
+        FakeLocalVoice.instances = []
+        FakeLocalVoice.available_ok = True
+        FakeLocalVoice.health_payload = {"ok": True, "loaded": True}
+        self.real_local_voice = tts_mod.LocalVoice
+        patcher = mock.patch.object(tts_mod, "LocalVoice", FakeLocalVoice)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _engine(self, mode="fallback"):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural", local_voice=mode)
+        engine.cache_enabled = False
+        return engine
+
+    def test_speed_and_timbre_are_pushed(self):
+        engine = self._engine()
+        self.assertTrue(engine.push_local_tuning(0.9, "question"))
+        instance = FakeLocalVoice.instances[0]
+        self.assertEqual(instance.speeds, [0.9])
+        self.assertEqual(instance.references, ["question"])
+
+    def test_timbre_name_is_normalized(self):
+        engine = self._engine()
+        engine.push_local_tuning(0.85, "  CALM  ")
+        self.assertEqual(FakeLocalVoice.instances[0].references, ["calm"])
+
+    def test_without_component_nothing_is_called(self):
+        FakeLocalVoice.available_ok = False
+        engine = self._engine()
+        self.assertFalse(engine.push_local_tuning(0.9, "question"))
+
+    def test_old_component_without_endpoints_is_not_an_error(self):
+        """Старый компонент отвечает 404 на /speed и /reference — не беда."""
+        with mock.patch.object(tts_mod, "LocalVoice", self.real_local_voice):
+            client = tts_mod.LocalVoice(str(self.tmp))
+            with mock.patch.object(
+                client, "_request", lambda path, payload=None, timeout=None: (404, {}, b"")
+            ):
+                self.assertFalse(client.speed(0.9))
+                self.assertFalse(client.reference("question"))
+
+    def test_core_pushes_tuning_on_settings_change(self):
+        from core import main as main_mod
+
+        engine = self._engine()
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.tts = engine
+        kara.settings = {}
+        kara.apply_voice_policy(
+            {
+                "local_voice": "fallback",
+                "local_voice_speed": 0.9,
+                "local_voice_timbre": "calm",
+            }
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not FakeLocalVoice.instances[0].speeds:
+            time.sleep(0.02)
+        instance = FakeLocalVoice.instances[0]
+        self.assertEqual(instance.speeds, [0.9])
+        self.assertEqual(instance.references, ["calm"])
+
+    def test_core_does_not_push_tuning_when_voice_off(self):
+        from core import main as main_mod
+
+        engine = self._engine(mode="off")
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.tts = engine
+        kara.settings = {}
+        kara.apply_voice_policy(
+            {"local_voice": "off", "local_voice_speed": 0.9, "local_voice_timbre": "calm"}
+        )
+        time.sleep(0.15)
+        self.assertTrue(
+            all(not item.speeds and not item.references for item in FakeLocalVoice.instances),
+            "при выключенном голосе скорость и тембр не шлём",
         )
 
 

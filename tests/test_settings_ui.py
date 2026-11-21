@@ -1244,6 +1244,246 @@ class VoiceEngineConfigTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(merged["local_voice_engine"], "f5-ru")
 
 
+class VoiceTuningWindowTests(SettingsWindowTests):
+    """Скорость речи и тембр клона в окне (task-110)."""
+
+    def find_combo(self, widget, values_head):
+        try:
+            if widget.winfo_class() == "TCombobox":
+                values = [str(item) for item in widget.cget("values")]
+                if values[: len(values_head)] == list(values_head):
+                    return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.find_combo(child, values_head)
+            if found is not None:
+                return found
+        return None
+
+    def speed_widget(self, root):
+        return self.find_combo(root, settings_ui.VOICE_SPEED_CHOICES[:2])
+
+    def timbre_widget(self, root):
+        labels = [label for _name, label in settings_ui.VOICE_TIMBRE_LABELS]
+        return self.find_combo(root, labels[:2])
+
+    def test_tuning_fields_are_in_general_tab(self):
+        root = self.build_window()
+        texts = self.widget_texts(root)
+        self.assertIn("Скорость речи локального голоса:", texts)
+        self.assertIn("Тембр локального голоса:", texts)
+        self.assertIsNotNone(self.speed_widget(root), "нет списка скоростей")
+        self.assertIsNotNone(self.timbre_widget(root), "нет списка тембров")
+
+    def test_lists_show_defaults(self):
+        root = self.build_window()
+        self.assertEqual(self.speed_widget(root).get(), "0.85")
+        self.assertEqual(self.timbre_widget(root).get(), "Энергичный")
+
+    def test_lists_show_current_values(self):
+        kara = self.make_kara()
+        kara.settings["local_voice_speed"] = 1.10
+        kara.settings["local_voice_timbre"] = "question"
+        root = self.build_window(kara)
+        self.assertEqual(self.speed_widget(root).get(), "1.10")
+        self.assertEqual(self.timbre_widget(root).get(), "С вопросительной интонацией")
+
+    def test_custom_speed_from_file_is_kept_in_list(self):
+        kara = self.make_kara()
+        kara.settings["local_voice_speed"] = 0.93
+        root = self.build_window(kara)
+        self.assertEqual(self.speed_widget(root).get(), "0.93")
+
+    def test_unknown_timbre_is_shown_as_is(self):
+        kara = self.make_kara()
+        kara.settings["local_voice_timbre"] = "mystery"
+        root = self.build_window(kara)
+        field = self.timbre_widget(root)
+        self.assertIsNotNone(field, "окно не собралось с незнакомым тембром")
+        self.assertEqual(field.get(), "mystery")
+
+    def test_timbre_labels_match_config_values(self):
+        values = [name for name, _label in settings_ui.VOICE_TIMBRE_LABELS]
+        self.assertEqual(values, list(config.LOCAL_VOICE_TIMBRES))
+        self.assertEqual(settings_ui.VOICE_TIMBRE_DEFAULT, config.DEFAULTS["local_voice_timbre"])
+
+
+class VoiceTuningSaveTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
+    """Скорость и тембр сохраняются правильными значениями."""
+
+    def build_window(self, kara):
+        import tkinter as tk
+
+        original = tk.Tk.mainloop
+        tk.Tk.mainloop = lambda self: None
+        try:
+            root = settings_ui.open_settings_window(kara, asyncio.get_running_loop())
+        except tk.TclError as e:
+            self.skipTest("tkinter недоступен: %s" % e)
+        finally:
+            tk.Tk.mainloop = original
+        self.addCleanup(self._destroy, root)
+        return root
+
+    @staticmethod
+    def _destroy(root):
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def find(self, widget, predicate):
+        try:
+            if predicate(widget):
+                return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.find(child, predicate)
+            if found is not None:
+                return found
+        return None
+
+    def _is_speed(self, widget):
+        try:
+            return (
+                widget.winfo_class() == "TCombobox"
+                and [str(item) for item in widget.cget("values")][:2]
+                == list(settings_ui.VOICE_SPEED_CHOICES[:2])
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _is_timbre(self, widget):
+        try:
+            labels = [label for _name, label in settings_ui.VOICE_TIMBRE_LABELS]
+            return (
+                widget.winfo_class() == "TCombobox"
+                and [str(item) for item in widget.cget("values")][:2] == labels[:2]
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _save(self, speed=None, timbre=None):
+        kara = RecordingKara()
+        root = self.build_window(kara)
+        if speed is not None:
+            field = self.find(root, self._is_speed)
+            self.assertIsNotNone(field, "нет списка скоростей")
+            field.set(speed)
+        if timbre is not None:
+            field = self.find(root, self._is_timbre)
+            self.assertIsNotNone(field, "нет списка тембров")
+            field.set(timbre)
+        save = self.find(root, lambda w: str(w.cget("text")) == "Сохранить")
+        save.invoke()
+        await asyncio.sleep(0.05)
+        self.assertTrue(kara.patches, "настройки не ушли в ядро")
+        return kara.patches[-1]
+
+    async def test_speed_and_timbre_are_saved(self):
+        patch = await self._save(speed="0.90", timbre="С вопросительной интонацией")
+        self.assertEqual(patch.get("local_voice_speed"), 0.90)
+        self.assertEqual(patch.get("local_voice_timbre"), "question")
+
+    async def test_defaults_are_saved_when_nothing_changed(self):
+        patch = await self._save()
+        self.assertEqual(patch.get("local_voice_speed"), 0.85)
+        self.assertEqual(patch.get("local_voice_timbre"), "energetic")
+
+    async def test_garbage_timbre_label_is_not_saved(self):
+        patch = await self._save(timbre="какая-то ерунда")
+        self.assertEqual(patch.get("local_voice_timbre"), "energetic")
+
+    async def test_garbage_speed_is_not_saved(self):
+        patch = await self._save(speed="ерунда")
+        self.assertEqual(patch.get("local_voice_speed"), 0.85)
+
+
+class VoiceTuningStatusTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Строка состояния показывает темп и тембр из /health."""
+
+    def _status_with(self, health):
+        from core import tts as tts_mod
+
+        folder = self.tmp / "voice-local"
+        folder.mkdir(exist_ok=True)
+        (folder / tts_mod.LOCAL_VOICE_TOKEN).write_text("токен\n", encoding="utf-8")
+
+        class FakeClient:
+            def __init__(self, directory=None, port=None):
+                self.directory = folder
+
+            def available(self):
+                return True
+
+            def health(self, timeout=None):
+                return dict(health)
+
+        with mock.patch.object(tts_mod, "LocalVoice", FakeClient):
+            return settings_ui.local_voice_status(directory=str(folder), port=1, timeout=0.1)
+
+    def test_status_shows_speed_and_timbre(self):
+        text = self._status_with(
+            {"ok": True, "loaded": True, "engine": "f5-ru", "speed": 0.9,
+             "reference_name": "question"}
+        )
+        self.assertIn("темп 0.90", text)
+        self.assertIn("тембр: С вопросительной интонацией", text)
+
+    def test_unknown_timbre_does_not_break_status(self):
+        text = self._status_with({"ok": True, "loaded": True, "reference_name": "mystery"})
+        self.assertIn("тембр: mystery", text)
+
+    def test_status_without_tuning_fields_is_fine(self):
+        text = self._status_with({"ok": True, "loaded": True})
+        self.assertNotIn("темп", text)
+        self.assertNotIn("тембр", text)
+
+
+class VoiceTuningConfigTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Значения и границы скорости/тембра — в config.py."""
+
+    def test_defaults_are_the_owners_choice(self):
+        self.assertEqual(config.DEFAULTS["local_voice_speed"], 0.85)
+        self.assertEqual(config.DEFAULTS["local_voice_timbre"], "energetic")
+        self.assertIn("local_voice_speed", config.FIELD_NAMES)
+        self.assertIn("local_voice_timbre", config.FIELD_NAMES)
+
+    def test_speed_is_clamped_to_component_bounds(self):
+        for raw, expected in ((0.9, 0.9), (2.0, 1.5), (0.1, 0.5), (0.85, 0.85)):
+            with self.subTest(raw=raw):
+                merged, errors = config.apply_settings(
+                    {"local_voice_speed": raw}, config.DEFAULTS
+                )
+                self.assertEqual(errors, {})
+                self.assertEqual(merged["local_voice_speed"], expected)
+
+    def test_garbage_speed_keeps_previous(self):
+        merged, errors = config.apply_settings(
+            {"local_voice_speed": "ерунда"}, config.DEFAULTS
+        )
+        self.assertIn("local_voice_speed", errors)
+        self.assertEqual(merged["local_voice_speed"], 0.85)
+
+    def test_known_timbres_are_accepted(self):
+        for raw in config.LOCAL_VOICE_TIMBRES:
+            with self.subTest(raw=raw):
+                merged, errors = config.apply_settings(
+                    {"local_voice_timbre": raw}, config.DEFAULTS
+                )
+                self.assertEqual(errors, {})
+                self.assertEqual(merged["local_voice_timbre"], raw)
+
+    def test_unknown_timbre_keeps_previous(self):
+        merged, errors = config.apply_settings(
+            {"local_voice_timbre": "ерунда"}, config.DEFAULTS
+        )
+        self.assertIn("local_voice_timbre", errors)
+        self.assertEqual(merged["local_voice_timbre"], "energetic")
+
+
 class HelperTests(SettingsUiTestCase, unittest.TestCase):
     def test_note_ignores_missing_bridge_and_loop(self):
         settings_ui.note(SimpleNamespace(), None, "текст")  # не бросает

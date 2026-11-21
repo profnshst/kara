@@ -2658,6 +2658,13 @@ class Kara:
             self.tts.push_local_idle_async(values.get("local_voice_idle", 5))
             # И движок (xtts-v2 / f5-ru): старый компонент без /engine — не беда.
             self.tts.push_local_engine_async(values.get("local_voice_engine", "xtts-v2"))
+            # Скорость речи и тембр: владелец крутит их из окна, а не правкой
+            # файла компонента. Нет компонента или он старой сборки — просто
+            # живём дальше, настройка уже сохранена.
+            self.tts.push_local_tuning_async(
+                values.get("local_voice_speed", 0.85),
+                values.get("local_voice_timbre", "energetic"),
+            )
 
     @staticmethod
     def _speaker_is_other(match) -> bool:

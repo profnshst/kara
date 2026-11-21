@@ -81,6 +81,64 @@ def _idle_minutes(value) -> int:
     return min(max(minutes, VOICE_IDLE_MIN_MINUTES), VOICE_IDLE_MAX_MINUTES)
 
 
+# --- скорость и тембр локального голоса (task-110) -------------------------
+#: Что предлагаем в списке скоростей (значения — из core/config.py, все
+#: проверены на целостность фраз). Своё число из файла в список добавляем.
+VOICE_SPEED_CHOICES = ("0.80", "0.85", "0.90", "0.95", "1.00", "1.10")
+VOICE_SPEED_DEFAULT = 0.85
+VOICE_SPEED_MIN = 0.5
+VOICE_SPEED_MAX = 1.5
+#: Тембры (эталоны) компонента с понятными подписями.
+VOICE_TIMBRE_LABELS = (
+    ("even", "Ровный"),
+    ("energetic", "Энергичный"),
+    ("calm", "Мягкий (спокойный)"),
+    ("question", "С вопросительной интонацией"),
+    ("moderate", "Умеренный"),
+)
+VOICE_TIMBRE_BY_LABEL = {label: value for value, label in VOICE_TIMBRE_LABELS}
+VOICE_TIMBRE_DEFAULT = "energetic"
+
+
+def voice_speed_value(value) -> float:
+    """Скорость из настроек: число в границах компонента, иначе по умолчанию."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return VOICE_SPEED_DEFAULT
+    if number <= 0:
+        return VOICE_SPEED_DEFAULT
+    return round(min(max(number, VOICE_SPEED_MIN), VOICE_SPEED_MAX), 2)
+
+
+def voice_speed_text(value) -> str:
+    """Как показывать скорость в списке: «0.85» (две цифры после точки)."""
+    return "%.2f" % voice_speed_value(value)
+
+
+def voice_timbre_label(value) -> str:
+    """Подпись тембра. Неизвестное имя показываем как есть — окно не ломаем."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return dict(VOICE_TIMBRE_LABELS)[VOICE_TIMBRE_DEFAULT]
+    for name, label in VOICE_TIMBRE_LABELS:
+        if name == text:
+            return label
+    return text
+
+
+def voice_timbre_value(text) -> str:
+    """Обратный перевод: подпись из списка → имя эталона (или само имя)."""
+    raw = str(text or "").strip()
+    if raw in VOICE_TIMBRE_BY_LABEL:
+        return VOICE_TIMBRE_BY_LABEL[raw]
+    known = [name for name, _label in VOICE_TIMBRE_LABELS]
+    low = raw.lower()
+    if low in known:
+        return low
+    return VOICE_TIMBRE_DEFAULT
+
+
 def voice_mode_label(value) -> str:
     """Подпись для текущего значения настройки (непонятное — как «автоматически»)."""
     text = str(value or "").strip().lower()
@@ -117,8 +175,19 @@ def local_voice_status(directory=None, port=None, timeout: float = 1.5) -> str:
         health = client.health(timeout=timeout)
         if health.get("ok"):
             loaded = health.get("loaded")
+            # Что показывает служба: движок, темп и тембр (task-107/110). Чего нет
+            # в /health (старая сборка) — просто не пишем.
+            parts = []
             engine = str(health.get("engine") or "").strip()
-            tail = ", движок: %s" % voice_engine_short(engine) if engine else ""
+            if engine:
+                parts.append("движок: %s" % voice_engine_short(engine))
+            speed = health.get("speed")
+            if isinstance(speed, (int, float)):
+                parts.append("темп %.2f" % float(speed))
+            reference = str(health.get("reference_name") or "").strip()
+            if reference:
+                parts.append("тембр: %s" % voice_timbre_label(reference))
+            tail = (", " + ", ".join(parts)) if parts else ""
             if loaded is True:
                 return "установлен, служба запущена, модель загружена" + tail
             if loaded is False:
@@ -885,6 +954,47 @@ def _build_general_tab(frame, kara, loop):
         ).grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
 
+    # Скорость речи и тембр клона (task-110): раньше это правилось только в файле
+    # компонента и требовало перезапуска службы руками.
+    ttk.Label(frame, text="Скорость речи локального голоса:").grid(
+        row=row, column=0, sticky="w", pady=(6, 4)
+    )
+    speed_value = voice_speed_value(cur.get("local_voice_speed", VOICE_SPEED_DEFAULT))
+    speed_choices = list(VOICE_SPEED_CHOICES)
+    if voice_speed_text(speed_value) not in speed_choices:
+        # Своё число из файла настроек не теряем.
+        speed_choices.append(voice_speed_text(speed_value))
+    speed_var = tk.StringVar(value=voice_speed_text(speed_value))
+    ttk.Combobox(
+        frame, textvariable=speed_var, values=speed_choices, state="readonly", width=5
+    ).grid(row=row, column=1, sticky="w", pady=(6, 4))
+    ttk.Label(
+        frame,
+        text="медленнее ← 0,85 — текущий выбор владельца → быстрее",
+        foreground="#666666",
+        justify="left",
+    ).grid(row=row, column=2, sticky="w", padx=(8, 0), pady=(6, 4))
+    row += 1
+
+    ttk.Label(frame, text="Тембр локального голоса:").grid(
+        row=row, column=0, sticky="w", pady=(6, 4)
+    )
+    timbre_value = str(cur.get("local_voice_timbre", VOICE_TIMBRE_DEFAULT) or "")
+    timbre_choices = [label for _name, label in VOICE_TIMBRE_LABELS]
+    timbre_label_now = voice_timbre_label(timbre_value)
+    if timbre_label_now not in timbre_choices:
+        # Незнакомое имя из /health или из файла показываем как есть.
+        timbre_choices.append(timbre_label_now)
+    timbre_var = tk.StringVar(value=timbre_label_now)
+    ttk.Combobox(
+        frame,
+        textvariable=timbre_var,
+        values=timbre_choices,
+        state="readonly",
+        width=44,
+    ).grid(row=row, column=1, columnspan=2, sticky="ew", pady=(6, 4))
+    row += 1
+
     voice_note = ttk.Label(
         frame, text="Локальный голос: проверяю…", foreground="#666666", justify="left"
     )
@@ -1021,6 +1131,9 @@ def _build_general_tab(frame, kara, loop):
             "local_voice_idle": _idle_minutes(idle_var.get()),
             # Движок: подпись списка → значение настройки (xtts-v2 / f5-ru).
             "local_voice_engine": VOICE_ENGINE_BY_LABEL.get(engine_var.get(), VOICE_ENGINE_DEFAULT),
+            # Скорость и тембр: из подписей списков — в значения настроек.
+            "local_voice_speed": voice_speed_value(speed_var.get()),
+            "local_voice_timbre": voice_timbre_value(timbre_var.get()),
         }
         _, errors = apply_settings(patch, kara.settings)
         if errors:

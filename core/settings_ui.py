@@ -43,6 +43,31 @@ VOICE_IDLE_MAX_MINUTES = 60
 #: Что предлагаем в списке: любые минуты от 1 до 60 допустимы (config.py),
 #: но выбирать «37» из списка на 60 строк неудобно — даём разумные ступени.
 VOICE_IDLE_CHOICES = ("1", "2", "3", "5", "10", "15", "20", "30", "45", "60")
+#: Движки локального голоса (значения — строго из core/config.py).
+VOICE_ENGINE_LABELS = (
+    ("xtts-v2", "Быстрый (XTTS)"),
+    ("f5-ru", "Красивый (F5) — выбран по слуху, медленнее"),
+)
+VOICE_ENGINE_BY_LABEL = {label: value for value, label in VOICE_ENGINE_LABELS}
+VOICE_ENGINE_DEFAULT = "xtts-v2"
+#: Короткие подписи движка — для строки состояния компонента (там длинные
+#: подписи списка не помещаются).
+VOICE_ENGINE_SHORT = {"xtts-v2": "XTTS (быстрый)", "f5-ru": "F5 (красивый)"}
+
+
+def voice_engine_short(value) -> str:
+    """Короткое имя движка из /health для строки состояния."""
+    text = str(value or "").strip().lower()
+    return VOICE_ENGINE_SHORT.get(text, text or "неизвестен")
+
+
+def voice_engine_label(value) -> str:
+    """Подпись движка для списка в окне (непонятное — как значение по умолчанию)."""
+    text = str(value or "").strip().lower()
+    for engine, label in VOICE_ENGINE_LABELS:
+        if engine == text:
+            return label
+    return dict(VOICE_ENGINE_LABELS)[VOICE_ENGINE_DEFAULT]
 
 
 def _idle_minutes(value) -> int:
@@ -90,11 +115,16 @@ def local_voice_status(directory=None, port=None, timeout: float = 1.5) -> str:
         health = client.health(timeout=timeout)
         if health.get("ok"):
             loaded = health.get("loaded")
+            engine = str(health.get("engine") or "").strip()
+            tail = ", движок: %s" % voice_engine_short(engine) if engine else ""
             if loaded is True:
-                return "установлен, служба запущена, модель загружена"
+                return "установлен, служба запущена, модель загружена" + tail
             if loaded is False:
-                return "установлен, служба запущена, модель загрузится при первом обращении"
-            return "установлен, служба запущена"
+                return (
+                    "установлен, служба запущена, модель загрузится при первом обращении"
+                    + tail
+                )
+            return "установлен, служба запущена" + tail
         return "установлен, служба остановлена"
     except Exception as e:  # noqa: BLE001 — окно важнее диагностики компонента
         _log.debug("Состояние локального голоса не проверено: %s", e.__class__.__name__)
@@ -826,6 +856,33 @@ def _build_general_tab(frame, kara, loop):
     ).grid(row=row, column=2, sticky="w", padx=(8, 0), pady=(6, 4))
     row += 1
 
+    # Движок локального голоса (task-107): XTTS быстрее, F5 — тот звук, который
+    # владелец выбрал по слуху. Выбор уходит в компонент через POST /engine.
+    ttk.Label(frame, text="Движок локального голоса:").grid(
+        row=row, column=0, sticky="w", pady=(6, 4)
+    )
+    engine_var = tk.StringVar(
+        value=voice_engine_label(cur.get("local_voice_engine", VOICE_ENGINE_DEFAULT))
+    )
+    ttk.Combobox(
+        frame,
+        textvariable=engine_var,
+        values=[label for _engine, label in VOICE_ENGINE_LABELS],
+        state="readonly",
+        width=44,
+    ).grid(row=row, column=1, columnspan=2, sticky="ew", pady=(6, 4))
+    row += 1
+    if str(cur.get("local_voice", VOICE_MODE_DEFAULT)).strip().lower() == "off":
+        # Понятно для человека: выбор никуда не пропал, он ждёт включения.
+        ttk.Label(
+            frame,
+            text="локальный голос выключен — выбранный движок вступит в силу, "
+                 "когда включите его выше",
+            foreground="#666666",
+            justify="left",
+        ).grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+
     voice_note = ttk.Label(
         frame, text="Локальный голос: проверяю…", foreground="#666666", justify="left"
     )
@@ -960,6 +1017,8 @@ def _build_general_tab(frame, kara, loop):
             "local_voice": VOICE_MODE_BY_LABEL.get(voice_var.get(), VOICE_MODE_DEFAULT),
             # Простой клона: непонятное значение из поля не сохраняем мусором.
             "local_voice_idle": _idle_minutes(idle_var.get()),
+            # Движок: подпись списка → значение настройки (xtts-v2 / f5-ru).
+            "local_voice_engine": VOICE_ENGINE_BY_LABEL.get(engine_var.get(), VOICE_ENGINE_DEFAULT),
         }
         _, errors = apply_settings(patch, kara.settings)
         if errors:

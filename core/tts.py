@@ -170,6 +170,50 @@ LOCAL_STREAM_MAX_FRAGMENT = 200
 _SENTENCE_END_RE = re.compile(r"(?<=[.!?…])[ \t\n]+")
 #: Внутри длинного предложения режем по запятым, точкам с запятой и двоеточиям.
 _CLAUSE_END_RE = re.compile(r"(?<=[,;:])[ \t\n]+")
+#: Слова во фрагменте: всё, что не пробел (знаки препинания остаются при слове —
+#: окно берёт из них буквы для артикуляции, а нечитаемые сводит к покою).
+_WORD_RE = re.compile(r"[^\s]+")
+#: Минимум на слово в приблизительных метках, секунды: короткие слова не должны
+#: пролетать мгновенно — губы не успевают за ними.
+LOCAL_WORD_MIN_SECONDS = 0.06
+
+
+def approximate_word_marks(text: str, duration: float, offset: float = 0.0) -> list:
+    """Приблизительные метки слов для локального синтеза.
+
+    Локальные движки (XTTS, F5) не отдают WordBoundary, поэтому точной шкалы слов
+    у нас нет: длительность звука фрагмента делим между словами ПРОПОРЦИОНАЛЬНО
+    их длине (с минимумом на слово), чтобы сумма `d` сошлась с длительностью
+    аудио. Формат тот же, что у облачных меток, — окно разницы не замечает:
+    `t` — смещение от НАЧАЛА ОТВЕТА (накапливается по фрагментам), `d` —
+    длительность, `w` — слово.
+
+    ЭТО ПРИБЛИЖЕНИЕ: слова распределены по длине звука, а не по реальной
+    артикуляции. Точное выравнивание возможно локальным Whisper
+    (`word_timestamps=True`), но это дороже и конкурирует за процессор с
+    распознаванием речи владельца — оставлено на будущее, если приближения
+    не хватит.
+    """
+    words = _WORD_RE.findall(str(text or ""))
+    duration = max(0.0, float(duration or 0.0))
+    if not words or duration <= 0.0:
+        return []
+    weights = [max(len(word), 1) for word in words]
+    # Минимум на слово, но не больше, чем позволяет сам звук.
+    minimum = min(LOCAL_WORD_MIN_SECONDS, duration / len(words))
+    free = max(0.0, duration - minimum * len(words))
+    total = float(sum(weights))
+    marks = []
+    cursor = float(offset or 0.0)
+    for word, weight in zip(words, weights):
+        length = minimum + free * (weight / total)
+        marks.append({"t": round(cursor, 3), "d": round(length, 3), "w": word})
+        cursor += length
+    # Округления копят крошечный зазор — подгоняем хвост, чтобы сумма `d`
+    # сошлась с длительностью звука (окно считает по ней конец речи).
+    drift = (float(offset or 0.0) + duration) - (marks[-1]["t"] + marks[-1]["d"])
+    marks[-1]["d"] = round(marks[-1]["d"] + drift, 3)
+    return marks
 
 
 def split_for_local_stream(text: str, limit: int = LOCAL_STREAM_MAX_FRAGMENT) -> list:
@@ -338,6 +382,30 @@ class LocalVoice:
         except (TypeError, ValueError):
             rate = LOCAL_VOICE_RATE
         return numpy.ascontiguousarray(raw, dtype="float32"), rate
+
+    def engine(self, name: str, timeout=LOCAL_VOICE_PROBE_TIMEOUT) -> bool:
+        """POST /engine: выбирает движок синтеза (xtts-v2 / f5-ru).
+
+        Старый компонент может не знать эндпоинта (404) — это не ошибка: голос
+        останется на его движке по умолчанию, настройка у Кары сохранится.
+        """
+        try:
+            status, _headers, _body = self._request(
+                "/engine", {"name": str(name)}, timeout=timeout
+            )
+        except urllib.error.HTTPError as e:
+            _log.debug("Компонент не знает /engine (%s) — оставляю его движок как есть", e.code)
+            return False
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            _log.debug("Движок локального голоса не выбран (%s)", e.__class__.__name__)
+            return False
+        ok = status == 200
+        _log.info(
+            "Движок локального голоса: %s%s",
+            name,
+            "" if ok else " (компонент ответил %s)" % status,
+        )
+        return ok
 
     def warm(self, timeout=LOCAL_VOICE_WARM_TIMEOUT) -> bool:
         """Грузит модель заранее: первый ответ не платит 13–16 с за загрузку."""
@@ -568,6 +636,25 @@ class Tts:
         """То же, но в фоне: сохранение настроек не должно ждать сеть."""
         threading.Thread(
             target=self.push_local_idle, args=(minutes,), name="kara-local-idle", daemon=True
+        ).start()
+
+    def push_local_engine(self, name) -> bool:
+        """Выбирает движок в компоненте. Не бросает: компонент необязателен."""
+        engine = str(name or "").strip().lower()
+        if not engine:
+            return False
+        try:
+            if not self.local_available():
+                return False
+            return bool(self._local_client().engine(engine))
+        except Exception as e:  # noqa: BLE001 — настройка важнее службы
+            _log.debug("Движок локального голоса не выбран: %s", e.__class__.__name__)
+            return False
+
+    def push_local_engine_async(self, name) -> None:
+        """То же, но в фоне: сохранение настроек не должно ждать сеть."""
+        threading.Thread(
+            target=self.push_local_engine, args=(name,), name="kara-local-engine", daemon=True
         ).start()
 
     def _communicate(self, text: str):
@@ -1057,6 +1144,7 @@ class Tts:
         (облако или встроенный голос).
         """
         self.last_stream_words = []
+        self._local_word_offset = 0.0
         fragments = split_for_local_stream(text)
         if not fragments:
             return
@@ -1100,4 +1188,13 @@ class Tts:
                 self.last_stream_remainder = " ".join(fragments[index:])
                 _log.info("Локальный синтез вернул пустой звук — остаток следующей ступенью")
                 return
+            # Метки слов: локальный движок их не отдаёт, поэтому даём окну
+            # приблизительные (см. approximate_word_marks) — иначе губы двигались
+            # бы случайной «болтовнёй». Смещения копим от НАЧАЛА ОТВЕТА: окно
+            # дописывает порции через append и точку отсчёта не сбрасывает.
+            seconds = len(pcm) / float(rate or LOCAL_VOICE_RATE)
+            self.last_stream_words.extend(
+                approximate_word_marks(fragment, seconds, self._local_word_offset)
+            )
+            self._local_word_offset += seconds
             yield pcm, rate

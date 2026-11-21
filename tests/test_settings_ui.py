@@ -1048,6 +1048,195 @@ class VoiceIdleConfigTests(_kara_testbase.KaraTestCase, unittest.TestCase):
                 self.assertEqual(merged["local_voice_idle"], 5, "прежнее значение остаётся")
 
 
+class VoiceEngineWindowTests(SettingsWindowTests):
+    """Выбор движка локального голоса в окне (task-107)."""
+
+    def engine_widget(self, widget):
+        labels = [label for _engine, label in settings_ui.VOICE_ENGINE_LABELS]
+        try:
+            if widget.winfo_class() == "TCombobox":
+                values = [str(item) for item in widget.cget("values")]
+                if values == labels:
+                    return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.engine_widget(child)
+            if found is not None:
+                return found
+        return None
+
+    def test_engine_field_is_in_general_tab(self):
+        root = self.build_window()
+        self.assertIn("Движок локального голоса:", self.widget_texts(root))
+        self.assertIsNotNone(self.engine_widget(root), "нет списка движка")
+
+    def test_engine_list_shows_default(self):
+        root = self.build_window()
+        field = self.engine_widget(root)
+        self.assertEqual(field.get(), "Быстрый (XTTS)")
+
+    def test_engine_list_shows_current_value(self):
+        kara = self.make_kara()
+        kara.settings["local_voice_engine"] = "f5-ru"
+        root = self.build_window(kara)
+        field = self.engine_widget(root)
+        self.assertIn("F5", field.get())
+
+    def test_unknown_engine_does_not_break_window(self):
+        kara = self.make_kara()
+        kara.settings["local_voice_engine"] = "что-то странное"
+        root = self.build_window(kara)
+        field = self.engine_widget(root)
+        self.assertIsNotNone(field, "окно не собралось с непонятным движком")
+        self.assertEqual(field.get(), "Быстрый (XTTS)", "непонятное показываем как умолчание")
+
+    def test_voice_off_explains_when_engine_applies(self):
+        kara = self.make_kara()
+        kara.settings["local_voice"] = "off"
+        root = self.build_window(kara)
+        self.assertTrue(
+            any("вступит в силу" in text for text in self.widget_texts(root)),
+            "нет пояснения, что движок ждёт включения локального голоса",
+        )
+
+    def test_engine_labels_match_config_values(self):
+        values = [engine for engine, _label in settings_ui.VOICE_ENGINE_LABELS]
+        self.assertEqual(values, list(config.LOCAL_VOICE_ENGINES))
+        self.assertEqual(settings_ui.VOICE_ENGINE_DEFAULT, config.DEFAULTS["local_voice_engine"])
+
+
+class VoiceEngineSaveTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
+    """Движок сохраняется правильным значением."""
+
+    def build_window(self, kara):
+        import tkinter as tk
+
+        original = tk.Tk.mainloop
+        tk.Tk.mainloop = lambda self: None
+        try:
+            root = settings_ui.open_settings_window(kara, asyncio.get_running_loop())
+        except tk.TclError as e:
+            self.skipTest("tkinter недоступен: %s" % e)
+        finally:
+            tk.Tk.mainloop = original
+        self.addCleanup(self._destroy, root)
+        return root
+
+    @staticmethod
+    def _destroy(root):
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def find(self, widget, predicate):
+        try:
+            if predicate(widget):
+                return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.find(child, predicate)
+            if found is not None:
+                return found
+        return None
+
+    def _is_engine(self, widget):
+        try:
+            if widget.winfo_class() != "TCombobox":
+                return False
+            values = [str(item) for item in widget.cget("values")]
+            return values == [label for _engine, label in settings_ui.VOICE_ENGINE_LABELS]
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _save_with(self, label):
+        kara = RecordingKara()
+        root = self.build_window(kara)
+        field = self.find(root, self._is_engine)
+        self.assertIsNotNone(field, "нет списка движка")
+        field.set(label)
+        save = self.find(root, lambda w: str(w.cget("text")) == "Сохранить")
+        save.invoke()
+        await asyncio.sleep(0.05)
+        self.assertTrue(kara.patches, "настройки не ушли в ядро")
+        return kara.patches[-1]
+
+    async def test_f5_choice_is_saved(self):
+        patch = await self._save_with("Красивый (F5) — выбран по слуху, медленнее")
+        self.assertEqual(patch.get("local_voice_engine"), "f5-ru")
+
+    async def test_xtts_choice_is_saved(self):
+        patch = await self._save_with("Быстрый (XTTS)")
+        self.assertEqual(patch.get("local_voice_engine"), "xtts-v2")
+
+    async def test_garbage_label_is_not_saved(self):
+        patch = await self._save_with("какая-то ерунда")
+        self.assertEqual(patch.get("local_voice_engine"), "xtts-v2")
+
+
+class VoiceEngineStatusTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Строка состояния показывает движок из /health."""
+
+    def _status_with(self, health):
+        from core import tts as tts_mod
+
+        folder = self.tmp / "voice-local"
+        folder.mkdir(exist_ok=True)
+        (folder / tts_mod.LOCAL_VOICE_TOKEN).write_text("токен\n", encoding="utf-8")
+
+        class FakeClient:
+            def __init__(self, directory=None, port=None):
+                self.directory = folder
+
+            def available(self):
+                return True
+
+            def health(self, timeout=None):
+                return dict(health)
+
+        with mock.patch.object(tts_mod, "LocalVoice", FakeClient):
+            return settings_ui.local_voice_status(directory=str(folder), port=1, timeout=0.1)
+
+    def test_status_shows_engine(self):
+        text = self._status_with({"ok": True, "loaded": True, "engine": "f5-ru"})
+        self.assertIn("F5 (красивый)", text)
+
+    def test_status_shows_fast_engine(self):
+        text = self._status_with({"ok": True, "loaded": True, "engine": "xtts-v2"})
+        self.assertIn("XTTS (быстрый)", text)
+
+    def test_status_without_engine_field_is_fine(self):
+        text = self._status_with({"ok": True, "loaded": True})
+        self.assertIn("установлен, служба запущена", text)
+        self.assertNotIn("движок:", text)
+
+
+class VoiceEngineConfigTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Границы настройки движка — в config.py."""
+
+    def test_default_is_xtts(self):
+        self.assertEqual(config.DEFAULTS["local_voice_engine"], "xtts-v2")
+        self.assertIn("local_voice_engine", config.FIELD_NAMES)
+
+    def test_known_values_are_accepted(self):
+        for raw in ("xtts-v2", "f5-ru", "F5-RU"):
+            with self.subTest(raw=raw):
+                merged, errors = config.apply_settings(
+                    {"local_voice_engine": raw}, config.DEFAULTS
+                )
+                self.assertEqual(errors, {})
+                self.assertIn(merged["local_voice_engine"], config.LOCAL_VOICE_ENGINES)
+
+    def test_unknown_value_falls_back_with_error(self):
+        merged, errors = config.apply_settings(
+            {"local_voice_engine": "ерунда"}, config.DEFAULTS
+        )
+        self.assertIn("local_voice_engine", errors)
+        self.assertEqual(merged["local_voice_engine"], "xtts-v2")
+
+
 class HelperTests(SettingsUiTestCase, unittest.TestCase):
     def test_note_ignores_missing_bridge_and_loop(self):
         settings_ui.note(SimpleNamespace(), None, "текст")  # не бросает

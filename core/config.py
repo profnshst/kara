@@ -177,6 +177,7 @@ FIELD_NAMES = {
     "local_voice": "Локальный голос (клон)",
     "local_voice_dir": "Папка локального голоса",
     "local_voice_idle": "Освобождать память после, мин",
+    "local_voice_engine": "Движок локального голоса",
 }
 
 
@@ -320,7 +321,14 @@ DEFAULTS = {
     # уходит в компонент через POST /idle, а при начале хода Кара греет модель
     # заранее в фоне, чтобы пауза в разговоре не била по следующему ответу.
     "local_voice_idle": 5,
+    # Движок локального голоса: xtts-v2 — быстрый и уже проверенный (RTF 0,50),
+    # f5-ru — тот, что владелец выбрал по слуху (эталон 4 с, nfe 16, RTF 0,67).
+    # Выбор уходит в компонент через POST /engine.
+    "local_voice_engine": "xtts-v2",
 }
+
+#: Допустимые движки локального голоса (значения настройки local_voice_engine).
+LOCAL_VOICE_ENGINES = ("xtts-v2", "f5-ru")
 
 
 def _known_modes() -> tuple:
@@ -479,6 +487,15 @@ def apply_settings(patch, base=None):
                     s[field] = v
                 else:
                     errors[field] = "%s: целое число минут от 1 до 60" % FIELD_NAMES[field]
+        elif field == "local_voice_engine":
+            # Движок локального голоса. Непонятное значение не применяем —
+            # остаётся прежнее (по умолчанию быстрый XTTS), и владелец видит
+            # ошибку, а не молча получившийся другой голос.
+            v = str(raw).strip().lower() if isinstance(raw, str) else ""
+            if v in LOCAL_VOICE_ENGINES:
+                s[field] = v
+            else:
+                errors[field] = "%s: быстрый (XTTS) или красивый (F5)" % FIELD_NAMES[field]
     source = base if base is not None else DEFAULTS
     # Пороги проверяем вместе: по отдельности каждый может быть верным,
     # а вместе они бессмысленны (нижний обязан быть меньше верхнего).

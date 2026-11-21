@@ -2656,6 +2656,8 @@ class Kara:
             # В фоне — сохранение настроек не ждёт сеть; нет компонента или он
             # не знает /idle — просто живём дальше.
             self.tts.push_local_idle_async(values.get("local_voice_idle", 5))
+            # И движок (xtts-v2 / f5-ru): старый компонент без /engine — не беда.
+            self.tts.push_local_engine_async(values.get("local_voice_engine", "xtts-v2"))
 
     @staticmethod
     def _speaker_is_other(match) -> bool:

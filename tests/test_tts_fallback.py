@@ -384,6 +384,7 @@ class FakeLocalVoice:
         self.warmed = False
         self.warm_error = None
         self.idle_seconds = []
+        self.engine_names = []
         self.health_calls = 0
         FakeLocalVoice.instances.append(self)
 
@@ -408,6 +409,10 @@ class FakeLocalVoice:
 
     def idle(self, seconds, timeout=None):
         self.idle_seconds.append(int(seconds))
+        return True
+
+    def engine(self, name, timeout=None):
+        self.engine_names.append(str(name))
         return True
 
 
@@ -804,6 +809,63 @@ class FragmentSplitTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(tts_mod.split_for_local_stream(None), [])
 
 
+class ApproximateWordMarksTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Приблизительные метки слов для локального голоса (task-106).
+
+    Локальные движки не отдают WordBoundary, поэтому окну нужна хоть какая-то
+    шкала: иначе губы двигаются случайной «болтовнёй».
+    """
+
+    def test_marks_match_words_in_order(self):
+        marks = tts_mod.approximate_word_marks("Я проверила обновления системы.", 2.4)
+        self.assertEqual(
+            [m["w"] for m in marks], ["Я", "проверила", "обновления", "системы."]
+        )
+
+    def test_t_is_monotone_and_starts_at_zero(self):
+        marks = tts_mod.approximate_word_marks("Раз два три четыре", 2.0)
+        self.assertEqual(marks[0]["t"], 0.0)
+        for earlier, later in zip(marks, marks[1:]):
+            self.assertLess(earlier["t"], later["t"])
+            self.assertGreater(earlier["d"], 0.0)
+
+    def test_sum_of_durations_matches_audio(self):
+        for duration in (0.4, 1.0, 2.4, 7.5):
+            with self.subTest(duration=duration):
+                marks = tts_mod.approximate_word_marks("Раз два три четыре пять", duration)
+                total = sum(m["d"] for m in marks)
+                self.assertAlmostEqual(total, duration, delta=0.02)
+                last_end = marks[-1]["t"] + marks[-1]["d"]
+                self.assertAlmostEqual(last_end, duration, delta=0.02)
+
+    def test_longer_words_get_more_time(self):
+        marks = tts_mod.approximate_word_marks("Я проверила", 1.0)
+        self.assertGreater(marks[1]["d"], marks[0]["d"], "длинное слово звучит дольше")
+
+    def test_every_word_gets_a_minimum(self):
+        marks = tts_mod.approximate_word_marks("а б в г д е ж з и к л м н о п р", 0.2)
+        self.assertTrue(all(m["d"] > 0 for m in marks))
+        self.assertAlmostEqual(sum(m["d"] for m in marks), 0.2, delta=0.02)
+
+    def test_offset_accumulates_across_fragments(self):
+        first = tts_mod.approximate_word_marks("Первое предложение.", 1.0)
+        second = tts_mod.approximate_word_marks("Второе предложение.", 1.0, offset=1.0)
+        self.assertEqual(second[0]["t"], 1.0, "второй фрагмент не должен начинаться с нуля")
+        self.assertGreater(second[0]["t"], first[-1]["t"])
+
+    def test_empty_text_or_silence_gives_no_marks(self):
+        self.assertEqual(tts_mod.approximate_word_marks("   ", 1.0), [])
+        self.assertEqual(tts_mod.approximate_word_marks("", 1.0), [])
+        self.assertEqual(tts_mod.approximate_word_marks("Слово", 0.0), [])
+        self.assertEqual(tts_mod.approximate_word_marks(None, 1.0), [])
+
+    def test_marks_are_rounded_to_milliseconds(self):
+        marks = tts_mod.approximate_word_marks("Раз два три", 1.234)
+        for mark in marks:
+            self.assertEqual(round(mark["t"], 3), mark["t"])
+            self.assertEqual(round(mark["d"], 3), mark["d"])
+
+
 class LocalFragmentStreamTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     """Локальный поток по фрагментам: первый звук не ждёт остальных (task-104)."""
 
@@ -921,6 +983,130 @@ class LocalFragmentStreamTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         chunks = asyncio.run(self._drain(engine, self.TEXT))
         self.assertEqual(chunks, [])
         self.assertEqual(engine.last_stream_remainder, self.TEXT)
+
+    # --- метки слов (task-106) ---------------------------------------------
+
+    def test_stream_fills_word_marks_for_every_word(self):
+        engine = self._engine()
+        asyncio.run(self._drain(engine, self.TEXT))
+        words = [mark["w"] for mark in engine.last_stream_words]
+        self.assertEqual(
+            len(words), len(self.TEXT.split()), "меток должно быть по числу слов"
+        )
+        for expected, mark in zip(self.TEXT.split(), engine.last_stream_words):
+            self.assertEqual(mark["w"], expected, "порядок слов должен сохраниться")
+
+    def test_marks_accumulate_across_fragments(self):
+        engine = self._engine()
+        asyncio.run(self._drain(engine, self.TEXT))
+        marks = engine.last_stream_words
+        self.assertEqual(marks[0]["t"], 0.0)
+        for earlier, later in zip(marks, marks[1:]):
+            self.assertLessEqual(earlier["t"], later["t"])
+        # Второй фрагмент начинается не с нуля: его первое слово идёт после
+        # первого фрагмента.
+        second_fragment_word = next(m for m in marks if m["w"] == "Второе")
+        self.assertGreater(second_fragment_word["t"], 0.0)
+        # Сумма длительностей сходится с длительностью всего звука.
+        total = sum(m["d"] for m in marks)
+        self.assertAlmostEqual(total, 3 * 0.05, delta=0.05)
+
+    def test_marks_are_ready_for_the_window_portion_sender(self):
+        """`last_stream_words` растёт по фрагментам — окно получает их через append.
+
+        Сам механизм отправки (`send_talking(..., append=True)`) уже проверен в
+        tests/test_tts_streaming.py: здесь важно, что локальный путь наполняет
+        ровно то поле, из которого его читает speak().
+        """
+        engine = self._engine()
+        seen = []
+        gen = engine.synth_stream(self.TEXT)
+
+        async def drain():
+            async for _chunk in gen:
+                seen.append(len(engine.last_stream_words))
+
+        asyncio.run(drain())
+        self.assertEqual(len(seen), 3, "три фрагмента — три порции слов")
+        self.assertEqual(seen, sorted(seen), "список слов должен только расти")
+        self.assertLess(seen[0], seen[-1])
+
+
+class LocalEngineTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Выбор движка локального голоса (task-107): XTTS / F5."""
+
+    def setUp(self):
+        super().setUp()
+        FakeLocalVoice.instances = []
+        FakeLocalVoice.available_ok = True
+        FakeLocalVoice.health_payload = {"ok": True, "loaded": True}
+        self.real_local_voice = tts_mod.LocalVoice
+        patcher = mock.patch.object(tts_mod, "LocalVoice", FakeLocalVoice)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _engine(self, mode="fallback"):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural", local_voice=mode)
+        engine.cache_enabled = False
+        return engine
+
+    def test_engine_is_pushed_to_component(self):
+        engine = self._engine()
+        self.assertTrue(engine.push_local_engine("f5-ru"))
+        self.assertEqual(FakeLocalVoice.instances[0].engine_names, ["f5-ru"])
+
+    def test_engine_name_is_normalized(self):
+        engine = self._engine()
+        engine.push_local_engine("  F5-RU  ")
+        self.assertEqual(FakeLocalVoice.instances[0].engine_names, ["f5-ru"])
+
+    def test_empty_engine_is_ignored(self):
+        engine = self._engine()
+        self.assertFalse(engine.push_local_engine(""))
+        self.assertFalse(engine.push_local_engine(None))
+
+    def test_without_component_nothing_is_called(self):
+        FakeLocalVoice.available_ok = False
+        engine = self._engine()
+        self.assertFalse(engine.push_local_engine("f5-ru"))
+
+    def test_old_component_without_endpoint_is_not_an_error(self):
+        """Старый компонент отвечает 404 на /engine — просто живём дальше."""
+        with mock.patch.object(tts_mod, "LocalVoice", self.real_local_voice):
+            client = tts_mod.LocalVoice(str(self.tmp))
+            with mock.patch.object(
+                client, "_request", lambda path, payload=None, timeout=None: (404, {}, b"")
+            ):
+                self.assertFalse(client.engine("f5-ru"))
+
+    def test_core_pushes_engine_on_settings_change(self):
+        from core import main as main_mod
+
+        engine = self._engine()
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.tts = engine
+        kara.settings = {}
+        kara.apply_voice_policy(
+            {"local_voice": "fallback", "local_voice_engine": "f5-ru", "local_voice_idle": 5}
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not FakeLocalVoice.instances[0].engine_names:
+            time.sleep(0.02)
+        self.assertEqual(FakeLocalVoice.instances[0].engine_names, ["f5-ru"])
+
+    def test_core_does_not_push_engine_when_voice_off(self):
+        from core import main as main_mod
+
+        engine = self._engine(mode="off")
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.tts = engine
+        kara.settings = {}
+        kara.apply_voice_policy({"local_voice": "off", "local_voice_engine": "f5-ru"})
+        time.sleep(0.15)
+        self.assertTrue(
+            all(not item.engine_names for item in FakeLocalVoice.instances),
+            "при выключенном голосе движок в компонент не шлём",
+        )
 
 
 if __name__ == "__main__":

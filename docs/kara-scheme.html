@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Кара — как устроена программа</title>
+<style>
+  @page { size: A3 landscape; margin: 10mm; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", Arial, sans-serif; color: #16202b;
+    margin: 0; padding: 0; font-size: 10.5pt; line-height: 1.35;
+  }
+  .page { page-break-after: always; padding: 2mm 0; }
+  .page:last-child { page-break-after: auto; }
+  h1 { font-size: 20pt; margin: 0 0 1mm 0; }
+  h2 { font-size: 13pt; margin: 5mm 0 2mm 0; padding-bottom: 1mm; border-bottom: 1.2pt solid #2b6cb0; color: #1a365d; }
+  h3 { font-size: 11pt; margin: 3mm 0 1.5mm 0; color: #2b6cb0; }
+  .sub { color: #5a6b7d; font-size: 9.5pt; margin: 0 0 4mm 0; }
+  .row { display: flex; gap: 3mm; align-items: stretch; }
+  .col { flex: 1; }
+  .box {
+    border: 1.1pt solid #4a6fa5; border-radius: 2mm; padding: 2mm 2.5mm;
+    background: #f7fafd; margin-bottom: 2mm;
+  }
+  .box b { display: block; font-size: 10.5pt; }
+  .box span { font-size: 8.6pt; color: #46586c; }
+  .box.core { border-color: #2b6cb0; background: #eaf2fb; }
+  .box.gui  { border-color: #805ad5; background: #f3eefc; }
+  .box.voice{ border-color: #2f855a; background: #eaf7f0; }
+  .box.data { border-color: #b7791f; background: #fdf7e8; }
+  .box.sec  { border-color: #c53030; background: #fdeeee; }
+  .box.hw   { border-color: #4a5568; background: #f2f4f7; }
+  .arrow { text-align: center; font-size: 13pt; color: #2b6cb0; line-height: 1; margin: 0.5mm 0; }
+  .arrow.h { display: flex; align-items: center; justify-content: center; font-size: 15pt; color: #2b6cb0; padding: 0 1mm; }
+  table { width: 100%; border-collapse: collapse; font-size: 8.8pt; }
+  th, td { border: 0.6pt solid #b8c4d4; padding: 1.2mm 1.6mm; text-align: left; vertical-align: top; }
+  th { background: #e8eef7; font-size: 9pt; }
+  td.m { font-family: Consolas, monospace; font-size: 8.4pt; color: #1a365d; white-space: nowrap; }
+  .flow { display: flex; flex-wrap: wrap; gap: 2mm; align-items: center; }
+  .step {
+    border: 1pt solid #2b6cb0; border-radius: 2mm; background: #eaf2fb;
+    padding: 1.6mm 2.2mm; font-size: 8.8pt; min-width: 30mm;
+  }
+  .step b { display: block; font-size: 9.2pt; }
+  .num { color: #2b6cb0; font-weight: 700; }
+  .note { font-size: 8.6pt; color: #5a6b7d; font-style: italic; }
+  .legend { display: flex; gap: 4mm; font-size: 8.6pt; margin-top: 2mm; }
+  .legend i { display: inline-block; width: 3.5mm; height: 3.5mm; border-radius: 0.7mm; margin-right: 1.2mm; vertical-align: -0.5mm; }
+  ul { margin: 1mm 0 1mm 4mm; padding: 0; font-size: 9.2pt; }
+  li { margin-bottom: 0.7mm; }
+  .small { font-size: 8.6pt; color: #46586c; }
+</style>
+</head>
+<body>
+
+<!-- ================= СТРАНИЦА 1: общая схема ================= -->
+<div class="page">
+  <h1>Кара — как устроена программа</h1>
+  <p class="sub">Голосовой ассистент на вашем компьютере: ядро на Python, окно на Godot, связь по локальному мосту.
+     Схема из четырёх частей: что происходит при голосовом ходе, из чего состоит ядро, где живут данные и какие есть защиты.</p>
+
+  <h2>1. Голосовой ход: от вашей фразы до звука</h2>
+  <div class="flow">
+    <div class="step"><b>Микрофон</b><span class="small">кнопка мыши 4/5 или F9<br>хук мыши слушает кнопки</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>Распознавание</b><span class="small">Whisper на процессоре<br>+ подсказки и исправление имени</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>Кто говорит</b><span class="small">сравнение с профилями голоса<br>owner / unsure / чужой</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>Сборка промпта</b><span class="small">правила + душа + память<br>+ история + время и говорящий</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>Модель</b><span class="small">облачная, через интернет<br>может вызвать инструменты</span></div>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="flow">
+    <div class="step"><b>Фильтр речи</b><span class="small">из ответа убирается всё,<br>что нельзя произносить вслух</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>Цепочка голосов</b><span class="small">облако → локальный клон →<br>встроенный голос Windows</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>Звук</b><span class="small">по фрагментам, первый звук<br>через 1–2 секунды</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>Губы в окне</b><span class="small">метки слов → артикуляция<br>по буквам внутри слова</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>Журнал</b><span class="small">замеры хода, действия,<br>ошибки — в логи</span></div>
+  </div>
+
+  <h2>2. Из чего состоит ядро</h2>
+  <div class="row">
+    <div class="col">
+      <div class="box core"><b>Ядро (Python)</b><span>main.py — жизненный цикл, ход диалога, подтверждения, сторож<br>
+        llm.py — запрос к модели, описания 14 инструментов, правила поведения<br>
+        config.py — настройки и их проверка · paths.py — все пути в одном месте</span></div>
+      <div class="box core"><b>Голосовой тракт</b><span>mic.py — запись · stt.py — распознавание (CPU) · tts.py — синтез и цепочка голосов<br>
+        audio.py — воспроизведение (единственный, кто трогает звук) · speech.py — что можно произносить</span></div>
+      <div class="box core"><b>Память и личность</b><span>memory.py — факты о вас (секции, потолки, уборка) · soul.py — душа Кары<br>
+        journal.py — журнал действий · chatcontent.py — что можно отправлять в чат</span></div>
+    </div>
+    <div class="col">
+      <div class="box core"><b>Инструменты (14)</b><span>tools/registry.py — список · dispatch.py — исполнение, лимиты, подтверждения<br>
+        tools/guard.py — проверка путей и команд · builtin.py — файлы, поиск, команды<br>
+        background.py — фоновые задачи · subagents.py — субагенты · voice.py — профили голоса</span></div>
+      <div class="box core"><b>Работа с миром</b><span>browser.py — Edge через отладочный протокол · docs.py — Word, Excel, PDF<br>
+        office.py — локальный офисный движок · word_com.py — Word через COM<br>
+        uia_tree.py, tools/uia.py — чтение и действия в окнах · vision.py, ocr.py — зрение и текст со сканов<br>
+        webread.py — чтение страниц · voice_id.py, voice_engine_onnx.py — опознание говорящего</span></div>
+    </div>
+    <div class="col">
+      <div class="box gui"><b>Окно (Godot)</b><span>preview/preview.gd — аватар, чат, настройки, губы<br>
+        клиент моста: подключение, токен, пульс, переподключение</span></div>
+      <div class="box gui"><b>Мост</b><span>bridge.py — WebSocket на 127.0.0.1:9876, токен в заголовке<br>
+        ядро шлёт: состояние, команды, настройки, чат, подтверждения, напоминания<br>
+        окно шлёт: реплики, настройки, ответы подтверждений, видимость, пульс</span></div>
+      <div class="box voice"><b>Компонент голоса (отдельно)</b><span>локальный клон Светланы: служба на 127.0.0.1:8756<br>
+        движки: F5 (красивый) и XTTS (быстрый) · тембры: 5 эталонов<br>
+        ударения (RUAccent), нормализация текста, выгрузка модели по простою</span></div>
+      <div class="box hw"><b>Железо и система</b><span>микрофон и колонки · видеокарта (только локальный синтез)<br>
+        процессор (распознавание) · интернет (модель, облачный голос, поиск)</span></div>
+    </div>
+  </div>
+
+  <div class="legend">
+    <span><i style="background:#eaf2fb;border:1pt solid #2b6cb0"></i>ядро на Python</span>
+    <span><i style="background:#f3eefc;border:1pt solid #805ad5"></i>окно и мост</span>
+    <span><i style="background:#eaf7f0;border:1pt solid #2f855a"></i>локальный голос</span>
+    <span><i style="background:#fdf7e8;border:1pt solid #b7791f"></i>данные</span>
+    <span><i style="background:#fdeeee;border:1pt solid #c53030"></i>защиты</span>
+  </div>
+</div>
+
+<!-- ================= СТРАНИЦА 2: потоки ================= -->
+<div class="page">
+  <h2>3. Три пути, по которым Кара работает</h2>
+
+  <h3>Путь первый: голосовой ход (основной)</h3>
+  <table>
+    <tr><th style="width:8mm">№</th><th style="width:52mm">Что происходит</th><th>Подробности</th></tr>
+    <tr><td>1</td><td>Вы держите кнопку и говорите</td><td>Кнопки мыши 4/5 перехватывает хук; нажатие уходит в ядро через очередь событий — в самом хуке никакой работы</td></tr>
+    <tr><td>2</td><td>Запись заканчивается, начинается распознавание</td><td>Whisper работает на процессоре (видеокарта свободна); в подсказках — имя «Кара» и исправление типичных ослышек</td></tr>
+    <tr><td>3</td><td>Определяется, кто говорит</td><td>Голос сравнивается с сохранёнными профилями: «хозяин», «неуверенно», «чужой». Имя попадает в промпт и в метку реплики</td></tr>
+    <tr><td>4</td><td>Собирается промпт</td><td>Правила поведения + душа (кто она) + отобранные факты из памяти + история диалога + текущее время и говорящий</td></tr>
+    <tr><td>5</td><td>Запрос к модели</td><td>Модель работает в облаке. Если нужен инструмент — она его вызывает, результат возвращается ей, и только потом формируется ответ</td></tr>
+    <tr><td>6</td><td>Инструменты исполняются под защитой</td><td>Диспетчер проверяет режим доступа, лимиты, пути; опасное спрашивает подтверждение в окне; всё записывается в журнал</td></tr>
+    <tr><td>7</td><td>Ответ очищается для речи</td><td>Убираются ссылки, разметка, технические подробности — чтобы вслух не звучало лишнее. Ссылки при этом показываются в окне</td></tr>
+    <tr><td>8</td><td>Синтез по фрагментам</td><td>Ответ режется на предложения; следующий фрагмент синтезируется, пока звучит предыдущий. Первый звук — через 1–2 секунды</td></tr>
+    <tr><td>9</td><td>Звук и губы</td><td>Звук идёт через один проигрыватель; окну одновременно отправляются метки слов, и аватар артикулирует по буквам</td></tr>
+    <tr><td>10</td><td>Замер и журнал</td><td>В лог пишутся времена этапов (распознавание, модель, синтез, до первого звука) — по ним и находим узкие места</td></tr>
+  </table>
+
+  <h3>Путь второй: текстовый ход из окна</h3>
+  <p class="small">Вы печатаете в чате окна → сообщение уходит по мосту → дальше всё как в голосовом ходе, начиная с шага 4.
+     Отличия: не нужно распознавание и опознание говорящего; ответ можно и озвучить, и просто показать.</p>
+
+  <h3>Путь третий: Кара действует сама</h3>
+  <p class="small">Напоминания по времени, фоновые задачи (долгий поиск, сбор данных), субагенты (несколько шагов самостоятельно),
+     уборка памяти в простое. Всё это идёт отдельными потоками и не мешает разговору; результаты возвращаются в окно и голосом.</p>
+
+  <h2>4. Цепочка голосов: как выбирается, чем говорить</h2>
+  <div class="flow">
+    <div class="step"><b>1. Облако</b><span class="small">настоящий голос Светланы,<br>быстро, но бывают приступы отказов</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>2. Локальный клон</b><span class="small">F5 или XTTS у вас на машине;<br>включается при сбое облака</span></div>
+    <div class="arrow h">→</div>
+    <div class="step"><b>3. Встроенный Windows</b><span class="small">последний рубеж:<br>лучше чужой голос, чем тишина</span></div>
+  </div>
+  <ul>
+    <li><b>Режим выбираете вы</b> в настройках: только облако · автоматически (облако, при сбое — клон) · только локально.</li>
+    <li><b>Предохранитель:</b> два отказа облака за 30 секунд — и оно не трогается минуту, чтобы не заставлять вас ждать.</li>
+    <li><b>Кэш коротких фраз:</b> «Готово», приветствия и прочие частые реплики звучат мгновенно, без обращения к сети.</li>
+    <li><b>Прогрев в фоне:</b> если модель клона выгружена, она поднимается, пока ответ идёт облаком — загрузка не бьёт по ответу.</li>
+    <li><b>Выгрузка по простою:</b> модель отпускает видеопамять, если вы молчите (порог настраивается, по умолчанию 15 минут).</li>
+  </ul>
+</div>
+
+<!-- ================= СТРАНИЦА 3: данные и защиты ================= -->
+<div class="page">
+  <h2>5. Где что лежит</h2>
+  <div class="row">
+    <div class="col">
+      <div class="box data"><b>Каталог данных: %LOCALAPPDATA%\Kara</b><span>
+        memory.md — факты о вас, по строке на факт<br>
+        history.json — история диалога<br>
+        settings.json — ваши настройки<br>
+        key.bin — ключ API (шифруется средствами Windows)<br>
+        journal.log — журнал действий инструментов<br>
+        logs\ — журналы ядра, ошибок, сторожевого<br>
+        voice-local\ — компонент локального голоса (служба, модели, эталоны)</span></div>
+      <div class="box data"><b>Рабочая папка: Documents\Кара</b><span>
+        soul.md — душа Кары: кто она, как говорит<br>
+        ваши документы, с которыми она работает<br>
+        сюда же она сохраняет созданные файлы</span></div>
+    </div>
+    <div class="col">
+      <div class="box"><b>Что Кара помнит и как</b><span>
+        <b>Факты</b> — в память, отдельными строками, с потолками по секциям; в промпт попадает только нужное.<br>
+        <b>Устойчивое о себе</b> — в душу (это ваш файл, его можно править руками).<br>
+        <b>Уборка в простое</b> — Кара уплотняет память, но с защитой: если фактов стало вдвое меньше, уборка отменяется.</span></div>
+      <div class="box"><b>Что она помнит про голоса</b><span>
+        Профили голоса (у вас их два) — отдельно от памяти. В журналах имена не пишутся: только «[N символов]».</span></div>
+    </div>
+  </div>
+
+  <h2>6. Защиты: что не даёт Каре сделать лишнее</h2>
+  <table>
+    <tr><th style="width:45mm">Защита</th><th>Как работает</th></tr>
+    <tr><td>Режимы доступа</td><td>Работа ограничена рабочей папкой; выход за неё — только с вашего разрешения в настройках</td></tr>
+    <tr><td>Подтверждения</td><td>Запись файла, отправка формы, перезапуск браузера, разрушительные команды — спрашиваются кнопками в окне</td></tr>
+    <tr><td>Проверка путей и команд</td><td>Пути приводятся к каноническому виду, выдуманные перенаправляются в рабочую папку, опасные команды отклоняются</td></tr>
+    <tr><td>Лимиты</td><td>Ограничены число вызовов за ход и за сессию, время инструмента, размер вывода</td></tr>
+    <tr><td>Журнал действий</td><td>Каждый вызов инструмента записывается: что, с чем, чем кончилось, сколько заняло</td></tr>
+    <tr><td>Секреты</td><td>Ключ API хранится зашифрованным, никогда не печатается и не попадает в журналы; файлы с секретами не отправляются в чат</td></tr>
+    <tr><td>Свой токен моста</td><td>Мост принимает только клиента с правильным токеном; посторонний не подсоединится</td></tr>
+    <tr><td>Аварийный стоп</td><td>Кнопка в трее: прекращает вызовы инструментов и убивает запущенные процессы</td></tr>
+    <tr><td>Сторож</td><td>Следит за ядром и поднимает его, если оно упало</td></tr>
+  </table>
+
+  <h2>7. Границы: что Кара не умеет и почему</h2>
+  <ul>
+    <li><b>Ударения в русских словах.</b> Управлять ими текстом нельзя ни в облачном голосе, ни в локальном — это предел современных синтезаторов, а не недосмотр.
+        Работают только два обхода: буква «ё» (она всегда под ударением) и переформулировка — Кара может обойти двусмысленное слово.</li>
+    <li><b>Локальный клон — не копия.</b> Тембр очень близок, но манера отличается: клон копирует тот образец, по которому учился.</li>
+    <li><b>Всё, что делает модель, — в облаке.</b> Без интернета Кара не думает; локальными остаются только голос и распознавание.</li>
+    <li><b>Ошибки случаются.</b> Поэтому важное Кара проговаривает и показывает в окне, а опасное — спрашивает.</li>
+  </ul>
+  <p class="note">Схема описывает версию 1.12.33. Полное описание изменений — в HANDOFF.md, краткая точка входа — docs/STATE.md.</p>
+</div>
+
+</body>
+</html>

@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -162,6 +163,51 @@ LOCAL_VOICE_WARM_TIMEOUT = 90.0
 #: дёргать службу на каждом ходу незачем (замеры: загрузка 11–31 с, простой
 #: 181–183 с — пауза в разговоре не должна наказывать следующий ответ).
 LOCAL_VOICE_HEALTH_INTERVAL = 5.0
+#: Предел фрагмента локального синтеза, знаков: длинное предложение режем по
+#: запятым, чтобы первый кусок был коротким и звук пошёл почти сразу.
+LOCAL_STREAM_MAX_FRAGMENT = 200
+#: Границы предложений (разделитель остаётся в конце фрагмента).
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?…])[ \t\n]+")
+#: Внутри длинного предложения режем по запятым, точкам с запятой и двоеточиям.
+_CLAUSE_END_RE = re.compile(r"(?<=[,;:])[ \t\n]+")
+
+
+def split_for_local_stream(text: str, limit: int = LOCAL_STREAM_MAX_FRAGMENT) -> list:
+    """Режет ответ на фрагменты для пофрагментного локального синтеза.
+
+    Сначала по границам предложений: первое предложение уходит в синтез
+    немедленно, и звук начинается, пока остальные ещё считаются. Длинные
+    предложения (> limit знаков) дробим по запятым — первый фрагмент должен быть
+    коротким. Совсем длинный кусок без разделителей режем по словам.
+    """
+    fragments = []
+    for sentence in _SENTENCE_END_RE.split(str(text or "").strip()):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if len(sentence) <= limit:
+            fragments.append(sentence)
+            continue
+        current = ""
+        for clause in _CLAUSE_END_RE.split(sentence):
+            clause = clause.strip()
+            if not clause:
+                continue
+            if current and len(current) + len(clause) + 1 > limit:
+                fragments.append(current)
+                current = clause
+            else:
+                current = (current + " " + clause).strip() if current else clause
+            # Кусок без запятых сам длиннее предела — режем по словам.
+            while len(current) > limit:
+                cut = current.rfind(" ", 0, limit)
+                if cut <= 0:
+                    break
+                fragments.append(current[:cut].strip())
+                current = current[cut:].strip()
+        if current:
+            fragments.append(current)
+    return fragments
 
 
 def _local_voice_dir(directory=None) -> Path:
@@ -407,6 +453,9 @@ class Tts:
         #: Оборвался ли последний поток ПОСЛЕ того, как уже пошёл звук: тогда
         #: вызывающий дополняет остаток фразы из файла.
         self.last_stream_broken = False
+        #: Что из текста осталось не озвученным потоком (пусто — озвучено всё):
+        #: по этому остатку speak() добирает звук файловым путём, без повторов.
+        self.last_stream_remainder = ""
         #: Предохранитель облака: времена последних отказов (монотонные секунды).
         self._fail_times: list = []
         #: До какого монотонного времени облако не трогаем (0.0 — можно звать).
@@ -918,20 +967,17 @@ class Tts:
         Зачем: файловый путь ждёт весь mp3 и только потом начинает говорить —
         отсюда секунды тишины. Здесь первый кусок играется сразу.
 
-        Порядок: кэш короткой фразы → ОДНА попытка потока → файловый путь (его
-        решает speak()). Сбои не выходят наружу исключением: генератор просто
+        Порядок: кэш короткой фразы → поток текущей ступени (облако; если облако
+        не используем — локальный клон по фрагментам) → файловый путь (его решает
+        speak()). Сбои не выходят наружу исключением: генератор просто
         заканчивается. Если часть уже сыграна и поток оборвался, вызывающий
-        дополнит остаток из файла (last_stream_broken).
+        дополнит остаток из файла (`last_stream_broken` и
+        `last_stream_remainder`).
         """
         if not text or not text.strip():
             raise ValueError("нечего синтезировать: пустой текст")
         self.last_stream_broken = False
-        if not self.cloud_allowed():
-            # Облако не трогаем (предохранитель или режим «always»): поток не
-            # пробуем, вызывающий сразу возьмёт локальный клон либо встроенный
-            # голос (файловый путь видит ту же политику).
-            _log.debug("Поток синтеза пропущен: облако не используется (%s)", self.local_voice)
-            return
+        self.last_stream_remainder = ""
         # Кэш: короткая фраза уже синтезировалась — отдаём её без сети.
         cached = self._cache_lookup(text)
         if cached is not None:
@@ -946,6 +992,14 @@ class Tts:
             except Exception as e:  # noqa: BLE001 — битый кэш не повод молчать
                 _log.debug("Кэш не прочитался: %s", e.__class__.__name__)
                 self.last_stream_words = []
+        if not self.cloud_allowed():
+            # Облако не трогаем (предохранитель или режим «always»): отдаём звук
+            # локальным клоном ПО ФРАГМЕНТАМ — первый играется, пока остальные
+            # синтезируются (медленный движок перестаёт быть тишиной).
+            _log.debug("Поток облака пропущен: голос %s", self.local_voice)
+            async for chunk in self._local_stream(text):
+                yield chunk
+            return
         # РОВНО ОДНА попытка потока, без повторов. Обоснование: после неудачи
         # файловый путь (core/tts.py::_synth_to_file) даёт ТОТ ЖЕ голос за
         # ~1,3 с, а вторая потоковая попытка стоила бы ещё до 6 с. Прежние три
@@ -978,3 +1032,72 @@ class Tts:
             except Exception:  # noqa: BLE001 — закрытие не важнее ответа
                 pass
         return
+
+    # --- локальный поток по фрагментам --------------------------------------
+
+    async def _synth_local_fragment(self, client, fragment: str):
+        """Один фрагмент через локальный компонент: (pcm, rate) или None."""
+        loop = asyncio.get_running_loop()
+        return await asyncio.wait_for(
+            loop.run_in_executor(None, client.say_pcm, fragment),
+            LOCAL_VOICE_SAY_TIMEOUT + 2.0,
+        )
+
+    async def _local_stream(self, text: str):
+        """Поток локального клона: синтез по фрагментам, звук — сразу.
+
+        Пока играет фрагмент N, синтез N+1 уже идёт: следующий фрагмент ставим в
+        работу ДО того, как отдадим звук текущего. Служба сериализует синтез
+        замком, но первый фрагмент зазвучит, не дожидаясь остальных, — именно
+        это убирает тишину в начале ответа.
+
+        Порядок строгий (ждём ровно свой фрагмент), проигрыватель один — его
+        ведёт вызывающий. Сбой на фрагменте не бросает исключение: остаток
+        кладём в `last_stream_remainder`, и speak() доберёт его файловым путём
+        (облако или встроенный голос).
+        """
+        self.last_stream_words = []
+        fragments = split_for_local_stream(text)
+        if not fragments:
+            return
+        if not self.local_available():
+            self.last_stream_remainder = str(text or "")
+            return
+        client = self._local_client()
+        pending = None
+        for index, fragment in enumerate(fragments):
+            if pending is None:
+                pending = asyncio.ensure_future(self._synth_local_fragment(client, fragment))
+            try:
+                result = await pending
+            except asyncio.CancelledError:
+                pending.cancel()
+                raise
+            except Exception as e:  # noqa: BLE001 — компонент необязателен
+                self.last_stream_remainder = " ".join(fragments[index:])
+                self.last_stream_broken = bool(index)
+                _log.info(
+                    "Локальный синтез сорвался на фрагменте %d/%d (%s) — остаток "
+                    "доберу следующей ступенью",
+                    index + 1,
+                    len(fragments),
+                    e.__class__.__name__,
+                )
+                return
+            # Следующий фрагмент — в работу заранее: он поедет, пока играет этот.
+            if index + 1 < len(fragments):
+                pending = asyncio.ensure_future(
+                    self._synth_local_fragment(client, fragments[index + 1])
+                )
+            else:
+                pending = None
+            if not result:
+                self.last_stream_remainder = " ".join(fragments[index:])
+                _log.info("Локальный синтез вернул пустой фрагмент — остаток следующей ступенью")
+                return
+            pcm, rate = result
+            if pcm is None or len(pcm) == 0:
+                self.last_stream_remainder = " ".join(fragments[index:])
+                _log.info("Локальный синтез вернул пустой звук — остаток следующей ступенью")
+                return
+            yield pcm, rate

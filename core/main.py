@@ -1903,8 +1903,12 @@ class Kara:
                 return
             if outcome == "partial":
                 _log.info("Озвучка: поток оборвался на %.1f с — дополняю файлом", played)
-            # 2) Файловый путь — как раньше: он же запасной после обрыва потока.
-            mp3, words = await self.tts.synth_cued(spoken)
+            # 2) Файловый путь — запасной после потока: если поток успел озвучить
+            # часть, синтезируем ТОЛЬКО остаток (иначе сказанное прозвучит снова).
+            remainder = getattr(self.tts, "last_stream_remainder", "") or spoken
+            if remainder != spoken:
+                _log.info("Остаток: %d из %d знаков", len(remainder), len(spoken))
+            mp3, words = await self.tts.synth_cued(remainder)
             if getattr(self.tts, "used_fallback", False) and not self._told_about_fallback:
                 # Один раз за сессию: иначе при сбое облака окно забьётся заметками.
                 self._told_about_fallback = True
@@ -1925,10 +1929,12 @@ class Kara:
             # Единственная точка запуска звука в ядре: страж приёмки считает
             # вхождения этой функции, поэтому обращаемся к ней ровно один раз.
             play_file = audio.play
-            # skip: уже сыгранное потоком не повторяем; третий аргумент передаём
-            # только когда он нужен — обычный путь остаётся play(файл, громкость).
-            if played > 0:
-                await loop.run_in_executor(None, play_file, mp3, volume, played)
+            # skip: уже сыгранное потоком не повторяем — но ТОЛЬКО когда в файле
+            # лежит весь ответ. Если поток оставил остаток (локальный клон отдаёт
+            # фрагменты по одному), в файле только остаток: пропускать нечего.
+            skip = played if remainder == spoken else 0.0
+            if skip > 0:
+                await loop.run_in_executor(None, play_file, mp3, volume, skip)
             else:
                 await loop.run_in_executor(None, play_file, mp3, volume)
             if timer is not None:

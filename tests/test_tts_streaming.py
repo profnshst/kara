@@ -382,8 +382,10 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
 
             def __init__(self):
                 self.cued = 0
+                self.cued_texts = []
                 self.last_stream_words = []
                 self.last_stream_broken = broken
+                self.last_stream_remainder = ""
 
             async def synth_stream(self, text):
                 index = 0
@@ -399,6 +401,7 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
 
             async def synth_cued(self, text):
                 self.cued += 1
+                self.cued_texts.append(text)
                 kara.order.append("файл")
                 return "файл.mp3", [{"t": 0.1, "d": 0.2, "w": "файл-слово"}]
 
@@ -531,6 +534,27 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(played), 1)
         # Уже сыгранное не повторяем: пропуск равен тому, что ушло в устройство.
         self.assertAlmostEqual(played[0][2], 0.4, delta=0.01)
+
+    async def test_local_remainder_is_synthesized_without_skip(self):
+        """Локальный поток оставил остаток: файл — только он, без пропуска.
+
+        Локальный клон отдаёт фрагменты по одному; если он сорвался на середине,
+        остаток синтезируем отдельно и играем с начала (иначе пропуск съел бы
+        начало остатка).
+        """
+        kara = self.stub_kara()
+        stub = self.stub_tts(kara, word_batches=(1,), broken=True)
+        stub.last_stream_remainder = "Второе предложение. Третье."
+        played = []
+
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer), \
+                mock.patch.object(main_mod.audio, "play", lambda *a: played.append(a)), \
+                mock.patch.object(main_mod.audio, "stop", lambda: None):
+            await kara.speak("Первое предложение. Второе предложение. Третье.")
+
+        self.assertEqual(stub.cued_texts, ["Второе предложение. Третье."], "синтезируем только остаток")
+        self.assertEqual(len(played), 1)
+        self.assertEqual(len(played[0]), 2, "остаток играем с начала, без пропуска")
 
     async def test_cancelled_turn_sends_no_more_portions(self):
         """«Стоп!»/barge-in: досылка слов прекращается немедленно."""

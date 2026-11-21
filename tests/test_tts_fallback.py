@@ -7,6 +7,7 @@ received», и Кара молчала — распознавание и отв�
 
 import asyncio
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -773,6 +774,153 @@ class LocalWarmupTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             all(not item.idle_seconds for item in FakeLocalVoice.instances),
             "при выключенном голосе простой в компонент не шлём",
         )
+
+
+class FragmentSplitTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Дробление ответа на фрагменты для локального синтеза (task-104)."""
+
+    def test_three_sentences(self):
+        parts = tts_mod.split_for_local_stream("Привет. Как дела? Всё хорошо.")
+        self.assertEqual(parts, ["Привет.", "Как дела?", "Всё хорошо."])
+
+    def test_short_answer_is_one_fragment(self):
+        self.assertEqual(tts_mod.split_for_local_stream("Готово."), ["Готово."])
+
+    def test_long_sentence_is_cut_by_commas(self):
+        text = ("Я проверила обновления, посмотрела журнал системы, сверила даты "
+                "последних записей, и оказалось, что всё в порядке, обновлений нет.")
+        parts = tts_mod.split_for_local_stream(text, limit=60)
+        self.assertGreater(len(parts), 1, "длинное предложение должно дробиться")
+        self.assertTrue(all(len(part) <= 80 for part in parts), [len(p) for p in parts])
+        self.assertEqual(" ".join(parts).replace("  ", " "), text)
+
+    def test_very_long_without_separators_is_cut_by_words(self):
+        parts = tts_mod.split_for_local_stream("слово " * 80, limit=100)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(part) <= 120 for part in parts))
+
+    def test_empty_text(self):
+        self.assertEqual(tts_mod.split_for_local_stream("   "), [])
+        self.assertEqual(tts_mod.split_for_local_stream(None), [])
+
+
+class LocalFragmentStreamTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Локальный поток по фрагментам: первый звук не ждёт остальных (task-104)."""
+
+    TEXT = "Первое предложение. Второе предложение. Третье предложение."
+
+    def setUp(self):
+        super().setUp()
+        FakeLocalVoice.instances = []
+        FakeLocalVoice.available_ok = True
+        FakeLocalVoice.health_payload = {"ok": True, "loaded": True}
+        FakeLocalVoice.say_result = _pcm(0.05)
+        #: Подменяем синтез у класса-двойника, поэтому возвращаем как было:
+        #: иначе подмена утечёт в другие проверки файла.
+        original_say = FakeLocalVoice.say_pcm
+        self.addCleanup(lambda: setattr(FakeLocalVoice, "say_pcm", original_say))
+        patcher = mock.patch.object(tts_mod, "LocalVoice", FakeLocalVoice)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _engine(self, mode="always"):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural", local_voice=mode)
+        engine.cache_enabled = False
+        return engine
+
+    async def _drain(self, engine, text):
+        chunks = []
+        async for chunk in engine.synth_stream(text):
+            chunks.append(chunk)
+        return chunks
+
+    def test_first_fragment_goes_out_without_waiting_for_second(self):
+        """Первый фрагмент играется, пока второй ещё синтезируется."""
+        engine = self._engine()
+        release = threading.Event()
+        said = []
+
+        def say(text, timeout=None):
+            said.append(text)
+            if len(said) == 2:
+                # Второй фрагмент «синтезируется долго»: если бы поток ждал его
+                # перед первым звуком, эта проверка не дошла бы до конца.
+                release.wait(2.0)
+            return _pcm(0.05)
+
+        FakeLocalVoice.say_pcm = staticmethod(say)
+
+        async def scenario():
+            gen = engine.synth_stream(self.TEXT)
+            first = await asyncio.wait_for(anext(gen), timeout=1.0)
+            started = list(said)
+            release.set()
+            rest = [chunk async for chunk in gen]
+            return first, started, rest
+
+        first, started, rest = asyncio.run(scenario())
+        self.assertIsNotNone(first)
+        self.assertEqual(started[0], "Первое предложение.", "первым ушло не первое предложение")
+        self.assertEqual(len(rest), 2, "ожидались ещё два фрагмента")
+        self.assertEqual(
+            said, ["Первое предложение.", "Второе предложение.", "Третье предложение."]
+        )
+
+    def test_order_of_fragments_is_strict(self):
+        engine = self._engine()
+        said = []
+        FakeLocalVoice.say_pcm = staticmethod(
+            lambda text, timeout=None: said.append(text) or _pcm(0.02)
+        )
+        chunks = asyncio.run(self._drain(engine, self.TEXT))
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(
+            said, ["Первое предложение.", "Второе предложение.", "Третье предложение."]
+        )
+        self.assertEqual(engine.last_stream_remainder, "")
+
+    def test_error_on_second_fragment_leaves_remainder(self):
+        engine = self._engine()
+        calls = []
+
+        def say(text, timeout=None):
+            calls.append(text)
+            if text == "Второе предложение.":
+                raise RuntimeError("служба упала")
+            return _pcm(0.02)
+
+        FakeLocalVoice.say_pcm = staticmethod(say)
+        with self.assertLogs("kara.tts", level="INFO") as logs:
+            chunks = asyncio.run(self._drain(engine, self.TEXT))
+        self.assertEqual(len(chunks), 1, "первый фрагмент должен был прозвучать")
+        self.assertTrue(engine.last_stream_broken, "вызывающий должен добрать остаток")
+        self.assertEqual(engine.last_stream_remainder, "Второе предложение. Третье предложение.")
+        self.assertIn("остаток", "\n".join(logs.output).lower())
+
+    def test_error_on_first_fragment_gives_full_text_as_remainder(self):
+        engine = self._engine()
+
+        def say(text, timeout=None):
+            raise RuntimeError("служба упала")
+
+        FakeLocalVoice.say_pcm = staticmethod(say)
+        chunks = asyncio.run(self._drain(engine, self.TEXT))
+        self.assertEqual(chunks, [])
+        self.assertFalse(engine.last_stream_broken, "звука не было — поток не «оборвался»")
+        self.assertEqual(engine.last_stream_remainder, self.TEXT)
+
+    def test_short_answer_streams_as_one_fragment(self):
+        engine = self._engine()
+        chunks = asyncio.run(self._drain(engine, "Готово."))
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(engine.last_stream_remainder, "")
+
+    def test_component_absent_gives_remainder_for_next_step(self):
+        FakeLocalVoice.available_ok = False
+        engine = self._engine()
+        chunks = asyncio.run(self._drain(engine, self.TEXT))
+        self.assertEqual(chunks, [])
+        self.assertEqual(engine.last_stream_remainder, self.TEXT)
 
 
 if __name__ == "__main__":

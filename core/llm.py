@@ -11,6 +11,7 @@ from .config import (
     ZVENOAI_API_KEY,
     ZVENOAI_BASE_URL,
     ZVENOAI_MODEL,
+    ZVENOAI_MODEL_FALLBACK,
     ZVENOAI_REASONING,
 )
 
@@ -656,6 +657,10 @@ class Llm:
         self.tool_handler = None
         #: Поставщик текста долгосрочной памяти: ядро отдаёт содержимое файла.
         self.memory_provider = None
+        #: Где лежат копии памяти (папка «воспоминаний»): ядро отдаёт путь.
+        #: Просьба владельца 22.11.2026: Кара должна знать, куда обратиться за
+        #: воспоминаниями, и уметь назвать это место человеку.
+        self.archive_provider = None
         #: Кто обращается (проверка голоса): ядро отдаёт строку для этого хода.
         #: Пустая строка — блок «Кто обращается» в промпт не добавляется.
         self.speaker_provider = None
@@ -849,10 +854,11 @@ class Llm:
         работает с инструментами в несколько шагов. Указываем явно, чтобы
         поведение не поехало от смены умолчания на стороне модели.
 
-        Почему с запасом: параметр необязательный и у разных моделей разный (у
-        DeepSeek — число 1–100). Если шлюз его не знает, Каре нельзя падать:
-        повторяем запрос без параметра и запоминаем это, чтобы не платить
-        отказом каждый ход.
+        Почему с запасом: параметр необязательный и у разных моделей разный.
+        Проверено 22.11.2026: шлюз принимает ступени и для DeepSeek V4.1 Flash
+        («medium» → 200 OK), а числом («50») — нет. Если шлюз параметр не знает,
+        Каре нельзя падать: повторяем запрос без параметра и запоминаем это,
+        чтобы не платить отказом каждый ход.
         """
         effort = str(ZVENOAI_REASONING or "").strip()
         if not effort or getattr(self, "_reasoning_rejected", False):
@@ -868,6 +874,32 @@ class Llm:
                 effort, e.__class__.__name__,
             )
             return self._client.chat.completions.create(**kwargs)
+
+    def _create_with_fallback(self, **kwargs):
+        """Запрос к основной модели; при сбое — один повтор на запасной.
+
+        Зачем: 22.11.2026 владелец выбрал основной DeepSeek V4.1 Flash, а
+        Claude Haiku 5.5 оставил кандидатом и запасным. Если шлюз или сеть
+        отказали, лучше ответить другим голосом, чем промолчать. Повтор ровно
+        один: две неудачи подряд значат, что дело не в модели, и прятать это
+        от владельца нельзя.
+
+        Сбой здесь — исключение, а не пустой ответ: пустой ответ штатно
+        обрабатывает сам ask() (переспрос, запасной текст). Модель подменяется
+        только у запроса, в котором основная не ответила.
+        """
+        try:
+            return self._create(**kwargs)
+        except Exception as error:  # noqa: BLE001 — решение о повторе ниже
+            fallback = str(ZVENOAI_MODEL_FALLBACK or "").strip()
+            if not fallback or fallback == kwargs.get("model"):
+                raise
+            _log.warning(
+                "Основная модель не ответила (%s) — пробую запасную %s",
+                type(error).__name__,
+                fallback,
+            )
+            return self._create(**{**kwargs, "model": fallback})
 
     def ask(self, text: str, image_b64=None, images=None, extra_text=None, ts=None) -> str:
         if self._client is None:
@@ -916,7 +948,7 @@ class Llm:
                 # Схемы инструментов собираются из реестра: новый инструмент
                 # (или плагин) появляется у модели без правок этого файла.
                 kwargs["tools"] = self._tool_schemas()
-            resp = self._create(**kwargs)
+            resp = self._create_with_fallback(**kwargs)
             msg = resp.choices[0].message
             calls = getattr(msg, "tool_calls", None) or []
             if not calls or turn >= SEARCH_MAX_TURNS:
@@ -1007,6 +1039,9 @@ class Llm:
                 "Показана только часть памяти, подобранная к этому вопросу: если нужного факта не "
                 "видно — посмотри всё через remember с action=list."
             )
+        archive = self._archive_text()
+        if archive:
+            parts.append(archive)
         speaker = self._speaker_text()
         if speaker:
             parts.append(
@@ -1120,6 +1155,22 @@ class Llm:
             except Exception:  # noqa: BLE001 — память не важнее ответа
                 return ""
         except Exception:  # noqa: BLE001 — память не важнее ответа
+            return ""
+
+    def _archive_text(self) -> str:
+        """Блок «где мои воспоминания» от ядра. Пусто — блока в промпте нет.
+
+        Просьба владельца 22.11.2026: копии памяти живут в отдельной папке
+        `remembrance`, и Кара должна знать, куда обратиться за воспоминаниями.
+        Такой же шов, как memory_provider: llm.py не знает ни про файлы, ни про
+        папки — текст блока целиком собирает ядро.
+        """
+        provider = getattr(self, "archive_provider", None)
+        if provider is None:
+            return ""
+        try:
+            return str(provider() or "").strip()
+        except Exception:  # noqa: BLE001 — подсказка не важнее разговора
             return ""
 
     def _speaker_text(self) -> str:

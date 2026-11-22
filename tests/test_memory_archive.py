@@ -515,5 +515,138 @@ class MainArchiveTests(ArchiveTestCase, unittest.TestCase):
         self.assertNotIn("бассейн", result, "список — только текущая память")
 
 
+class ArchiveFolderTests(ArchiveTestCase, unittest.TestCase):
+    """Папка копий — remembrance, прежние копии переезжают без потери истории.
+
+    Просьба владельца 22.11.2026: копии памяти должны лежать в отдельной папке
+    remembrance и не мешаться с остальными файлами. Прежние копии из
+    memory-archive переезжают сами — иначе история молча потерялась бы.
+    """
+
+    def legacy_dir(self) -> Path:
+        return self.data / memory.ARCHIVE_DIR_NAME_LEGACY
+
+    def write_legacy(self, name: str, text: str) -> Path:
+        folder = self.legacy_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        target.write_text(text, encoding="utf-8")
+        return target
+
+    def write_legacy_index(self, rows: list) -> None:
+        folder = self.legacy_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / memory.ARCHIVE_INDEX_NAME).write_text(
+            json.dumps(rows, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def test_folder_is_named_remembrance(self):
+        self.assertEqual(memory.ARCHIVE_DIR_NAME, "remembrance")
+        self.assertEqual(self.arch, self.data / "remembrance")
+
+    def test_legacy_copies_move_to_new_folder(self):
+        memory.add("Любит кофе")
+        self.write_legacy("memory-2026-11-20_120000.md", "# Память\n\n- Любит кофе\n")
+        self.write_legacy_index(
+            [{"file": "memory-2026-11-20_120000.md", "date": "2026-11-20"}]
+        )
+        folder = memory.archive_dir()
+        self.assertEqual(folder, self.data / "remembrance")
+        self.assertTrue((folder / "memory-2026-11-20_120000.md").is_file())
+        self.assertFalse(self.legacy_dir().exists(), "прежняя папка убрана")
+        self.assertTrue((folder / memory.ARCHIVE_INDEX_NAME).is_file())
+
+    def test_legacy_copy_is_recalled(self):
+        memory.add("Любит кофе")
+        self.write_legacy("memory-2026-11-20_120000.md", "# Память\n\n- Ходит в бассейн\n")
+        self.write_legacy_index(
+            [{"file": "memory-2026-11-20_120000.md", "date": "2026-11-20"}]
+        )
+        found = memory.recall("бассейн", deep=True)
+        self.assertIn("бассейн", found)
+        self.assertIn("2026-11-20", found)
+
+    def test_collision_keeps_both_copies(self):
+        memory.add("Любит кофе")
+        memory.snapshot(force=True)
+        name = self.index_rows()[0]["file"]
+        self.write_legacy(name, "# Память\n\n- Старая копия\n")
+        self.write_legacy_index([{"file": name, "date": "2026-11-20"}])
+        memory.archive_dir()
+        names = self.copy_files()
+        self.assertEqual(len(names), 2, "обе копии сохранены")
+        self.assertIn(name, names)
+        self.assertIn(name.replace(".md", "-2.md"), names)
+        self.assertEqual(len(self.index_rows()), 2, "индекс знает об обеих копиях")
+
+    def test_empty_legacy_folder_is_removed(self):
+        self.legacy_dir().mkdir(parents=True)
+        memory.archive_dir()
+        self.assertFalse(self.legacy_dir().exists())
+
+    def test_legacy_folder_without_index_is_still_moved(self):
+        memory.add("Любит кофе")
+        self.write_legacy("memory-2026-11-20_120000.md", "# Память\n\n- Любит кофе\n")
+        memory.archive_dir()
+        self.assertTrue((self.arch / "memory-2026-11-20_120000.md").is_file())
+        self.assertEqual(self.index_rows(), [], "строки индекса не выдуманы")
+
+
+class ArchivePromptTests(ArchiveTestCase, unittest.TestCase):
+    """Блок промпта: Кара знает, где лежат её воспоминания.
+
+    Просьба владельца 22.11.2026: Кара должна знать, где её воспоминания.
+    Блок строится из фактического пути и сводки архива, но не раскрывает
+    содержимое копий — их читает только инструмент remember action=recall.
+    """
+
+    def make_llm(self):
+        from core import llm as llm_mod
+
+        return llm_mod.Llm.__new__(llm_mod.Llm)
+
+    def make_llm_with_archive(self):
+        """Транспорт с подключённым блоком ядра — как в main.py."""
+        llm = self.make_llm()
+        llm.archive_provider = self.make_kara()._archive_text
+        return llm
+
+    def test_archive_text_names_folder(self):
+        memory.add("Любит кофе")
+        memory.snapshot(force=True)
+        text = self.make_kara()._archive_text()
+        self.assertIn("воспоминания", text)
+        self.assertIn("remembrance", text)
+        self.assertIn("remember", text)
+
+    def test_archive_text_has_real_path_and_stats(self):
+        frozen = self.freeze()
+        memory.add("Любит кофе")
+        memory.snapshot()
+        text = self.make_kara()._archive_text()
+        self.assertIn(str(self.arch), text)
+        self.assertIn("1 копия", text)
+        self.assertIn(frozen.day, text)
+
+    def test_archive_text_does_not_leak_facts(self):
+        memory.add("Анна ходит в бассейн")
+        memory.snapshot(force=True)
+        text = self.make_kara()._archive_text()
+        self.assertNotIn("бассейн", text, "содержимое копий читает инструмент")
+
+    def test_prompt_includes_archive_block(self):
+        memory.add("Любит кофе")
+        memory.snapshot(force=True)
+        prompt = self.make_llm_with_archive()._system_prompt()
+        self.assertIn("воспоминания", prompt)
+        self.assertIn("remembrance", prompt)
+
+    def test_prompt_without_archive_provider_has_no_block(self):
+        from core import llm as llm_mod
+
+        prompt = llm_mod.Llm.__new__(llm_mod.Llm)._system_prompt()
+        self.assertNotIn("воспоминания", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

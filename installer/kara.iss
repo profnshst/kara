@@ -282,7 +282,7 @@ procedure InitializeWizard();
 begin
   KeyPage := CreateInputQueryPage(wpSelectTasks,
     'API-ключ ZvenoAI',
-    'Кара отвечает через нейросеть ZvenoAI (сейчас — OpenAI GPT-6 Luna).',
+    'Кара отвечает через нейросеть ZvenoAI (сейчас — DeepSeek V4.1 Flash).',
     'Вставьте ваш API-ключ с zveno.ai (формат sk-...). Ключ будет зашифрован ' +
     'средствами Windows и сохранён только в вашей учётной записи ' +
     '(%LOCALAPPDATA%\Kara\key.bin). Если ключ уже введён ранее, поле можно оставить пустым.');
@@ -299,11 +299,11 @@ end;
 
 function BuildEnvLines(): TArrayOfString;
 begin
-  SetArrayLength(Result, 12);
+  SetArrayLength(Result, 13);
   Result[0] := '# Настройки Kara. API-ключ хранится зашифрованным в DPAPI,';
   Result[1] := '# см. %LOCALAPPDATA%\Kara\key.bin (меню «API-ключ…» в трее).';
   Result[2] := 'ZVENOAI_BASE_URL=https://api.zveno.ai/v1';
-  Result[3] := 'ZVENOAI_MODEL=openai/gpt-6-luna';
+  Result[3] := 'ZVENOAI_MODEL=deepseek/deepseek-v4.1-flash';
   Result[4] := 'WHISPER_MODEL=small';
   Result[5] := 'WHISPER_DEVICE=cpu';
   Result[6] := 'WHISPER_COMPUTE=int8';
@@ -312,6 +312,7 @@ begin
   Result[9] := 'BRIDGE_PORT=9876';
   Result[10] := 'PTT_KEY=f9';
   Result[11] := 'SEARCH_MODEL=perplexity/sonar';
+  Result[12] := 'ZVENOAI_MODEL_FALLBACK=anthropic/claude-haiku-5.5';
 end;
 
 procedure ApplyEnv();

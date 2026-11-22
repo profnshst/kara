@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -410,7 +411,13 @@ def backup() -> str:
 # прошлым копиям. Копии лежат в отдельной папке и в промпт НЕ идут: их читают
 # только по запросу через remember action=recall. Копия делается не чаще раза
 # в день и только если память изменилась (сравниваем отпечаток файла).
-ARCHIVE_DIR_NAME = "memory-archive"
+#: Папка копий. Владелец 22.11.2026: «копии — в отдельную папку remembrance,
+#: чтобы в папке Кары не было бардака» — то есть отдельная папка внутри
+#: служебного каталога, а не файлы вперемешку с памятью и историей.
+ARCHIVE_DIR_NAME = "remembrance"
+#: Прежнее имя папки. Копии, сделанные до 22.11.2026, лежат в memory-archive:
+#: при первом обращении переносим их в remembrance, чтобы история не пропала.
+ARCHIVE_DIR_NAME_LEGACY = "memory-archive"
 ARCHIVE_INDEX_NAME = "index.json"
 #: Сколько копий хранить. По одной в день — год истории, это ~9 МБ текста.
 ARCHIVE_KEEP = 365
@@ -420,7 +427,123 @@ RECALL_MAX_HITS = 12
 
 def archive_dir() -> Path:
     """Папка архива памяти (создаётся по требованию)."""
-    return paths.DATA_DIR / ARCHIVE_DIR_NAME
+    target = paths.DATA_DIR / ARCHIVE_DIR_NAME
+    _migrate_legacy_archive(target)
+    return target
+
+
+def _migrate_legacy_archive(target: Path) -> None:
+    """Переносит копии из прежней папки memory-archive в remembrance.
+
+    Папку переименовали 22.11.2026 по просьбе владельца. Обновление не должно
+    стоить ему истории: копии переносим по одной, при совпадении имён ничего не
+    затираем (вторая копия получает суффикс), строки индекса сливаем по имени
+    файла. Прежнюю папку убираем только если она опустела.
+
+    Функция терпимая: любая ошибка файловой системы — просто «не перенеслось»,
+    архив продолжает работать по новому пути. Вызывается из archive_dir(),
+    поэтому проверка дешёвая: сначала «а есть ли вообще прежняя папка».
+    """
+    old = paths.DATA_DIR / ARCHIVE_DIR_NAME_LEGACY
+    try:
+        if not old.is_dir():
+            return
+        names = sorted(item.name for item in old.iterdir() if item.is_file())
+    except OSError:
+        return
+    if not names:
+        # Пустая прежняя папка после переименования не нужна: убираем, если пусто.
+        try:
+            old.rmdir()
+        except OSError:
+            pass
+        return
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    moved = 0
+    renamed = {}  # прежнее имя -> имя после переноса
+    for name in names:
+        if name == ARCHIVE_INDEX_NAME:
+            continue  # индекс обрабатываем после копий: он ссылается на них
+        source = old / name
+        destination = target / name
+        try:
+            if destination.exists():
+                # Имя занято: сохраняем оба файла, иначе одна копия исчезнет.
+                stem, suffix = os.path.splitext(name)
+                counter = 2
+                while destination.exists():
+                    destination = target / ("%s-%d%s" % (stem, counter, suffix))
+                    counter += 1
+                renamed[name] = destination.name
+            shutil.move(str(source), str(destination))
+            moved += 1
+        except OSError as e:
+            _log.warning(
+                "Архив памяти: %s не перенесён (%s)", name, e.__class__.__name__
+            )
+    _merge_legacy_index(old, target, renamed)
+    try:
+        old.rmdir()
+    except OSError:
+        pass
+    if moved:
+        _log.info(
+            "Архив памяти: %d копий перенесено из %s в %s",
+            moved, ARCHIVE_DIR_NAME_LEGACY, ARCHIVE_DIR_NAME,
+        )
+
+
+def _read_index_file(path: Path) -> list:
+    """Строки индекса по явному пути; битый или отсутствующий — пустой список."""
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _merge_legacy_index(old: Path, target: Path, renamed: dict) -> None:
+    """Сливает индекс прежней папки с новым, не теряя ни одной копии.
+
+    Индекс переезжает вместе с копиями, но если в новой папке уже был свой
+    индекс (копия делалась после обновления), строки объединяем по имени файла
+    и сортируем по дате — иначе «вспомнить» увидит только часть копий.
+    """
+    source_index = old / ARCHIVE_INDEX_NAME
+    if not source_index.is_file():
+        return
+    incoming = _read_index_file(source_index)
+    for row in incoming:
+        name = str(row.get("file") or "")
+        if name in renamed:
+            row["file"] = renamed[name]
+    destination = target / ARCHIVE_INDEX_NAME
+    existing = _read_index_file(destination) if destination.is_file() else []
+    known = {str(row.get("file") or "") for row in existing}
+    merged = existing + [row for row in incoming if str(row.get("file") or "") not in known]
+    if not merged:
+        return
+    merged.sort(key=lambda row: (str(row.get("date") or ""), str(row.get("time") or "")))
+    try:
+        _write_archive_index_at(destination, merged)
+        source_index.unlink(missing_ok=True)
+    except OSError as e:
+        _log.warning(
+            "Архив памяти: индекс прежней папки не слит (%s)", e.__class__.__name__
+        )
+
+
+def _write_archive_index_at(path: Path, rows: list) -> None:
+    """Атомарная запись индекса по явному пути (для слияния при переносе)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(temp, path)
 
 
 def _archive_index_path() -> Path:

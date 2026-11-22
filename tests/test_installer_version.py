@@ -131,13 +131,15 @@ class StopHelperTests(unittest.TestCase):
 class ModelChoiceTests(unittest.TestCase):
     """Модель по умолчанию: установщик, пример .env и код обязаны совпадать.
 
-    18.11.2026 владелец выбрал `openai/gpt-6-luna` вместо DeepSeek («отвечает
-    заметно шустрее»). Правки только в установленном `.env` мало: `.env`
-    генерирует Inno Setup, поэтому переустановка тихо вернула бы прежнюю модель.
-    Отсюда проверка всех трёх мест разом — они не имеют права разойтись.
+    22.11.2026 владелец вернул `deepseek/deepseek-v4.1-flash` вместо GPT-6 Luna:
+    «из всех моделей, что были в основе Кары, DeepSeek был душевней». Claude
+    Haiku 5.5 осталась кандидатом и запасной моделью. Правки только в
+    установленном `.env` мало: `.env` генерирует Inno Setup, поэтому
+    переустановка тихо вернула бы прежнюю модель. Отсюда проверка всех трёх
+    мест разом — они не имеют права разойтись.
     """
 
-    EXPECTED = "openai/gpt-6-luna"
+    EXPECTED = "deepseek/deepseek-v4.1-flash"
 
     def model_from(self, text: str, pattern: str) -> str:
         found = re.search(pattern, text)
@@ -162,7 +164,24 @@ class ModelChoiceTests(unittest.TestCase):
     def test_installer_description_names_the_model(self):
         """В мастере установки модель названа — человек должен видеть, что ставит."""
         self.assertIn("нейросеть ZvenoAI", ISS)
-        self.assertNotIn("(DeepSeek)", ISS)
+        self.assertIn("DeepSeek", ISS)
+        self.assertNotIn("OpenAI GPT", ISS)
+
+    def test_fallback_model_is_named(self):
+        """Запасная модель названа в примере и в коде — иначе она потеряется.
+
+        Установщик кладёт её в .env только для НОВЫХ установок; у уже
+        установленной Кары .env не перезаписывается, поэтому значение по
+        умолчанию в коде — единственная гарантия, что запасная модель есть.
+        """
+        example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
+        config = (PROJECT_ROOT / "core" / "config.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "ZVENOAI_MODEL_FALLBACK=anthropic/claude-haiku-5.5", example
+        )
+        self.assertIn(
+            'ZVENOAI_MODEL_FALLBACK", "anthropic/claude-haiku-5.5"', config
+        )
 
 
 if __name__ == "__main__":

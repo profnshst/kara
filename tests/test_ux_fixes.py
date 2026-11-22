@@ -945,31 +945,98 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(opened, ["https://ya.ru"], "адрес не открыт перед поиском")
 
-    def test_module_search_opens_yandex_on_blank_page(self):
-        """Жалоба 22.11.2026: окно Кары поднимается с about:blank, поиск уходил в пустоту."""
+    def test_module_search_opens_yandex_results_on_blank_page(self):
+        """Жалоба 22.11.2026: окно Кары поднимается с about:blank, поиск уходил в пустоту.
+
+        Открываем сразу ВЫДАЧУ, а не стартовую страницу: на живом Edge 22.11.2026
+        поле поиска на стартовой Яндекса не нашлось (подсказки в отдельном фрейме),
+        и поиск снова уходил в никуда.
+        """
         from core import browser as browser_mod
 
         opened = []
-        locations = ["about:blank", "https://ya.ru/"]
+        locations = ["about:blank"]
 
         def fake_open(address):
             opened.append(address)
-            return {"url": address, "title": "Яндекс"}
+            return {"url": address, "title": "Погода в Твери — Яндекс"}
 
         def fake_eval(expression, session=None):
-            return locations.pop(0) if locations else "https://ya.ru/"
+            return locations.pop(0) if locations else "about:blank"
 
         b = browser_mod.Browser(profile="Default", visible=True)
         with mock.patch.object(b, "open", fake_open), mock.patch.object(
             b, "_ensure_session", lambda: "s"
-        ), mock.patch.object(b, "_eval_string", fake_eval), mock.patch.object(
-            b, "_page_changed", lambda session, before: True
-        ), mock.patch.object(b, "_find_node", lambda sel, s: object()), mock.patch.object(
-            b, "type_text", lambda sel, text, submit=False: {"ok": True, "reason": "ок"}
-        ):
+        ), mock.patch.object(b, "_eval_string", fake_eval):
             result = b.search("погода Тверь")
         self.assertTrue(result["ok"], result)
-        self.assertEqual(opened, [browser_mod.DEFAULT_SEARCH_URL], "Яндекс не открыт")
+        self.assertEqual(len(opened), 1, "выдача не открыта")
+        self.assertIn("yandex.ru/search", opened[0], "открыт не Яндекс")
+        self.assertIn("%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D0%B0", opened[0], "запрос не попал в адрес выдачи")
+        self.assertIn("открыт", result["reason"])
+
+    def test_search_url_encodes_query(self):
+        from core import browser as browser_mod
+
+        address = browser_mod._search_url("погода Тверь")
+        self.assertIn("yandex.ru/search", address)
+        self.assertIn("%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D0%B0", address)
+        self.assertNotIn(" ", address, "пробел должен быть закодирован")
+
+    def test_captcha_page_recognised(self):
+        """Проверка «не робот» вместо выдачи — окно не пустое, но искать негде."""
+        from core import browser as browser_mod
+
+        self.assertTrue(
+            browser_mod._captcha_page(
+                {"url": "https://yandex.ru/showcaptcha?cc=1", "title": "Вы не робот?"}
+            )
+        )
+        self.assertTrue(
+            browser_mod._captcha_page({"url": "https://yandex.ru/checkcaptcha", "title": ""})
+        )
+        self.assertFalse(
+            browser_mod._captcha_page(
+                {"url": "https://yandex.ru/search/?text=x", "title": "Погода в Твери"}
+            )
+        )
+
+    def test_module_search_reports_captcha_instead_of_empty_page(self):
+        """Капча: поиск честно не выдаёт себя за результат и зовёт web_search."""
+        from core import browser as browser_mod
+
+        b = browser_mod.Browser(profile="Default", visible=True)
+        with mock.patch.object(
+            b,
+            "open",
+            lambda address: {"url": "https://yandex.ru/showcaptcha?cc=1", "title": "Вы не робот?"},
+        ), mock.patch.object(b, "_ensure_session", lambda: "s"), mock.patch.object(
+            b, "_eval_string", lambda expr, session=None: "about:blank"
+        ):
+            result = b.search("погода Тверь")
+        self.assertFalse(result["ok"], "капчу нельзя выдавать за успешный поиск")
+        self.assertIn("web_search", result["reason"], "модель не знает, чем искать")
+
+    def test_search_on_yandex_start_page_opens_results(self):
+        """Модель передала url=ya.ru — поля там нет, открываем сразу выдачу."""
+        from core import browser as browser_mod
+
+        opened = []
+
+        def fake_open(address):
+            opened.append(address)
+            return {"url": address, "title": "Выдача"}
+
+        b = browser_mod.Browser(profile="Default", visible=True)
+        with mock.patch.object(b, "open", fake_open), mock.patch.object(
+            b, "_ensure_session", lambda: "s"
+        ), mock.patch.object(
+            b, "_eval_string", lambda expr, session=None: "https://ya.ru/"
+        ), mock.patch.object(b, "_find_node", lambda sel, s: None):
+            result = b.search("погода Тверь", url="https://ya.ru/")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(opened), 2, "должны открыть сайт и затем выдачу")
+        self.assertIn("yandex.ru/search", opened[1], "выдача не открыта")
 
     def test_module_search_keeps_open_page(self):
         """На реальной странице поиск идёт на ней, а не уводит в Яндекс."""

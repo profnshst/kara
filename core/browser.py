@@ -91,14 +91,52 @@ ALLOWED_SCHEMES = ("http", "https")
 #: Поисковик по умолчанию для action=search без адреса.
 #: Живая жалоба владельца 22.11.2026: своё окно Edge поднимается с пустой
 #: вкладкой (about:blank), модель зовёт поиск без url — искать поле негде,
-#: человек видит пустое окно. Открываем Яндекс: он и так поисковик по умолчанию.
-DEFAULT_SEARCH_URL = "https://ya.ru/"
+#: человек видит пустое окно. Открываем сразу ВЫДАЧУ Яндекса: она и так
+#: поисковик по умолчанию, и не зависит от разметки стартовой страницы
+#: (на стартовой поле то есть, то нет — проверено на живом Edge 22.11.2026).
+DEFAULT_SEARCH_URL = "https://yandex.ru/search/?text=%s"
 
 
 def _blank_page(url: str) -> bool:
     """Пустая вкладка: about:blank, стартовая страница Edge или адреса нет."""
     text = str(url or "").strip().lower()
     return not text or text.startswith("about:") or text.startswith("edge:")
+
+
+def _search_url(query: str) -> str:
+    """Адрес выдачи поисковика по умолчанию для запроса."""
+    return DEFAULT_SEARCH_URL % urllib.parse.quote_plus(str(query or ""))
+
+
+#: Признаки проверки «не робот»: Яндекс показывает её вместо выдачи, когда
+#: видит автоматизированный браузер (живая проверка 22.11.2026: свежий
+#: изолированный профиль Кары получил капчу на первом же запросе).
+_CAPTCHA_MARKERS = ("showcaptcha", "checkcaptcha", "не робот", "not a robot")
+
+
+def _captcha_page(info: dict) -> bool:
+    """Вместо выдачи открылась проверка «не робот»."""
+    text = " ".join(str(info.get(key) or "") for key in ("url", "title")).lower()
+    return any(marker in text for marker in _CAPTCHA_MARKERS)
+
+
+def _search_start_page(url: str) -> bool:
+    """Стартовая страница поисковика: поля поиска на ней не найти.
+
+    Живая проверка 22.11.2026: на ya.ru поле поиска не нашлось ни по одному
+    селектору (подсказки живут в отдельном фрейме). Такую страницу не ищем —
+    сразу открываем выдачу.
+    """
+    text = str(url or "").strip().lower()
+    if not text:
+        return False
+    try:
+        host = urllib.parse.urlsplit(text).netloc.lower()
+    except ValueError:
+        return False
+    if not (host.endswith("yandex.ru") or host.endswith("ya.ru")):
+        return False
+    return "/search" not in text
 
 
 # --- сколько текста страницы уходит модели --------------------------------
@@ -1276,8 +1314,11 @@ class Browser:
         прогоне, когда Кара сказала «не нашла поле поиска на странице»).
 
         Если url не передан, а вкладка пустая (about:blank — так поднимается
-        своё окно Edge), сначала открываем поисковик по умолчанию: иначе поиск
-        уходит в пустую страницу, и человек видит пустое окно (жалоба 22.11.2026).
+        своё окно Edge), сразу открываем ВЫДАЧУ поисковика по умолчанию: искать
+        поле на пустой странице негде, а человек видит пустое окно (жалоба
+        22.11.2026). Открывать стартовую страницу и искать на ней поле нельзя:
+        на живом Edge 22.11.2026 поле поиска на стартовой Яндекса не нашлось —
+        подсказки лежат в отдельном фрейме, и поиск снова уходил в никуда.
         """
         if url:
             try:
@@ -1287,17 +1328,7 @@ class Browser:
         session = self._ensure_session()
         before = self._eval_string(_JS_LOCATION, session)
         if not url and _blank_page(before):
-            _log.debug("Поиск без адреса на пустой вкладке — открываю %s", DEFAULT_SEARCH_URL)
-            try:
-                self.open(DEFAULT_SEARCH_URL)
-            except BrowserError as e:
-                return {
-                    "ok": False,
-                    "reason": "не удалось открыть поисковик %s: %s"
-                    % (DEFAULT_SEARCH_URL, _short(e)),
-                }
-            session = self._ensure_session()
-            before = self._eval_string(_JS_LOCATION, session)
+            return self._open_search_results(query)
         tried = []
         for selector in self.SEARCH_SELECTORS:
             try:
@@ -1339,10 +1370,46 @@ class Browser:
                 "reason": "запрос введён (%s), но страница не сменилась — поиск не ушёл"
                 % ", ".join(tried),
             }
+        page = self._page_url(session)
+        if _search_start_page(page):
+            # Стартовая Яндекса: поля поиска на ней нет (живая проверка 22.11.2026).
+            # Не сдаёмся — открываем сразу выдачу.
+            return self._open_search_results(query)
         return {
             "ok": False,
             "reason": "не нашла поле поиска на странице «%s» (%s) — открой нужный сайт"
-            % (self._page_hint(session), self._page_url(session)),
+            % (self._page_hint(session), page),
+        }
+
+    def _open_search_results(self, query: str) -> dict:
+        """Открывает ВЫДАЧУ поисковика по умолчанию и возвращает ответ инструмента.
+
+        Стартовую страницу не открываем: поле поиска на ней не находится
+        (подсказки живут в отдельном фрейме). Сразу выдаёшь результат — человек
+        видит ответ, а не пустое окно.
+        """
+        target = _search_url(query)
+        _log.debug("Открываю выдачу поисковика: %s", target)
+        try:
+            info = self.open(target)
+        except BrowserError as e:
+            return {
+                "ok": False,
+                "reason": "не удалось открыть поисковик %s: %s"
+                % (DEFAULT_SEARCH_URL % "…", _short(e)),
+            }
+        if _captcha_page(info):
+            # Окно больше не пустое — виден запрос Яндекса, — но выдачи нет.
+            # Честно говорим модели: путь через браузер здесь не работает,
+            # данные надо брать инструментом web_search (API поиска).
+            return {
+                "ok": False,
+                "reason": "Яндекс вместо выдачи показал проверку «не робот» — "
+                "для поиска используй web_search, а не браузер",
+            }
+        return {
+            "ok": True,
+            "reason": "запрос «%s» открыт в Яндексе: %s" % (query, info.get("url") or target),
         }
 
     def _page_changed(self, session: str, before: str) -> bool:

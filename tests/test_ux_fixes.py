@@ -10,6 +10,7 @@
 
 import asyncio
 import json
+import os
 import sys
 import types
 import unittest
@@ -305,6 +306,22 @@ class BrowserSessionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
     class FakeBrowserError(RuntimeError):
         pass
+
+    def setUp(self):
+        super().setUp()
+        # _rise_own_window() пишет KARA_EDGE_USER_DATA_DIR в os.environ (так и
+        # задумано: своё окно Edge работает в профиле Кары). В проверках это
+        # утекает наружу: следующий тест видит «явный каталог профиля» и
+        # поднимает второй экземпляр вместо честного отказа. Возвращаем как было.
+        saved = os.environ.get("KARA_EDGE_USER_DATA_DIR")
+
+        def restore():
+            if saved is None:
+                os.environ.pop("KARA_EDGE_USER_DATA_DIR", None)
+            else:
+                os.environ["KARA_EDGE_USER_DATA_DIR"] = saved
+
+        self.addCleanup(restore)
 
     def make_kara(self):
         """Настоящий __init__, но без звука, моста и модели."""
@@ -927,6 +944,60 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             result = b.search("погода Тверь", url="https://ya.ru")
         self.assertTrue(result["ok"])
         self.assertEqual(opened, ["https://ya.ru"], "адрес не открыт перед поиском")
+
+    def test_module_search_opens_yandex_on_blank_page(self):
+        """Жалоба 22.11.2026: окно Кары поднимается с about:blank, поиск уходил в пустоту."""
+        from core import browser as browser_mod
+
+        opened = []
+        locations = ["about:blank", "https://ya.ru/"]
+
+        def fake_open(address):
+            opened.append(address)
+            return {"url": address, "title": "Яндекс"}
+
+        def fake_eval(expression, session=None):
+            return locations.pop(0) if locations else "https://ya.ru/"
+
+        b = browser_mod.Browser(profile="Default", visible=True)
+        with mock.patch.object(b, "open", fake_open), mock.patch.object(
+            b, "_ensure_session", lambda: "s"
+        ), mock.patch.object(b, "_eval_string", fake_eval), mock.patch.object(
+            b, "_page_changed", lambda session, before: True
+        ), mock.patch.object(b, "_find_node", lambda sel, s: object()), mock.patch.object(
+            b, "type_text", lambda sel, text, submit=False: {"ok": True, "reason": "ок"}
+        ):
+            result = b.search("погода Тверь")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(opened, [browser_mod.DEFAULT_SEARCH_URL], "Яндекс не открыт")
+
+    def test_module_search_keeps_open_page(self):
+        """На реальной странице поиск идёт на ней, а не уводит в Яндекс."""
+        from core import browser as browser_mod
+
+        opened = []
+        b = browser_mod.Browser(profile="Default", visible=True)
+        with mock.patch.object(b, "open", lambda address: opened.append(address)), mock.patch.object(
+            b, "_ensure_session", lambda: "s"
+        ), mock.patch.object(
+            b, "_eval_string", lambda expr, session=None: "https://avito.ru/"
+        ), mock.patch.object(
+            b, "_page_changed", lambda session, before: True
+        ), mock.patch.object(b, "_find_node", lambda sel, s: object()), mock.patch.object(
+            b, "type_text", lambda sel, text, submit=False: {"ok": True, "reason": "ок"}
+        ):
+            result = b.search("погода")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(opened, [], "нельзя уводить со страницы владельца")
+
+    def test_blank_page_helper(self):
+        from core import browser as browser_mod
+
+        self.assertTrue(browser_mod._blank_page(""))
+        self.assertTrue(browser_mod._blank_page("about:blank"))
+        self.assertTrue(browser_mod._blank_page("edge://newtab"))
+        self.assertFalse(browser_mod._blank_page("https://ya.ru/"))
+        self.assertFalse(browser_mod._blank_page("https://avito.ru/"))
 
     def test_module_search_reports_which_page_it_looked_at(self):
         from core import browser as browser_mod

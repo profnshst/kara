@@ -88,6 +88,19 @@ EDGE_EXE = "msedge.exe"
 EDGE_NOT_EDGE = ("msedgewebview2", "msedge_proxy", "msedgeupdate", "microsoftedgeupdate", "identity_helper")
 ALLOWED_SCHEMES = ("http", "https")
 
+#: Поисковик по умолчанию для action=search без адреса.
+#: Живая жалоба владельца 22.11.2026: своё окно Edge поднимается с пустой
+#: вкладкой (about:blank), модель зовёт поиск без url — искать поле негде,
+#: человек видит пустое окно. Открываем Яндекс: он и так поисковик по умолчанию.
+DEFAULT_SEARCH_URL = "https://ya.ru/"
+
+
+def _blank_page(url: str) -> bool:
+    """Пустая вкладка: about:blank, стартовая страница Edge или адреса нет."""
+    text = str(url or "").strip().lower()
+    return not text or text.startswith("about:") or text.startswith("edge:")
+
+
 # --- сколько текста страницы уходит модели --------------------------------
 # Владелец 07.11.2026: «Кара вываливает полотно страницы». Полотно не должно
 # ДОХОДИТЬ до модели, поэтому лимит стоит здесь — на источнике ответа
@@ -1261,6 +1274,10 @@ class Browser:
         Если передан url, сначала открываем его: «поищи в Яндексе» без открытой
         страницы Яндекса иначе ищет поле на чужой странице (так и вышло в живом
         прогоне, когда Кара сказала «не нашла поле поиска на странице»).
+
+        Если url не передан, а вкладка пустая (about:blank — так поднимается
+        своё окно Edge), сначала открываем поисковик по умолчанию: иначе поиск
+        уходит в пустую страницу, и человек видит пустое окно (жалоба 22.11.2026).
         """
         if url:
             try:
@@ -1269,6 +1286,18 @@ class Browser:
                 return {"ok": False, "reason": "не удалось открыть %s: %s" % (url, _short(e))}
         session = self._ensure_session()
         before = self._eval_string(_JS_LOCATION, session)
+        if not url and _blank_page(before):
+            _log.debug("Поиск без адреса на пустой вкладке — открываю %s", DEFAULT_SEARCH_URL)
+            try:
+                self.open(DEFAULT_SEARCH_URL)
+            except BrowserError as e:
+                return {
+                    "ok": False,
+                    "reason": "не удалось открыть поисковик %s: %s"
+                    % (DEFAULT_SEARCH_URL, _short(e)),
+                }
+            session = self._ensure_session()
+            before = self._eval_string(_JS_LOCATION, session)
         tried = []
         for selector in self.SEARCH_SELECTORS:
             try:

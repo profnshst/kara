@@ -18,12 +18,17 @@ from core import main as main_mod  # noqa: E402
 from core.main import Kara, SHOW_MAX_LINKS, speech_text  # noqa: E402
 
 
-def make_kara():
-    """Инстанс без конструктора: нужны только поля показа."""
+def make_kara(**settings):
+    """Инстанс без конструктора: нужны только поля показа.
+
+    Настройки передаются параметрами: от `sources_show_unverified` зависит,
+    показывать ли адреса, которых не было в разговоре (по умолчанию — нет).
+    """
     kara = Kara.__new__(Kara)
     kara._known_urls = set()
     kara._shown_urls = set()
     kara._loop = None
+    kara.settings = dict(settings)
     kara.shown = []
     kara._schedule_show = lambda payload: kara.shown.append(payload)
     return kara
@@ -51,7 +56,9 @@ class SpeechTextTests(unittest.TestCase):
 
 class ShowInChatTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_valid_links_are_passed_with_titles(self):
-        kara = make_kara()
+        # Проверяем старый полный путь: настройка «показывать неподтверждённое»
+        # включена явно (по умолчанию она выключена — см. тесты ниже).
+        kara = make_kara(sources_show_unverified=True)
         kara._known_urls = {"https://example.com/a"}
         result = kara.show_in_chat(
             {
@@ -72,12 +79,38 @@ class ShowInChatTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(payload["links"][1]["title"], "https://example.com/b")
         self.assertIn("Показала в окне", result)
 
-    def test_unknown_links_get_note(self):
+    def test_unverified_links_are_hidden_by_default(self):
+        """По умолчанию выдуманный адрес в окно НЕ попадает, но и не прячется молча."""
         kara = make_kara()
-        kara.show_in_chat({"links": [{"url": "https://выдумка.example/x"}]})
+        kara._known_urls = {"https://example.com/a"}
+        result = kara.show_in_chat(
+            {
+                "title": "Заголовок",
+                "links": [
+                    {"url": "https://example.com/a"},
+                    {"url": "https://выдумка.example/x"},
+                ],
+            }
+        )
+        payload = kara.shown[0]
+        self.assertEqual(len(payload["links"]), 1, "непроверенный адрес показывать нельзя")
+        self.assertEqual(payload["links"][0]["url"], "https://example.com/a")
+        self.assertNotIn("note", payload, "помета «не подтверждено» в окне не нужна")
+        self.assertIn("не подтверждены — не показываю", result)
+
+    def test_unknown_links_are_hidden_by_default(self):
+        kara = make_kara()
+        result = kara.show_in_chat({"links": [{"url": "https://выдумка.example/x"}]})
+        self.assertEqual(kara.shown, [], "выдуманный адрес в окно не уходит")
+        self.assertIn("не подтверждены — не показываю", result)
+
+    def test_unknown_links_get_note_when_enabled(self):
+        kara = make_kara(sources_show_unverified=True)
+        result = kara.show_in_chat({"links": [{"url": "https://выдумка.example/x"}]})
         payload = kara.shown[0]
         self.assertIn("note", payload)
         self.assertIn("1", payload["note"])
+        self.assertIn("не подтверждена", result)
 
     def test_known_links_have_no_note(self):
         kara = make_kara()
@@ -101,7 +134,9 @@ class ShowInChatTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn("нечего", result.lower())
 
     def test_link_limit_and_dedup(self):
-        kara = make_kara()
+        # Лимит и дедупликацию проверяем на включённой настройке: иначе
+        # неподтверждённые адреса просто не доходят до окна.
+        kara = make_kara(sources_show_unverified=True)
         links = [{"url": "https://example.com/%d" % i} for i in range(10)]
         links.append({"url": "https://example.com/0"})  # дубль
         kara.show_in_chat({"links": links})
@@ -231,8 +266,16 @@ class KnownSourcesTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertNotIn("note", payload, "адрес из поиска не должен помечаться")
         self.assertNotIn("не подтверждена", result)
 
-    def test_link_from_memory_is_marked(self):
+    def test_link_from_memory_is_hidden_by_default(self):
+        """Из памяти — значит не подтверждено: в окно не идёт, но модель честна."""
         kara = self.make_kara_with_llm("")
+        result = kara.show_in_chat({"links": [{"url": "https://example.com/recalled"}]})
+        self.assertEqual(kara.shown, [], "адрес не из разговора показывать нельзя")
+        self.assertIn("не подтверждены — не показываю", result)
+
+    def test_link_from_memory_is_marked_when_enabled(self):
+        kara = self.make_kara_with_llm("")
+        kara.settings = {"sources_show_unverified": True}
         result = kara.show_in_chat({"links": [{"url": "https://example.com/recalled"}]})
         self.assertIn("note", kara.shown[0])
         self.assertIn("не подтверждена", result)
@@ -247,6 +290,61 @@ class SpeechInSpeakTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_url_pattern_matches_module_regex(self):
         # Тот же шаблон, что использует speak(): адрес в речи не остаётся.
         self.assertFalse(main_mod.URL_IN_TEXT_RE.search(speech_text("https://example.com/x")))
+
+
+class UnverifiedUrlInTextTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Непроверенный адрес не должен выглядеть подтверждённым и в ТЕКСТЕ блока.
+
+    Окно делает кликабельным любой адрес — и в списке ссылок, и в прозе, поэтому
+    фильтра одного массива links мало (нашла независимая проверка 23.11.2026).
+    """
+
+    def test_unverified_url_in_text_is_replaced(self):
+        kara = make_kara()
+        result = kara.show_in_chat({"text": "смотри https://выдумка.example/x"})
+        payload = kara.shown[0]
+        self.assertNotIn("выдумка.example", payload["text"], "выдуманный адрес ушёл в окно")
+        self.assertIn("ссылка не подтверждена", payload["text"])
+        self.assertIn("заменила пометкой", result)
+
+    def test_unverified_url_in_title_is_replaced(self):
+        kara = make_kara()
+        kara.show_in_chat({"title": "Источник https://выдумка.example/t", "text": "т"})
+        self.assertNotIn("выдумка.example", kara.shown[0]["title"])
+
+    def test_known_url_in_text_survives(self):
+        kara = make_kara()
+        kara.note_known_urls("вот https://example.com/real")
+        kara.show_in_chat({"text": "смотри https://example.com/real"})
+        self.assertIn("https://example.com/real", kara.shown[0]["text"])
+
+    def test_text_without_urls_is_untouched(self):
+        kara = make_kara()
+        kara.show_in_chat({"text": "просто текст без адресов"})
+        self.assertEqual(kara.shown[0]["text"], "просто текст без адресов")
+
+    def test_text_urls_are_kept_when_marking_is_enabled(self):
+        kara = make_kara(sources_show_unverified=True)
+        kara.show_in_chat({"text": "смотри https://выдумка.example/x"})
+        self.assertIn("выдумка.example", kara.shown[0]["text"])
+
+    def test_uppercase_scheme_is_hidden_too(self):
+        """Регистр схемы не обходит фильтр: «HTTPS://…» — тот же адрес."""
+        kara = make_kara()
+        kara.show_in_chat({"text": "смотри HTTPS://выдумка.example/x"})
+        self.assertNotIn("выдумка.example", kara.shown[0]["text"])
+
+    def test_url_inside_link_caption_is_hidden(self):
+        """Подпись подтверждённой ссылки — тоже текст: адрес в ней не показываем."""
+        kara = make_kara()
+        kara.note_known_urls("https://good.example/ok")
+        kara.show_in_chat({
+            "links": [{"url": "https://good.example/ok",
+                       "title": "источник https://выдумка.example/в-подписи"}],
+        })
+        caption = kara.shown[0]["links"][0]["title"]
+        self.assertNotIn("выдумка.example", caption)
+        self.assertIn("ссылка не подтверждена", caption)
 
 
 if __name__ == "__main__":

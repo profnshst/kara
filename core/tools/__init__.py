@@ -13,6 +13,7 @@
 """
 
 from .builtin import register_builtin  # noqa: F401,E402 — регистрация инструментов этапа 1
+from .sources import register_sources  # noqa: F401,E402 — «где это написано?» (task-118)
 from .registry import (  # noqa: F401
     MODE_ORDER,
     MODE_READ,

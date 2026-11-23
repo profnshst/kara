@@ -243,7 +243,7 @@ class VoiceTestCase(_kara_testbase.KaraTestCase):
 
         kara.speak = fake_speak
 
-        async def fake_idle():
+        async def fake_idle(*args, **kwargs):
             return None
 
         kara._idle = fake_idle

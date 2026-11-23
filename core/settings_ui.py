@@ -101,6 +101,18 @@ VOICE_TIMBRE_LABELS = (
 VOICE_TIMBRE_BY_LABEL = {label: value for value, label in VOICE_TIMBRE_LABELS}
 VOICE_TIMBRE_DEFAULT = "energetic"
 
+# --- след источников: «откуда взято» (task-119) -----------------------------
+#: Сколько источников показывать по просьбе. Границы те же, что проверяет
+#: core/config.py (1..5): список в окне не даёт выйти за них мышью.
+SOURCES_DEPTH_CHOICES = ("1", "2", "3", "4", "5")
+SOURCES_DEPTH_MIN = 1
+SOURCES_DEPTH_MAX = 5
+#: Потолок хранения следа, дней. Владелец потребовал потолок отдельно, поэтому
+#: в списке только разумные сроки, а максимум (365) — граница core/config.py.
+SOURCES_KEEP_DAY_CHOICES = (7, 14, 30, 90, 365)
+SOURCES_KEEP_DAYS_MIN = 1
+SOURCES_KEEP_DAYS_MAX = 365
+
 
 def voice_speed_value(value) -> float:
     """Скорость из настроек: число в границах компонента, иначе по умолчанию."""
@@ -484,6 +496,42 @@ def do_clear_memory(kara, loop) -> None:
     asyncio.run_coroutine_threadsafe(clear(), loop)
 
 
+def do_clear_sources(kara, loop) -> None:
+    """Стирает след источников («откуда взято»).
+
+    Подтверждение спрашиваем ЗДЕСЬ, а не в кнопке окна: иначе любой новый
+    вызывающий (пункт меню, плагин, будущая правка) обошёл бы вопрос и стёр след
+    молча — так же сделано у «Очистить память». Пустой след вопроса не требует.
+    """
+    try:
+        from . import sources as sources_mod
+
+        limit = int(getattr(sources_mod, "MAX_RECORDS", 500))
+        records = len(sources_mod.recent(limit=limit))
+    except Exception as e:  # noqa: BLE001 — след не должен ронять окно
+        _log.warning("След источников недоступен: %s", e.__class__.__name__)
+        records = 0
+    if records <= 0:
+        note(kara, loop, "След источников и так пуст — стирать нечего.")
+        return
+    if not ask_yes_no(
+        WINDOW_TITLE,
+        "Стереть след источников?\n\nЗаписей: %d. Кара перестанет помнить, "
+        "откуда взято сказанное. Отменить это будет нельзя." % records,
+    ):
+        return
+
+    async def clear() -> None:
+        try:
+            await asyncio.to_thread(sources_mod.clear)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Не удалось стереть след источников: %s", e.__class__.__name__)
+            return
+        await kara.bridge.send({"type": "chat_note", "text": "След источников стёрт."})
+
+    asyncio.run_coroutine_threadsafe(clear(), loop)
+
+
 def do_show_problems(kara, loop) -> None:
     """Показывает журнал отказов инструментов (problems.md)."""
 
@@ -679,6 +727,51 @@ def _confirm_sound_on(kara) -> bool:
         return True
     value = as_flag(settings.get("confirm_sound", True))
     return True if value is None else bool(value)
+
+
+def save_sources_setting(kara, field: str, value) -> bool:
+    """Сохраняет настройку следа источников и сразу пишет её на диск.
+
+    Мусор не принимаем: значение проверяет тот же apply_settings из core/config,
+    что и при загрузке (глубина 0/99, срок 0/999 не пройдут), и в файл попадает
+    только принятое. Применение — на месте, без перезапуска Кары: следующий ход
+    читает настройки заново (core/sources._settings).
+    """
+    from .config import apply_settings, save_settings
+
+    merged, errors = apply_settings({field: value}, dict(kara.settings or {}))
+    if errors or field not in merged:
+        _log.warning(
+            "Настройка следа %s не принята: %s",
+            field,
+            errors.get(field, "неизвестное поле"),
+        )
+        return False
+    kara.settings[field] = merged[field]
+    try:
+        save_settings(kara.settings)
+    except Exception as e:  # noqa: BLE001 — настройка не важнее открытого окна
+        _log.warning("Настройка следа %s не сохранилась: %s", field, e.__class__.__name__)
+        return False
+    return True
+
+
+def sources_setting_int(kara, field: str, low: int, high: int) -> int:
+    """Текущее целое из настроек; мусор и значения вне границ — умолчание.
+
+    Окно должно показывать то же, что примет проверка (core/config.py): если в
+    настройках оказалось 0/99/999, показываем умолчание, а не мусор.
+    """
+    from .config import DEFAULTS
+
+    default = int(DEFAULTS.get(field, low))
+    try:
+        value = int((kara.settings or {}).get(field, default))
+    except (TypeError, ValueError):
+        return default
+    if low <= value <= high:
+        return value
+    return default
 
 
 def save_voice_setting(kara, field: str, value) -> None:
@@ -1467,6 +1560,119 @@ def _build_memory_tab(frame, kara, loop) -> None:
         justify="left",
         wraplength=520,
     ).grid(row=len(rows), column=0, sticky="w", pady=(10, 0))
+    # Настройки следа источников — НИЖЕ кнопок: порядок кнопок вкладки не меняем.
+    _build_sources_block(frame, kara, loop, len(rows) + 1)
+
+
+def _build_sources_block(frame, kara, loop, row: int) -> int:
+    """Блок «Откуда взято (след источников)» — task-119.
+
+    Возвращает следующую свободную строку сетки. Все четыре настройки сохраняются
+    на месте (save_sources_setting): отдельной кнопки «Сохранить» на этой вкладке
+    нет, а значения обязаны переживать перезапуск.
+    """
+    import tkinter as tk
+    from tkinter import ttk
+
+    from .config import DEFAULTS
+
+    settings = kara.settings if isinstance(getattr(kara, "settings", None), dict) else {}
+
+    ttk.Label(
+        frame, text="Откуда взято (след источников):"
+    ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(14, 2))
+    row += 1
+
+    enabled_var = tk.BooleanVar(value=bool(settings.get("sources_enabled", DEFAULTS["sources_enabled"])))
+
+    def _enabled_changed() -> None:
+        save_sources_setting(kara, "sources_enabled", bool(enabled_var.get()))
+
+    ttk.Checkbutton(
+        frame,
+        text="Помнить, откуда взято",
+        variable=enabled_var,
+        command=_enabled_changed,
+    ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(2, 0))
+    row += 1
+
+    depth_now = sources_setting_int(kara, "sources_depth", SOURCES_DEPTH_MIN, SOURCES_DEPTH_MAX)
+    depth_choices = list(SOURCES_DEPTH_CHOICES)
+    if str(depth_now) not in depth_choices:
+        # Своё число из файла настроек не теряем.
+        depth_choices.append(str(depth_now))
+    ttk.Label(frame, text="Сколько источников показывать:").grid(
+        row=row, column=0, sticky="w", pady=(6, 4)
+    )
+    depth_var = tk.StringVar(value=str(depth_now))
+    depth_box = ttk.Combobox(
+        frame, textvariable=depth_var, values=depth_choices, state="readonly", width=5
+    )
+    depth_box.grid(row=row, column=1, sticky="w", pady=(6, 4))
+    depth_box.bind(
+        "<<ComboboxSelected>>",
+        lambda _event: save_sources_setting(kara, "sources_depth", depth_var.get()),
+    )
+    row += 1
+
+    keep_now = sources_setting_int(
+        kara, "sources_keep_days", SOURCES_KEEP_DAYS_MIN, SOURCES_KEEP_DAYS_MAX
+    )
+    keep_choices = [str(value) for value in SOURCES_KEEP_DAY_CHOICES]
+    if str(keep_now) not in keep_choices:
+        # Своё значение из файла не теряем (как со скоростью локального голоса).
+        keep_choices.append(str(keep_now))
+    ttk.Label(frame, text="Хранить след, дней:").grid(
+        row=row, column=0, sticky="w", pady=(6, 4)
+    )
+    keep_var = tk.StringVar(value=str(keep_now))
+    keep_box = ttk.Combobox(
+        frame, textvariable=keep_var, values=keep_choices, state="readonly", width=5
+    )
+    keep_box.grid(row=row, column=1, sticky="w", pady=(6, 4))
+    keep_box.bind(
+        "<<ComboboxSelected>>",
+        lambda _event: save_sources_setting(kara, "sources_keep_days", keep_var.get()),
+    )
+    ttk.Label(
+        frame,
+        text="потолок хранения: старые записи следа убираются сами",
+        foreground="#666666",
+        justify="left",
+    ).grid(row=row, column=2, sticky="w", padx=(8, 0), pady=(6, 4))
+    row += 1
+
+    unverified_var = tk.BooleanVar(
+        value=bool(settings.get("sources_show_unverified", DEFAULTS["sources_show_unverified"]))
+    )
+
+    def _unverified_changed() -> None:
+        save_sources_setting(kara, "sources_show_unverified", bool(unverified_var.get()))
+
+    ttk.Checkbutton(
+        frame,
+        text="Показывать «не подтверждено»",
+        variable=unverified_var,
+        command=_unverified_changed,
+    ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(8, 0))
+    row += 1
+    ttk.Label(
+        frame,
+        text="по умолчанию выключено: Кара говорит об этом только когда её спросят",
+        foreground="#666666",
+        justify="left",
+        wraplength=520,
+    ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(2, 0))
+    row += 1
+
+    ttk.Button(
+        frame,
+        text="Стереть след",
+        command=lambda: do_clear_sources(kara, loop),
+        width=24,
+    ).grid(row=row, column=0, sticky="w", pady=(10, 3))
+    row += 1
+    return row
 
 
 def _build_tasks_tab(frame, kara, loop) -> None:

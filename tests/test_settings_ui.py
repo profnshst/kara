@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _kara_testbase  # noqa: E402  (ставит KARA_DATA_DIR до core.*)
 
-from core import config, settings_ui, tray  # noqa: E402
+from core import config, paths, settings_ui, tray  # noqa: E402
 
 #: Шесть подписей трея, ровно в этом порядке.
 TRAY_LABELS = ["Стоп!", None, "Диалог с Карой…", "Настройки…", "О программе…", "Выход"]
@@ -1626,6 +1626,359 @@ class HelperTests(SettingsUiTestCase, unittest.TestCase):
     def test_settings_window_alias_in_tray(self):
         """check_dialogs.ps1 зовёт tray.open_settings — обёртка должна остаться."""
         self.assertTrue(callable(tray.open_settings))
+
+
+# --- след источников: блок «Откуда взято» (task-119) -----------------------
+
+
+class SourcesComboMixin:
+    """Поиск виджетов блока по их значениям (как у скорости локального голоса)."""
+
+    def find_combo(self, widget, values_head, exact: bool = False):
+        try:
+            if widget.winfo_class() == "TCombobox":
+                values = [str(item) for item in widget.cget("values")]
+                if exact:
+                    if values == list(values_head):
+                        return widget
+                elif len(values) >= len(values_head) and values[: len(values_head)] == list(values_head):
+                    return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.find_combo(child, values_head, exact)
+            if found is not None:
+                return found
+        return None
+
+    def find_by_text(self, widget, text):
+        """Виджет по подписи — чтобы нажать галочку в проверке."""
+        try:
+            if str(widget.cget("text")) == text:
+                return widget
+        except Exception:  # noqa: BLE001 — у фреймов и ползунков текста нет
+            pass
+        for child in widget.winfo_children():
+            found = self.find_by_text(child, text)
+            if found is not None:
+                return found
+        return None
+
+    def depth_widget(self, root):
+        # Список сверяем ЦЕЛИКОМ: у соседнего «простой клона» значения тоже
+        # начинаются с «1», «2», и поиск по началу хватал бы не тот виджет.
+        return self.find_combo(root, settings_ui.SOURCES_DEPTH_CHOICES, exact=True)
+
+    def keep_widget(self, root):
+        head = [str(value) for value in settings_ui.SOURCES_KEEP_DAY_CHOICES[:3]]
+        return self.find_combo(root, head)
+
+
+class SourcesBlockWindowTests(SourcesComboMixin, SettingsWindowTests):
+    """Блок «Откуда взято (след источников)» в окне «Настройки…»."""
+
+    def test_block_is_present_with_all_controls(self):
+        root = self.build_window()
+        texts = self.widget_texts(root)
+        for expected in (
+            "Откуда взято (след источников):",
+            "Помнить, откуда взято",
+            "Сколько источников показывать:",
+            "Хранить след, дней:",
+            "Показывать «не подтверждено»",
+            "Стереть след",
+        ):
+            self.assertIn(expected, texts, "нет «%s»" % expected)
+        self.assertIsNotNone(self.depth_widget(root), "нет списка «сколько источников»")
+        self.assertIsNotNone(self.keep_widget(root), "нет списка «хранить след»")
+
+    def test_unverified_hint_explains_that_it_is_on_request(self):
+        root = self.build_window()
+        self.assertIn(
+            "по умолчанию выключено: Кара говорит об этом только когда её спросят",
+            self.window_text(root),
+        )
+
+    def test_defaults_are_shown(self):
+        root = self.build_window()
+        self.assertEqual(
+            self.depth_widget(root).get(), str(config.DEFAULTS["sources_depth"])
+        )
+        self.assertEqual(
+            self.keep_widget(root).get(), str(config.DEFAULTS["sources_keep_days"])
+        )
+        self.assertEqual(
+            int(self.find_by_text(root, "Помнить, откуда взято").instate(["selected"])),
+            1,
+            "«Помнить, откуда взято» по умолчанию включено",
+        )
+        self.assertEqual(
+            int(
+                self.find_by_text(root, "Показывать «не подтверждено»").instate(
+                    ["selected"]
+                )
+            ),
+            0,
+            "пометка «не подтверждено» по умолчанию не навязывается",
+        )
+
+    def test_window_shows_values_from_file(self):
+        kara = self.make_kara()
+        kara.settings["sources_depth"] = 5
+        kara.settings["sources_keep_days"] = 45
+        kara.settings["sources_show_unverified"] = True
+        root = self.build_window(kara)
+        self.assertEqual(self.depth_widget(root).get(), "5")
+        self.assertEqual(self.keep_widget(root).get(), "45")
+        self.assertEqual(
+            int(
+                self.find_by_text(root, "Показывать «не подтверждено»").instate(
+                    ["selected"]
+                )
+            ),
+            1,
+        )
+        values = [str(item) for item in self.keep_widget(root).cget("values")]
+        self.assertIn("45", values, "своё значение срока потерялось из списка")
+
+    def test_window_shows_custom_depth_from_file(self):
+        """Своё число из файла показываем как есть, а не подменяем умолчанием."""
+        kara = self.make_kara()
+        kara.settings["sources_depth"] = 4
+        root = self.build_window(kara)
+        self.assertEqual(self.depth_widget(root).get(), "4")
+
+    def test_garbage_in_settings_shows_defaults(self):
+        kara = self.make_kara()
+        kara.settings["sources_depth"] = 99
+        kara.settings["sources_keep_days"] = 999
+        root = self.build_window(kara)
+        self.assertEqual(
+            self.depth_widget(root).get(), str(config.DEFAULTS["sources_depth"])
+        )
+        self.assertEqual(
+            self.keep_widget(root).get(), str(config.DEFAULTS["sources_keep_days"])
+        )
+
+
+class SourcesBlockSaveTests(SourcesComboMixin, SettingsUiTestCase, unittest.TestCase):
+    """Каждая настройка следа доходит до kara.settings и до файла настроек."""
+
+    def build_window(self, kara):
+        import tkinter as tk
+
+        original = tk.Tk.mainloop
+        tk.Tk.mainloop = lambda self: None
+        try:
+            root = settings_ui.open_settings_window(kara, None)
+        except tk.TclError as e:  # нет дисплея — честно пропускаем
+            self.skipTest("tkinter недоступен: %s" % e)
+        finally:
+            tk.Tk.mainloop = original
+        self.addCleanup(self._destroy, root)
+        return root
+
+    @staticmethod
+    def _destroy(root):
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def saved_file(self) -> dict:
+        target = paths.resolve("settings.json")
+        self.assertTrue(target.exists(), "файл настроек не записан")
+        return json.loads(target.read_text(encoding="utf-8"))
+
+    def pick(self, combo, value: str) -> None:
+        """Выбор в списке: значение + событие (как клик мышью)."""
+        combo.set(value)
+        combo.event_generate("<<ComboboxSelected>>", when="now")
+
+    def test_flags_are_saved(self):
+        kara = self.make_kara()
+        root = self.build_window(kara)
+        self.find_by_text(root, "Помнить, откуда взято").invoke()
+        self.assertFalse(kara.settings["sources_enabled"])
+        self.assertFalse(self.saved_file()["sources_enabled"])
+        self.find_by_text(root, "Показывать «не подтверждено»").invoke()
+        self.assertTrue(kara.settings["sources_show_unverified"])
+        self.assertTrue(self.saved_file()["sources_show_unverified"])
+
+    def test_depth_is_saved_to_settings_and_file(self):
+        kara = self.make_kara()
+        root = self.build_window(kara)
+        widget = self.depth_widget(root)
+        self.assertIsNotNone(widget, "нет списка «сколько источников»")
+        self.pick(widget, "5")
+        self.assertEqual(kara.settings["sources_depth"], 5)
+        self.assertEqual(self.saved_file()["sources_depth"], 5)
+
+    def test_keep_days_is_saved_to_settings_and_file(self):
+        kara = self.make_kara()
+        root = self.build_window(kara)
+        widget = self.keep_widget(root)
+        self.assertIsNotNone(widget, "нет списка «хранить след»")
+        self.pick(widget, "90")
+        self.assertEqual(kara.settings["sources_keep_days"], 90)
+        self.assertEqual(self.saved_file()["sources_keep_days"], 90)
+
+    def test_values_survive_reload(self):
+        """Сохранённое читается загрузчиком — то есть переживает перезапуск."""
+        kara = self.make_kara()
+        root = self.build_window(kara)
+        self.pick(self.depth_widget(root), "1")
+        self.pick(self.keep_widget(root), "365")
+        self.find_by_text(root, "Помнить, откуда взято").invoke()
+        loaded = config.load_settings()
+        self.assertEqual(loaded["sources_depth"], 1)
+        self.assertEqual(loaded["sources_keep_days"], 365)
+        self.assertFalse(loaded["sources_enabled"])
+
+    def test_garbage_is_not_accepted(self):
+        kara = self.make_kara()
+        before = dict(kara.settings)
+        for field, value in (
+            ("sources_depth", 0),
+            ("sources_depth", 99),
+            ("sources_depth", "ерунда"),
+            ("sources_keep_days", 0),
+            ("sources_keep_days", 999),
+            ("sources_keep_days", "ерунда"),
+        ):
+            self.assertFalse(
+                settings_ui.save_sources_setting(kara, field, value),
+                "мусор %r принят в %s" % (value, field),
+            )
+        self.assertEqual(kara.settings, before, "мусор изменил настройки")
+        self.assertFalse(
+            paths.resolve("settings.json").exists(), "мусор всё-таки записан в файл"
+        )
+
+    def test_garbage_from_window_is_not_saved(self):
+        """Значение можно выставить и помимо readonly-списка: окно обязано отказать."""
+        kara = self.make_kara()
+        root = self.build_window(kara)
+        widget = self.depth_widget(root)
+        self.pick(widget, "99")
+        self.assertEqual(
+            kara.settings["sources_depth"],
+            config.DEFAULTS["sources_depth"],
+            "мусор из окна попал в настройки",
+        )
+        self.assertFalse(
+            paths.resolve("settings.json").exists(), "мусор из окна записан в файл"
+        )
+
+
+class SourcesClearTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
+    """Кнопка «Стереть след»: без подтверждения след не трогаем."""
+
+    def _trace_with_record(self):
+        from core import sources
+
+        sources.reset_buffer()
+        sources.add("web", query="тест", urls=["https://example.com/a"], title="Пример")
+        sources.commit()
+        self.assertGreaterEqual(len(sources.recent(limit=50)), 1, "запись следа не создалась")
+        return sources
+
+    async def test_confirmed_clears_trace(self):
+        from core import sources
+
+        self._trace_with_record()
+        kara = self.make_kara()
+        called = []
+        with mock.patch.object(settings_ui, "ask_yes_no", lambda *a: True), mock.patch(
+            "core.sources.clear", lambda: called.append(True)
+        ):
+            settings_ui.do_clear_sources(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.2)
+        self.assertEqual(called, [True], "sources.clear() не позван")
+        self.assertTrue(
+            any("След источников стёрт" in note for note in kara.bridge.notes()),
+            "после стирания нет заметки в окне",
+        )
+        self.assertEqual(sources.store_path().exists(), True)
+
+    async def test_declined_keeps_trace(self):
+        from core import sources
+
+        self._trace_with_record()
+        target = sources.store_path()
+        before = target.read_bytes()
+        kara = self.make_kara()
+        asked = []
+        called = []
+        with mock.patch.object(
+            settings_ui, "ask_yes_no", lambda *a: asked.append(a) or False
+        ), mock.patch("core.sources.clear", lambda: called.append(True)):
+            settings_ui.do_clear_sources(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.2)
+        self.assertEqual(len(asked), 1, "обработчик не спросил подтверждения")
+        self.assertEqual(called, [], "след стёрт без согласия")
+        self.assertEqual(target.read_bytes(), before, "файл следа изменился без согласия")
+
+    async def test_empty_trace_does_not_ask(self):
+        from core import sources
+
+        sources.clear()
+        kara = self.make_kara()
+        asked = []
+        with mock.patch.object(settings_ui, "ask_yes_no", lambda *a: asked.append(a)):
+            settings_ui.do_clear_sources(kara, asyncio.get_running_loop())
+            await asyncio.sleep(0.2)
+        self.assertEqual(asked, [], "про пустой след спрашивать нечего")
+        self.assertTrue(
+            any("и так пуст" in note for note in kara.bridge.notes()),
+            "нет заметки, что стирать нечего",
+        )
+
+    async def test_button_in_window_calls_cleaner(self):
+        """Кнопка в окне зовёт тот же обработчик (подтверждение внутри него)."""
+        root = self._build_root()
+        button = self._find_by_text(root, "Стереть след")
+        self.assertIsNotNone(button, "кнопка «Стереть след» не найдена")
+        called = []
+        with mock.patch.object(
+            settings_ui, "do_clear_sources", lambda *a: called.append(True)
+        ):
+            button.invoke()
+        self.assertEqual(called, [True], "кнопка не зовёт обработчик стирания")
+
+    def _build_root(self):
+        import tkinter as tk
+
+        original = tk.Tk.mainloop
+        tk.Tk.mainloop = lambda self: None
+        try:
+            root = settings_ui.open_settings_window(self.make_kara(), None)
+        except tk.TclError as e:  # нет дисплея — честно пропускаем
+            self.skipTest("tkinter недоступен: %s" % e)
+        finally:
+            tk.Tk.mainloop = original
+        self.addCleanup(self._destroy, root)
+        return root
+
+    @staticmethod
+    def _destroy(root):
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _find_by_text(widget, text):
+        try:
+            if str(widget.cget("text")) == text:
+                return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = SourcesClearTests._find_by_text(child, text)
+            if found is not None:
+                return found
+        return None
 
 
 if __name__ == "__main__":

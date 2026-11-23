@@ -189,6 +189,10 @@ FIELD_NAMES = {
     "local_voice_engine": "Движок локального голоса",
     "local_voice_speed": "Скорость речи локального голоса",
     "local_voice_timbre": "Тембр локального голоса",
+    "sources_enabled": "След источников",
+    "sources_depth": "Сколько источников показывать",
+    "sources_keep_days": "Сколько дней хранить след",
+    "sources_show_unverified": "Показывать «не подтверждено»",
 }
 
 
@@ -344,6 +348,18 @@ DEFAULTS = {
     # Тембр (эталон) клона: energetic — выбор владельца по слуху. Имена — те,
     # что компонент знает в references; уходит через POST /reference.
     "local_voice_timbre": "energetic",
+    # След источников: Кара помнит, ОТКУДА взято сказанное (поиск, открытые
+    # страницы, страница из сообщения) и по просьбе «где это написано?»
+    # показывает ссылки в окне. Сама ничего не показывает и в разговор не лезет.
+    "sources_enabled": True,
+    # Сколько источников показывать по просьбе.
+    "sources_depth": 3,
+    # Потолок хранения следа: и по числу записей, и по сроку. След — это история
+    # ваших запросов, поэтому он не растёт бесконечно.
+    "sources_keep_days": 30,
+    # Показывать ли пометку «не подтверждено» человеку. По умолчанию — только по
+    # просьбе: Кара не приговаривает это в каждой реплике.
+    "sources_show_unverified": False,
 }
 
 #: Допустимые движки локального голоса (значения настройки local_voice_engine).
@@ -425,6 +441,34 @@ def apply_settings(patch, base=None):
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]
             else:
                 s[field] = v
+        elif field in ("sources_enabled", "sources_show_unverified"):
+            v = _as_flag(raw)
+            if v is None:
+                errors[field] = "%s: да или нет" % FIELD_NAMES[field]
+            else:
+                s[field] = v
+        elif field == "sources_depth":
+            try:
+                v = int(raw)
+            except (TypeError, ValueError):
+                errors[field] = "%s: целое число от 1 до 5" % FIELD_NAMES[field]
+            else:
+                if 1 <= v <= 5:
+                    s[field] = v
+                else:
+                    errors[field] = "%s: целое число от 1 до 5" % FIELD_NAMES[field]
+        elif field == "sources_keep_days":
+            # Потолок хранения следа: мусор и запредельные сроки не принимаем,
+            # иначе история запросов разрастётся незаметно.
+            try:
+                v = int(raw)
+            except (TypeError, ValueError):
+                errors[field] = "%s: целое число дней от 1 до 365" % FIELD_NAMES[field]
+            else:
+                if 1 <= v <= 365:
+                    s[field] = v
+                else:
+                    errors[field] = "%s: целое число дней от 1 до 365" % FIELD_NAMES[field]
         elif field == "avatar_mode":
             # Как ведёт себя окно: само уходит в покое или висит, пока не скроют.
             # Непонятное значение не применяем — остаётся прежнее поведение.

@@ -137,7 +137,7 @@ class CorePathTests(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCas
         async def speak(text):
             kara.spoken.append(text)
 
-        async def idle():
+        async def idle(*args, **kwargs):
             return None
 
         kara.ask_llm = ask_llm

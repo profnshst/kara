@@ -421,6 +421,10 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
         """Инструмент показа отправляет chat_show с id и получает подтверждение."""
         kara = self.created[0]
         self.bridge.kara = kara
+        # Проверяем именно доставку блока и подтверждение показа, поэтому
+        # разрешаем показывать и неподтверждённые адреса: по умолчанию (False,
+        # см. task-118) выдуманные адреса в окно не попадают вовсе.
+        kara.settings["sources_show_unverified"] = True
         kara.note_known_urls("смотри https://example.com/a")
         # show_in_chat зовётся из потока модели: ждём подтверждение там же, а не
         # в цикле событий (иначе ожидание блокировало бы сам цикл).

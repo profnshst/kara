@@ -362,7 +362,7 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         async def send(payload):
             kara.sent.append(payload)
 
-        async def idle():
+        async def idle(*args, **kwargs):
             return None
 
         kara._send = send

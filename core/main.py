@@ -26,7 +26,7 @@ import time
 
 import keyboard
 
-from . import audio, clock, log, paths, soul, speech
+from . import audio, clock, log, paths, sources, soul, speech
 from .apikey import prompt_and_apply, read_key
 from .bridge import Bridge
 from .chatcontent import build_attachments
@@ -88,6 +88,17 @@ SHOW_MAX_TITLE = 120
 # Окно рисует сообщение целиком, а предел моста (websockets, 1 МиБ на кадр) на
 # два порядка выше — ниже 20000 потолков нет.
 DETAILS_MAX_TEXT = 20000
+# След источников: как называть виды источников в окне «Откуда это взято».
+SOURCE_KIND_TITLES = {
+    "search": "Поиск",
+    "browser": "Открытая страница",
+    "page": "Страница из сообщения",
+    "file": "Прочитанный файл",
+}
+# Тот же адрес, что ищет find_urls, но без учёта регистра: «HTTPS://выдумка.example»
+# фильтр неподтверждённых адресов иначе не видел и пропускал в окно (нашла
+# независимая проверка 23.11.2026).
+URL_ANY_CASE_RE = re.compile(r"https?://[^\s<>\"'\]]+", re.IGNORECASE)
 # Липсинк при потоковой озвучке: слова уходят в окно порциями. Порция — 3 новых
 # слова или ~1 секунда уже отданного звука, что раньше: окно знает слова примерно
 # на секунду вперёд (глаза не отстают от губ), а по мосту порция — 80–120 байт,
@@ -697,6 +708,10 @@ class Kara:
         # ПЕРВОЙ частью промпта (см. core/soul.py).
         soul.set_workdir_provider(self._workdir)
         self.llm.soul_provider = self._soul_text
+        #: След источников: поиск, открытые страницы и вложения кладут сюда свой
+        #: след, а инструмент show_sources показывает его человеку по просьбе
+        #: («где это написано?» — просьба владельца 23.11.2026).
+        self.llm.source_hook = self._note_source
         #: Кто говорил в текущем ходе: Match от voice_id или None (не проверяли).
         self._speaker = None
         #: Общий объект распознавания голоса (движок грузится лениво и один раз).
@@ -770,6 +785,12 @@ class Kara:
             uia_tools.register_uia_actions()
             # Душа: инструмент `soul` (add/read/replace) — обработчик у ядра.
             soul.register_soul(self.soul_tool)
+            # След источников: инструмент show_sources («где это написано?») —
+            # обработчик у ядра, оно же ведёт след хода (core/sources.py).
+            from .tools import sources as sources_tools
+
+            sources_tools.set_core(self)
+            sources_tools.register_sources()
         except Exception as e:  # noqa: BLE001 — без реестра Кара всё равно работает
             _log.warning("Реестр инструментов не поднялся: %s", e.__class__.__name__)
         self._setup_background()
@@ -901,6 +922,131 @@ class Kara:
         waiter["minimized"] = payload.get("minimized")
         waiter["event"].set()
 
+    # --- след источников («где это написано?») ------------------------------
+
+    def _note_source(self, kind: str, *, query: str = "", text: str = "",
+                     url: str = "", title: str = "", excerpt: str = "") -> None:
+        """Кладёт источник в след текущего хода.
+
+        Зовут: поиск (через llm.source_hook), браузер (открытая страница),
+        разбор сообщения (страница по ссылке) и чтение вложений. Выключенный след
+        (``sources_enabled``) не пишет ничего. След не важнее ответа: любая беда —
+        только в debug, наружу ничего не бросаем.
+        """
+        try:
+            settings = getattr(self, "settings", None) or {}
+            if not bool(settings.get("sources_enabled", True)):
+                return
+            urls = [url] if url else []
+            if text:
+                urls.extend(find_urls(text))
+            body = excerpt or text
+            sources.add(
+                kind,
+                query=query,
+                urls=[item for item in urls if item],
+                title=title,
+                excerpt=(body or "")[:sources.EXCERPT_LIMIT],
+            )
+        except Exception as e:  # noqa: BLE001 — след не важнее ответа
+            _log.debug("Источник не записан: %s", e.__class__.__name__)
+
+    def show_sources(self, args: dict) -> str:
+        """Инструмент show_sources: «где это написано?» — источник в окне.
+
+        Показываем след ПОСЛЕДНЕГО ЗАПИСАННОГО хода: он пишется в конце хода
+        (`_idle`). Если следа нет — окно не трогаем вовсе и честно говорим, что
+        ни поиска, ни открытых страниц не было.
+        """
+        settings = getattr(self, "settings", None) or {}
+        if not bool(settings.get("sources_enabled", True)):
+            return "След источников выключен в настройках."
+        entries = sources.last_turn()
+        if not entries:
+            return (
+                "Не нашла, откуда это взято: в прошлом ответе не было ни поиска, "
+                "ни открытых страниц."
+            )
+        try:
+            depth = int(settings.get("sources_depth", 3) or 3)
+        except (TypeError, ValueError):
+            depth = 3
+        depth = max(1, depth)
+        links = []
+        seen = set()
+        lines = []
+        for entry in entries[:depth]:
+            kind = str(entry.get("kind") or "").strip()
+            query = str(entry.get("query") or "").strip()
+            title = str(entry.get("title") or "").strip()
+            excerpt = str(entry.get("excerpt") or "").strip()
+            stamp = str(entry.get("ts") or "").strip()
+            head = SOURCE_KIND_TITLES.get(kind, "Источник")
+            if kind == "search":
+                # Честно говорим, откуда адреса: это ответ поискового модуля, а не
+                # проверенная нами страница (проверка живости — отдельная задача).
+                head += " (адреса из ответа поиска)"
+            parts = [head]
+            if query:
+                parts.append("запрос: «%s»" % query)
+            if title:
+                parts.append(title)
+            if stamp:
+                parts.append(stamp.replace("T", " ")[:16])
+            lines.append(" — ".join(parts))
+            if excerpt:
+                lines.append(excerpt)
+            for item in entry.get("urls") or []:
+                url = str(item or "").strip()
+                if not url or url in seen:
+                    continue
+                seen.add(url)
+                links.append({"url": url, "title": url})
+                if len(links) >= depth:
+                    break
+            if len(links) >= depth:
+                break
+        text = "\n".join(lines)
+        if not (text or links):
+            return (
+                "Не нашла, откуда это взято: в прошлом ответе не было ни поиска, "
+                "ни открытых страниц."
+            )
+        payload = self._chat_show_payload("Откуда это взято", text, links)
+        confirmed = self._send_chat_show(payload)
+        shown = len(entries[:depth])
+        if confirmed.startswith("Показала в окне"):
+            _log.info("Показываю источники: записей %d, ссылок %d", shown, len(links))
+            return "Показала в окне %d источников. Ссылки голосом не читай." % shown
+        _log.info("Показ источников не подтверждён: записей %d", shown)
+        return "%s. Скажи человеку об этом словами." % confirmed
+
+    def _hide_unverified_urls(self, text: str, title: str) -> tuple:
+        """Заменяет непроверенные адреса в тексте и заголовке на пометку.
+
+        Возвращает (текст, заголовок, сколько заменено). Нужно потому, что окно
+        делает кликабельным любой адрес из списка ссылок, а адрес в прозе человек
+        всё равно прочитает как настоящий. Проверенный адрес — тот, что реально
+        встретился в этом разговоре. Регистр схемы не важен: «HTTPS://…» — тот же
+        адрес (иначе фильтр обходился одной заглавной буквой).
+        """
+        marker = "(ссылка не подтверждена)"
+        replaced = 0
+        known = {str(item).rstrip("/").lower() for item in self._known_urls}
+
+        def clean(value: str) -> str:
+            nonlocal replaced
+            result = value or ""
+            for match in reversed(list(URL_ANY_CASE_RE.finditer(result))):
+                url = match.group(0).rstrip(".,;:!?»…\"'")
+                if not url or url.rstrip("/").lower() in known:
+                    continue
+                result = result[: match.start()] + marker + result[match.start() + len(url):]
+                replaced += 1
+            return result
+
+        return clean(text), clean(title), replaced
+
     def show_in_chat(self, args: dict) -> str:
         """Инструмент show_in_chat: показывает текст и ссылки в окне диалога.
 
@@ -916,7 +1062,37 @@ class Kara:
         text = _clean_text_block(args.get("text"), SHOW_MAX_TEXT)
         self._known_sources()
         links, unverified = self._collect_links(args.get("links"))
+        # «Не подтверждено» по умолчанию НЕ навязываем (настройка
+        # sources_show_unverified, по умолчанию False): непроверенные адреса в
+        # окно не попадают вовсе, а модели говорим честно, сколько их скрыто.
+        # Проверенный адрес — тот, что реально встретился в этом разговоре
+        # (сообщение, скачанная страница, результат поиска).
+        hidden_unverified = 0
+        settings = getattr(self, "settings", None) or {}
+        show_unverified = bool(settings.get("sources_show_unverified", False))
+        if unverified and not show_unverified:
+            hidden_unverified = unverified
+            links = [
+                link for link in links
+                if str(link.get("url") or "").rstrip("/") in self._known_urls
+            ]
+            unverified = 0
+        # Адрес может приехать и внутри текста или заголовка: окно рисует его
+        # кликабельным так же, как ссылку из списка.
+        hidden_in_text = 0
+        if not show_unverified:
+            text, title, hidden_in_text = self._hide_unverified_urls(text, title)
+            # Подпись ссылки — тоже текст: адрес в подписи человек прочитает как
+            # настоящий, хотя сам адрес ссылки при этом подтверждён.
+            for link in links:
+                cleaned, _, count = self._hide_unverified_urls(str(link.get("title") or ""), "")
+                if count:
+                    hidden_in_text += count
+                    link["title"] = cleaned
         if not (title or text or links):
+            hidden = hidden_unverified + hidden_in_text
+            if hidden:
+                return "%d ссылок не подтверждены — не показываю." % hidden
             return "Показывать нечего: нет ни текста, ни ссылок."
         payload = self._chat_show_payload(title, text, links)
         if unverified:
@@ -945,6 +1121,14 @@ class Kara:
             answer = "Показала в окне: %s." % detail
             if unverified:
                 answer += " Часть ссылок не подтверждена источниками — скажи об этом словами."
+            if hidden_unverified:
+                # Скрытое не прячем от модели: она должна честно сказать человеку.
+                answer += " %d ссылок не подтверждены — не показываю." % hidden_unverified
+            if hidden_in_text:
+                answer += (
+                    " %d адресов в тексте не подтверждены — заменила пометкой."
+                    % hidden_in_text
+                )
             return answer
         if confirmed.startswith("Отправила в окно"):
             _log.info(
@@ -1445,9 +1629,23 @@ class Kara:
         except BaseException:
             pass
 
-    async def _idle(self) -> None:
-        """Гарантированно возвращает аватар в покой и запускает уборку памяти."""
+    async def _idle(self, end_turn: bool = False) -> None:
+        """Возвращает аватар в покой и запускает уборку памяти.
+
+        ``end_turn`` — конец ПОЛЬЗОВАТЕЛЬСКОГО хода: тогда источники хода уходят в
+        след одной записью. Флаг нужен потому, что `_idle` зовётся ещё и внутри
+        `speak()`: за один ход она вызывается дважды, и запись «пустого» следа на
+        втором вызове затирала бы источники только что отвеченного хода (нашла
+        проверка 23.11.2026: «поиск → где это написано?» перестал работать).
+        """
         await self._send({"type": "state", "state": "idle"})
+        if end_turn:
+            # Пишем и ПУСТОЙ ход: иначе «где это написано?» после ответа без
+            # поиска показал бы источники предыдущего хода как свежие.
+            try:
+                sources.commit(keep_empty=True)
+            except Exception as e:  # noqa: BLE001 — след не важнее покоя
+                _log.debug("След источников не записан: %s", e.__class__.__name__)
         self.maybe_snapshot_memory()
         self.maybe_compact_memory()
 
@@ -1559,6 +1757,12 @@ class Kara:
             self.llm.save_history()
         except Exception as e:
             _log.warning("Не удалось сохранить историю: %s", e)
+        # Несохранённые источники хода на выходе забываем: незачем копить их в
+        # памяти до следующего запуска (на диск они уходят в конце хода).
+        try:
+            sources.reset_buffer()
+        except Exception as e:  # noqa: BLE001 — выход важнее следа
+            _log.debug("След источников не очищен: %s", e.__class__.__name__)
         engine = getattr(self, "_background", None)
         if engine is not None:
             try:
@@ -1810,7 +2014,7 @@ class Kara:
             await asyncio.sleep(1.0)
             await self.notify_user("Что-то пошло не так. Попробуй ещё раз.", voice=False)
         finally:
-            await self._idle()
+            await self._idle(end_turn=True)
 
     def _stream_words(self) -> list:
         """Слова, которые поток уже получил от сервиса (в порядке речи)."""
@@ -4143,9 +4347,24 @@ class Kara:
             if not url:
                 return "Нужен адрес страницы."
             info = browser.open(url)
+            # Запоминаем, что за страница открыта: по ней след ответит на «где это
+            # написано?», когда модель попросит текст.
+            self._browser_page = {
+                "url": str(info.get("url") or url),
+                "title": str(info.get("title") or ""),
+            }
             return "Открыла: %s (%s)" % (info.get("title") or url, info.get("url") or url)
         if action == "text":
             text = browser.text(BROWSER_TEXT_CHARS)
+            # Открытая страница — источник ответа: кладём её в след хода (адрес,
+            # заголовок и выдержку), чтобы Кара могла показать, откуда взято.
+            page = getattr(self, "_browser_page", None) or {}
+            self._note_source(
+                "browser",
+                url=str(page.get("url") or ""),
+                title=str(page.get("title") or ""),
+                text=text,
+            )
             return text or "На странице нет текста."
         if action == "click":
             selector = str(args.get("selector") or "").strip()
@@ -4362,6 +4581,13 @@ class Kara:
                     )
                 except OSError:
                     continue
+                # Прочитанное вложение — тоже источник: в след идут имя файла и
+                # короткая выдержка из него (текст достаёт build_attachments).
+                name = Path(path).name
+                body = next(
+                    (item for item in texts if item.startswith("Файл %s:" % name)), ""
+                )
+                self._note_source("file", title=name, text=body)
             pages = []
             for url in find_urls(text)[:2]:
                 page = await loop.run_in_executor(None, fetch_text, url)
@@ -4369,6 +4595,9 @@ class Kara:
                 # Адреса со страницы считаются «виденными»: если модель сошлётся
                 # на них, это не выдумка.
                 self.note_known_urls(page)
+                # И страница из сообщения — источник ответа: в след хода идут
+                # адрес, заголовок и выдержка (по просьбе «где это написано?»).
+                self._note_source("page", url=url, text=page)
                 _log.info("Открыла ссылку: %s", url)
             if LOOK_SCREEN_RE.search(text.lower()):
                 try:
@@ -4433,7 +4662,7 @@ class Kara:
         finally:
             self._turn_timer = None
             timer.log(_log)
-            await self._idle()
+            await self._idle(end_turn=True)
 
     async def explain_clipboard(self) -> None:
         loop = asyncio.get_running_loop()
@@ -4506,7 +4735,7 @@ class Kara:
             await self._send({"type": "state", "state": "error"})
             await asyncio.sleep(1.0)
         finally:
-            await self._idle()
+            await self._idle(end_turn=True)
 
     def reminder_tool(self, args: dict) -> str:
         try:

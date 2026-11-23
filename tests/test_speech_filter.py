@@ -294,7 +294,7 @@ class CleanAnswerMarkupTests(KaraTestCase, unittest.TestCase):
 
         kara._send = send
 
-        async def idle():
+        async def idle(*args, **kwargs):
             return None
 
         kara._idle = idle

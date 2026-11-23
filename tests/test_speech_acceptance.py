@@ -69,7 +69,7 @@ def stub_kara():
     async def send(payload):
         holder.sent.append(payload)
 
-    async def idle():
+    async def idle(*args, **kwargs):
         return None
 
     holder.bridge = StubBridge()

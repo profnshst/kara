@@ -251,7 +251,7 @@ class AttachmentFeedbackTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara._known_urls = set()
         kara._shown_urls = set()
         kara._browser = None
-        kara._idle = lambda: asyncio.sleep(0)
+        kara._idle = lambda *args, **kwargs: asyncio.sleep(0)
 
         async def fake_ask(*args, **kwargs):
             return "ответ"
@@ -451,7 +451,7 @@ class AgentChannelTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara._seen_turn = None
         kara._known_urls = set()
         kara._shown_urls = set()
-        kara._idle = lambda: asyncio.sleep(0)
+        kara._idle = lambda *args, **kwargs: asyncio.sleep(0)
         kara.notify_user = noop
         kara._auto_show_answer_links = lambda text: None
         kara.speak = noop

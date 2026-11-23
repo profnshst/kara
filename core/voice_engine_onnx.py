@@ -53,6 +53,27 @@ HOP_SECONDS = 2.5
 SILENCE_RMS = 0.004
 #: Запас вокруг найденной речи, секунды.
 TRIM_MARGIN = 0.15
+#: Степень, в которой энергия окна определяет его вес при усреднении эмбеддингов.
+#:
+#: Зачем вообще веса. Живая запись длиннее 5 секунд режется на окна, и раньше они
+#: усреднялись поровну. Но окно, попавшее в паузу или в фоновый шум, даёт эмбеддинг
+#: «не того» — и поровну он портит отпечаток ровно так же, как окно с речью.
+#: Замер на реальной речи (F:\kara_tts_lab\corpus\wav\0005.wav, профиль — 4 с чистой
+#: речи, «было» — простое среднее): + 2 с паузы внутри -> 0,762; + 6 с паузы -> 0,639;
+#: + 8 с фонового шума (rms 0,01) в хвосте -> 0,623. После правки — 0,768 / 0,712 /
+#: 0,977. Живое сходство владельца со своим профилем падало с 0,86-0,88 до медианы
+#: 0,70 именно из-за равноправных «пустых» окон.
+#:
+#: Почему rms^4, а не выбрасывание тихих окон. Выбрасывать окна нельзя: на короткой
+#: записи окно может быть одно, и тогда выбрасывать нечего; к тому же жёсткий порог
+#: «тихо/не тихо» — ступенька, которая на тихой речи выкидывает ВСЮ запись. Вес по
+#: энергии — плавный: окно с речью весит много, окно с паузой — почти ноль, но
+#: остаётся в среднем (не теряем тембр на стыках). Степень проверена замером: на шуме
+#: в хвосте p=2 даёт 0,963, p=4 — 0,977, p=8 — 0,981 (разница 4 и 8 ничтожна), а на
+#: длинной паузе внутри p=8 уже проигрывает (0,697 против 0,712 при p=4). Поэтому 4.
+#: Веса нормируются к сумме 1, поэтому абсолютная громкость записи на результат не
+#: влияет (тихая и громкая речь дают одинаковые веса).
+WINDOW_WEIGHT_POWER = 4.0
 _FRAME = 0.02
 
 
@@ -196,6 +217,40 @@ def pad_repeat(data: "numpy.ndarray", window: int) -> "numpy.ndarray":
     return numpy.tile(values, repeats)[:window].astype("float32")
 
 
+def window_rms(chunk: "numpy.ndarray") -> float:
+    """RMS окна — сколько в нём энергии, то есть речи, а не тишины."""
+    values = numpy.asarray(chunk, dtype="float32").reshape(-1)
+    if values.size == 0:
+        return 0.0
+    return float(numpy.sqrt(numpy.mean(values * values) + 1e-12))
+
+
+def window_weights(chunks) -> "numpy.ndarray":
+    """Веса окон для усреднения эмбеддингов: ``rms^WINDOW_WEIGHT_POWER``, сумма 1.
+
+    Окна НЕ выбрасываются: даже самое тихое остаётся в среднем с крошечным весом.
+    Одно окно всегда получает вес 1.0 — результат совпадает с прежним поведением.
+
+    Громкость записи не важна: перед возведением в степень rms делится на
+    максимум, поэтому общий множитель громкости сокращается при нормировке.
+    Полностью тихая запись (все rms = 0) даёт равные веса — то есть ровно то же
+    среднее, что было раньше, и прежний честный отказ на пустом эмбеддинге.
+    """
+    values = [window_rms(chunk) for chunk in chunks]
+    if not values:
+        return numpy.array([], dtype="float64")
+    rms = numpy.asarray(values, dtype="float64")
+    peak = float(rms.max())
+    if peak <= 0.0:
+        # Сплошная тишина: взвешивать нечем — ведём себя как прежнее простое среднее.
+        return numpy.full(rms.size, 1.0 / rms.size, dtype="float64")
+    weights = (rms / peak) ** WINDOW_WEIGHT_POWER
+    total = float(weights.sum())
+    if total <= 0.0:  # pragma: no cover — защита от переполнения/недополнения
+        return numpy.full(rms.size, 1.0 / rms.size, dtype="float64")
+    return weights / total
+
+
 class OnnxEngine:
     """Движок на onnxruntime: загрузка модели ленивая и однократная."""
     name = "onnx"
@@ -274,12 +329,15 @@ class OnnxEngine:
         if seconds > MAX_SPEECH_SECONDS:
             data = data[: int(SAMPLE_RATE * MAX_SPEECH_SECONDS)]
         window = int(SAMPLE_RATE * self.window)
-        vectors = [self._embed_window(chunk) for chunk in self._windows(data, window)]
+        chunks = list(self._windows(data, window))
+        vectors = [self._embed_window(chunk) for chunk in chunks]
         if not vectors:
             raise EngineError("Отпечаток голоса получился пустым.")
-        # Длинную запись усредняем по окнам: так тембр не зависит от того, какое
-        # именно окно попало в модель.
-        mean = numpy.mean(numpy.stack(vectors), axis=0)
+        # Длинную запись усредняем по окнам, но с весом по энергии окна: паузы и
+        # фоновый шум не должны размывать отпечаток (обоснование и цифры —
+        # у WINDOW_WEIGHT_POWER). Одно окно — вес 1.0, поведение прежнее.
+        weights = window_weights(chunks)
+        mean = numpy.average(numpy.stack(vectors), axis=0, weights=weights)
         norm = float(numpy.linalg.norm(mean))
         if norm <= 1e-9:
             raise EngineError("Отпечаток голоса получился пустым.")

@@ -80,9 +80,14 @@ Type: filesandordirs; Name: "{app}"
 [Code]
 var
   KeyPage: TInputQueryWizardPage;
+  { Автозапуск: трогал ли владелец галочку в мастере и где она в списке задач. }
+  AutostartTouched: Boolean;
+  AutostartIndex: Integer;
 
 const
   EnvKeyPrefix = 'ZVENOAI_API_KEY=';
+  RunKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  AutostartMarkerName = 'autostart.state';
 
 function PythonExe(): String;
 begin
@@ -278,7 +283,87 @@ begin
   end;
 end;
 
+{ --- Автозапуск Кары, переживающий переустановку ------------------------- }
+{ Деинсталлятор удаляет значение Run (RegDeleteValue плюс uninsdeletevalue), а
+  новая установка создаёт его только при отмеченном пункте autostart, который
+  в мастере по умолчанию снят. Из-за этого 23.11.2026 после переустановки
+  Кара не поднялась при входе в Windows: служба голоса стартовала — её запись
+  в Run безусловная, — а ядро нет. Поэтому состояние автозапуска запоминаем в
+  маркере рядом с данными пользователя: папка переживает удаление. Маркер
+  обновляет и само приложение, когда владелец переключает галочку автозапуска
+  (см. core/tray.py, константа AUTOSTART_MARKER). }
+
+function AutostartCommand(): String;
+begin
+  Result := 'wscript.exe //B //Nologo "' +
+    ExpandConstant('{app}\scripts\kara_launch.vbs') + '" "' +
+    ExpandConstant('{app}\scripts\start_kara.ps1') + '"';
+end;
+
+function AutostartMarkerPath(): String;
+begin
+  Result := ExpandConstant('{localappdata}\Kara\' + AutostartMarkerName);
+end;
+
+procedure RememberAutostart();
+var
+  Value: String;
+  Marker: String;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, RunKeyPath, '{#MyAppName}', Value) then
+    Exit;
+  if Trim(Value) = '' then
+    Exit;
+  Marker := AutostartMarkerPath();
+  ForceDirectories(ExtractFileDir(Marker));
+  if not SaveStringToFile(Marker, '1', False) then
+    Log('Автозапуск: маркер не записан');
+end;
+
+procedure RestoreAutostart();
+var
+  Marker: String;
+begin
+  Marker := AutostartMarkerPath();
+  if not FileExists(Marker) then
+    Exit;
+  if RegWriteStringValue(HKEY_CURRENT_USER, RunKeyPath, '{#MyAppName}',
+    AutostartCommand()) then
+    Log('Автозапуск: запись Run восстановлена по маркеру')
+  else
+    Log('Автозапуск: запись Run восстановить не удалось');
+end;
+
+{ Галочка автозапуска в списке задач. Пункт по умолчанию СНЯТ, поэтому «снята»
+  сама по себе ещё ничего не значит — она такая у всех. Различаем: если владелец
+  трогал именно эту строку (AutostartTouched), его выбор уважаем; если нет —
+  работает маркер, иначе переустановка молча выключала автозапуск (23.11.2026). }
+procedure AutostartTaskClicked(Sender: TObject);
+begin
+  if (AutostartIndex >= 0) and (WizardForm.TasksList.ItemIndex = AutostartIndex) then
+    AutostartTouched := True;
+end;
+
+procedure ApplyAutostart();
+begin
+  if not FileExists(AutostartMarkerPath()) then
+    Exit;  { автозапуска не было — выключать нечего, задачу мастера не трогаем }
+  if (not WizardSilent()) and AutostartTouched
+    and (not WizardIsTaskSelected('autostart')) then
+  begin
+    { Владелец снял галочку сам: не восстанавливаем и стираем маркер, чтобы и
+      следующая переустановка не вернула автозапуск. }
+    RegDeleteValue(HKEY_CURRENT_USER, RunKeyPath, '{#MyAppName}');
+    DeleteFile(AutostartMarkerPath());
+    Log('Автозапуск: владелец снял галочку — не восстанавливаю');
+    Exit;
+  end;
+  RestoreAutostart();
+end;
+
 procedure InitializeWizard();
+var
+  I: Integer;
 begin
   KeyPage := CreateInputQueryPage(wpSelectTasks,
     'API-ключ ZvenoAI',
@@ -287,6 +372,18 @@ begin
     'средствами Windows и сохранён только в вашей учётной записи ' +
     '(%LOCALAPPDATA%\Kara\key.bin). Если ключ уже введён ранее, поле можно оставить пустым.');
   KeyPage.Add('API-ключ ZvenoAI:', False);
+
+  { Автозапуск: находим его пункт в списке задач и, если он был включён раньше
+    (маркер от удаления), показываем пункт ОТМЕЧЕННЫМ. Так владелец видит, что
+    автозапуск вернётся, и может снять галочку осознанно. Пункт не нашли —
+    не беда: тогда работает прежнее поведение по маркеру. }
+  AutostartIndex := -1;
+  for I := 0 to WizardForm.TasksList.Items.Count - 1 do
+    if Pos('Запускать', WizardForm.TasksList.ItemCaption[I]) = 1 then
+      AutostartIndex := I;
+  if (AutostartIndex >= 0) and FileExists(AutostartMarkerPath()) then
+    WizardForm.TasksList.Checked[AutostartIndex] := True;
+  WizardForm.TasksList.OnClickCheck := @AutostartTaskClicked;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -344,6 +441,11 @@ begin
     else
       Key := '';
     StoreKeyViaDpapi(Key);
+    { Автозапуск: если владелец включал его раньше (в мастере или галочкой в
+      приложении), возвращаем запись Run — иначе переустановка молча выключает
+      автозапуск, и Кара не поднимается при входе. Явно снятую в мастере
+      галочку уважаем: тогда не восстанавливаем и стираем маркер. }
+    ApplyAutostart();
   end;
 end;
 
@@ -354,6 +456,9 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}') + '\scripts\stop_kara.ps1"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    { Запоминаем факт автозапуска ДО удаления значения: usUninstall вызывается
+      раньше, чем Inno убирает значения реестра. }
+    RememberAutostart();
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppName}');
     { Ключ API и данные пользователя НЕ удаляем. Раньше здесь вызывался
       RemoveStoredKey(), и при обновлении поверх старой версии Inno запускает

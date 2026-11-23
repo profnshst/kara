@@ -27,6 +27,12 @@ _log = log.get("kara.tray")
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_NAME = "Kara"
+#: Маркер «автозапуск был включён»: его читает установщик, чтобы вернуть запись
+#: Run после переустановки. Деинсталлятор удаляет значение Run
+#: (uninsdeletevalue + RegDeleteValue), а пункт «autostart» в мастере по
+#: умолчанию снят — 23.11.2026 после переустановки Кара перестала
+#: подниматься при входе в Windows, и владелец искал причину.
+AUTOSTART_MARKER = "autostart.state"
 #: Контакт автора в «О программе». Пусто по умолчанию: установщик передают другим
 #: людям, и личный адрес в поставке не нужен. Впишите сюда строку — она появится
 #: в «О программе» сама (см. contact_line()).
@@ -396,7 +402,42 @@ def autostart_enabled() -> bool:
         return False
 
 
+def autostart_marker_path():
+    """Путь маркера автозапуска — рядом с данными пользователя.
+
+    Каталог берём через ``paths.resolve``, а не хардкодом: проверки уводят
+    ``paths.DATA_DIR`` во временную папку, и реальные ``%LOCALAPPDATA%\\Kara``
+    при этом не трогаются.
+    """
+    return paths.resolve(AUTOSTART_MARKER)
+
+
+def _sync_autostart_marker(enabled: bool) -> None:
+    """Синхронизирует маркер с состоянием автозапуска.
+
+    Маркер нужен установщику: деинсталлятор удаляет запись Run из реестра, а
+    пункт «autostart» в мастере установки по умолчанию снят. Без маркера
+    переустановка молча выключала автозапуск (живая жалоба 23.11.2026).
+
+    Ошибка записи маркера не важнее самой настройки: реестр уже переключён, а
+    маркер — только подсказка для установщика, и он обновится при следующем
+    переключении галочки.
+    """
+    try:
+        marker = autostart_marker_path()
+        if enabled:
+            marker.write_text("1", encoding="utf-8")
+        else:
+            try:
+                marker.unlink()
+            except FileNotFoundError:
+                pass
+    except OSError as e:  # noqa: BLE001 — маркер не важнее настройки
+        _log.warning("Маркер автозапуска не обновлён: %s", e.__class__.__name__)
+
+
 def set_autostart(enabled: bool) -> None:
+    """Включает или выключает автозапуск и запоминает выбор для установщика."""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
@@ -408,6 +449,8 @@ def set_autostart(enabled: bool) -> None:
                     pass
     except OSError as e:
         _log.warning("Автозапуск: %s", e)
+        return
+    _sync_autostart_marker(enabled)
 
 
 def open_settings(kara, loop):

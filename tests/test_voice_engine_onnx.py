@@ -24,6 +24,202 @@ import numpy  # noqa: E402
 from core import voice_engine_onnx as eng  # noqa: E402
 
 
+def _unit(*indices):
+    """Единичный вектор размерности движка с единицами в указанных позициях."""
+    vector = numpy.zeros(eng.DIM, dtype="float32")
+    for index in indices:
+        vector[index] = 1.0
+    return vector / numpy.linalg.norm(vector)
+
+
+def _speech_or_noise(chunk):
+    """Подмена модели: громкое окно — вектор «речи», тихое — вектор «шума».
+
+    Настоящая ECAPA на тишине тоже даёт свой (неречевой) вектор, поэтому подмена
+    честно повторяет суть: пустое окно уводит усреднённый отпечаток в сторону.
+    """
+    return _unit(0) if eng.window_rms(chunk) >= 0.05 else _unit(1)
+
+
+def _rotating(counter):
+    """Подмена модели: у каждого окна своё направление (для проверки весов)."""
+    def embed(chunk):
+        counter[0] += 1
+        vector = numpy.zeros(eng.DIM, dtype="float32")
+        vector[counter[0] % eng.DIM] = 1.0
+        return vector
+    return embed
+
+
+def _cosine(a, b):
+    return float(numpy.dot(a, b))
+
+
+class WindowWeightTests(unittest.TestCase):
+    """Веса окон по энергии — лечение размывания отпечатка (task-115).
+
+    Раньше окна усреднялись поровну: окно с паузой или фоновым шумом портило
+    отпечаток так же, как окно с речью. Замер на реальной речи: живое сходство
+    падало с 0,86–0,88 до медианы 0,70. Теперь вес ∝ rms^4.
+    """
+
+    def test_weights_sum_to_one(self):
+        chunks = [numpy.ones(8000, dtype="float32") * gain for gain in (0.5, 0.1, 0.02)]
+        weights = eng.window_weights(chunks)
+        self.assertEqual(weights.size, 3)
+        self.assertAlmostEqual(float(weights.sum()), 1.0, places=9)
+
+    def test_louder_window_weighs_more(self):
+        chunks = [numpy.ones(8000, dtype="float32") * gain for gain in (0.5, 0.1, 0.02)]
+        weights = eng.window_weights(chunks)
+        self.assertGreater(weights[0], weights[1])
+        self.assertGreater(weights[1], weights[2])
+
+    def test_weight_power_is_four(self):
+        # rms 0,5 против 0,25: отношение 2, вес — 2^4 = 16.
+        chunks = [numpy.ones(8000, dtype="float32") * 0.5,
+                  numpy.ones(8000, dtype="float32") * 0.25]
+        weights = eng.window_weights(chunks)
+        self.assertAlmostEqual(float(weights[0] / weights[1]), 16.0, places=3)
+        self.assertEqual(eng.WINDOW_WEIGHT_POWER, 4.0)
+
+    def test_weights_ignore_absolute_loudness(self):
+        # Тихая речь должна обрабатываться так же, как громкая.
+        base = [numpy.ones(8000, dtype="float32") * gain for gain in (0.5, 0.1, 0.02)]
+        reference = eng.window_weights(base)
+        for factor in (0.25, 4.0):
+            scaled = [chunk * factor for chunk in base]
+            self.assertTrue(numpy.allclose(reference, eng.window_weights(scaled), atol=1e-12),
+                            "веса зависят от абсолютной громкости")
+
+    def test_single_window_weight_is_one(self):
+        weights = eng.window_weights([numpy.ones(8000, dtype="float32")])
+        self.assertEqual(weights.size, 1)
+        self.assertAlmostEqual(float(weights[0]), 1.0, places=12)
+
+    def test_all_silent_falls_back_to_uniform(self):
+        # Сплошная тишина: взвешивать нечем — прежнее поведение (равные веса).
+        chunks = [numpy.zeros(8000, dtype="float32") for _ in range(3)]
+        weights = eng.window_weights(chunks)
+        self.assertTrue(numpy.allclose(weights, numpy.full(3, 1.0 / 3.0)))
+
+    def test_empty_chunks_give_empty_weights(self):
+        self.assertEqual(eng.window_weights([]).size, 0)
+
+
+class EmbedWeightingTests(unittest.TestCase):
+    """embed() усредняет окна с весом по энергии, но не выбрасывает их."""
+
+    def _engine(self):
+        engine = eng.OnnxEngine()
+        engine._window = 5.0
+        engine._session = object()
+        return engine
+
+    def test_noisy_clip_is_closer_to_clean_print_than_plain_mean(self):
+        # 20 с: 5 с речи (амплитуда 0,3) + 15 с фонового шума 0,01.
+        speech = (numpy.sin(numpy.arange(80000) / 8.0) * 0.3).astype("float32")
+        noise = numpy.random.default_rng(1).normal(0.0, 0.01, 240000).astype("float32")
+        clip = numpy.concatenate([speech, noise])
+        captured = []
+
+        def fake(chunk):
+            vector = _speech_or_noise(chunk)
+            captured.append(vector)
+            return vector
+
+        engine = self._engine()
+        with mock.patch.object(engine, "load"), mock.patch.object(
+                engine, "_embed_window", side_effect=fake):
+            out = engine.embed(clip, 16000)
+
+        plain = numpy.mean(numpy.stack(captured), axis=0)
+        plain = plain / numpy.linalg.norm(plain)
+        speech_direction = _unit(0)
+        self.assertGreater(len(captured), 1, "клип должен распасться на несколько окон")
+        self.assertGreater(_cosine(out, speech_direction), 0.9,
+                           "взвешенное среднее должно быть близко к речи")
+        self.assertLess(_cosine(plain, speech_direction), 0.5,
+                        "простое среднее тонет в шумовых окнах")
+        self.assertGreater(_cosine(out, speech_direction),
+                           _cosine(plain, speech_direction) + 0.3)
+
+    def test_equal_energy_windows_match_plain_mean(self):
+        # Ровный по громкости клип: веса равны, значит поведение прежнее.
+        # Прямоугольный сигнал с периодом 100 отсчётов: окно 80000 = ровно 800
+        # периодов, поэтому rms всех окон совпадает ТОЧНО (у синуса — нет).
+        base = numpy.where(numpy.arange(320000) % 100 < 50, 0.2, -0.2)
+        clip = base.astype("float32")
+        counter = [0]
+        captured = []
+
+        def fake(chunk):
+            vector = _rotating(counter)(chunk)
+            captured.append(vector)
+            return vector
+
+        engine = self._engine()
+        with mock.patch.object(engine, "load"), mock.patch.object(
+                engine, "_embed_window", side_effect=fake):
+            out = engine.embed(clip, 16000)
+
+        plain = numpy.mean(numpy.stack(captured), axis=0)
+        plain = plain / numpy.linalg.norm(plain)
+        self.assertGreater(len(captured), 1)
+        self.assertTrue(numpy.allclose(out, plain, atol=1e-5),
+                        "при равной энергии окон результат должен совпасть с прежним")
+
+    def test_single_window_is_identical_to_old_behaviour(self):
+        clip = (numpy.sin(numpy.arange(64000) / 8.0) * 0.3).astype("float32")
+        engine = self._engine()
+        window = _unit(0, 5, 7)
+        with mock.patch.object(engine, "load"), mock.patch.object(
+                engine, "_embed_window", return_value=window):
+            out = engine.embed(clip, 16000)
+        self.assertTrue(numpy.allclose(out, window, atol=1e-6),
+                        "одно окно: результат должен быть ровно его вектором")
+
+    def test_windows_are_not_dropped(self):
+        # Тихие окна получают крошечный вес, но в среднем остаются.
+        speech = (numpy.sin(numpy.arange(80000) / 8.0) * 0.3).astype("float32")
+        noise = numpy.random.default_rng(2).normal(0.0, 0.01, 240000).astype("float32")
+        clip = numpy.concatenate([speech, noise])
+        captured = []
+
+        def fake(chunk):
+            captured.append(eng.window_rms(chunk))
+            return _speech_or_noise(chunk)
+
+        engine = self._engine()
+        with mock.patch.object(engine, "load"), mock.patch.object(
+                engine, "_embed_window", side_effect=fake):
+            engine.embed(clip, 16000)
+        expected = len(list(eng.OnnxEngine._windows(eng.trim_silence(clip), 80000)))
+        self.assertEqual(len(captured), expected)
+        self.assertGreater(len(captured), 3)
+
+    def test_empty_and_short_clips_still_refused(self):
+        # Прежний честный отказ: пустая и слишком короткая запись.
+        engine = self._engine()
+        for clip in (numpy.zeros(0, dtype="float32"), numpy.zeros(4000, dtype="float32")):
+            with self.assertRaises(eng.EngineError):
+                with mock.patch.object(engine, "load"):
+                    engine.embed(clip, 16000)
+
+    def test_silent_clip_behaves_exactly_as_before(self):
+        # Замер на реальной модели: сплошная тишина НЕ даёт EngineError — модель
+        # возвращает непустой вектор (так было и до правки). Проверяем, что правка
+        # не добавила ни новой ошибки, ни нового поведения.
+        clip = numpy.zeros(64000, dtype="float32")
+        engine = self._engine()
+        window = _unit(3)
+        with mock.patch.object(engine, "load"), mock.patch.object(
+                engine, "_embed_window", return_value=window):
+            out = engine.embed(clip, 16000)
+        self.assertTrue(numpy.allclose(out, window, atol=1e-6))
+        self.assertAlmostEqual(float(numpy.linalg.norm(out)), 1.0, places=5)
+
+
 class ResampleTests(unittest.TestCase):
     def test_16k_is_noop(self):
         data = numpy.linspace(-1.0, 1.0, 16000, dtype="float32")

@@ -42,6 +42,22 @@ def project_ps1() -> list:
     return sorted(result)
 
 
+def project_iss() -> list:
+    """Сценарии Inno Setup поставки (стенд сборки не считаем).
+
+    Пропуск считаем по ИМЕНАМ КАТАЛОГОВ, а не по подстроке пути: подстрока
+    «install» из SKIP_PARTS иначе выкидывает и сам `installer\\kara.iss` —
+    проверка становилась пустой и молча зелёной.
+    """
+    skip_dirs = {".venv", ".build-voice", ".godot", "stage", "dist", "install"}
+    result = []
+    for path in ROOT.rglob("*.iss"):
+        if set(path.relative_to(ROOT).parts[:-1]) & skip_dirs:
+            continue
+        result.append(path)
+    return sorted(result)
+
+
 class ScriptEncodingTests(unittest.TestCase):
     def test_scripts_are_utf8_with_bom_and_crlf(self):
         """Все .ps1 — UTF-8 с BOM и CRLF.
@@ -79,6 +95,27 @@ class ScriptEncodingTests(unittest.TestCase):
             if done.returncode != 0 or (done.stdout or "").strip():
                 failures.append("%s: %s" % (path.name, (done.stdout or done.stderr).strip()[:120]))
         self.assertEqual(failures, [], "скрипты не разбираются в PowerShell 5.1: %s" % failures)
+
+
+class InstallerEncodingTests(unittest.TestCase):
+    def test_installer_is_utf8_with_bom(self):
+        r"""Сценарий Inno Setup — UTF-8 с BOM, иначе кириллица едет.
+
+        Inno Setup 6 читает файл как UTF-8 только при наличии BOM; без него
+        берётся системная ANSI-кодировка, и кириллица в подписях мастера и в
+        сообщениях [Code] превращается в мусор. Ошибка тихая: сценарий
+        компилируется и установка идёт, а человек видит кракозябры. Проверка
+        появилась 23.11.2026, когда правка установщика срезала BOM.
+        """
+        broken = [
+            path.name for path in project_iss()
+            if not path.read_bytes().startswith(b"\xef\xbb\xbf")
+        ]
+        self.assertEqual(broken, [], "сценарии установщика без BOM: %s" % broken)
+
+    def test_installer_exists_at_all(self):
+        """Проверка выше бессмысленна, если сценарий переименовали."""
+        self.assertTrue(project_iss(), "не нашла ни одного .iss в поставке")
 
 
 if __name__ == "__main__":

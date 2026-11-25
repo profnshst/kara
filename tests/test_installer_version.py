@@ -35,8 +35,10 @@ class InstallerVersionTests(unittest.TestCase):
             "CompareVersions(Installed, '{#MyAppVersion}') >= 0", ISS,
             "нет сравнения версий перед установкой",
         )
-        pos = ISS.index("не новее")
-        tail = ISS[pos:pos + 300]
+        # Якорь — сам диалог мастера: фраза «не новее» есть и в
+        # строке журнала для тихого режима, а она идёт раньше по файлу.
+        pos = ISS.index("MsgBox(")
+        tail = ISS[pos:pos + 360]
         self.assertIn("Result := False", tail, "отказ без остановки установки")
         self.assertIn("mbCriticalError", tail, "отказ без внятного сообщения")
         self.assertIn("Параметры → Приложения", tail)
@@ -224,6 +226,26 @@ class ModelChoiceTests(unittest.TestCase):
         self.assertIn("if not LoadStringsFromFile(Path, Lines) then", ISS)
         self.assertRegex(ISS, r"if Result then\s+SaveStringsToUTF8File\(Path, Lines, False\);")
         self.assertIn("if FileExists(Path) then", ISS)
+
+    def test_silent_refusal_does_not_wait_for_a_click(self):
+        """Тихий режим не должен ждать клика в невидимом окне.
+
+        Живой случай 25.11.2026: установщик, запущенный с /VERYSILENT на ту же
+        версию, показал диалог «она не новее» — тихим режимом такое окно не
+        подавляется, и установка висела, пока процесс не снимут руками. Теперь
+        в тихом режиме пишем строку в журнал и выходим сразу.
+        """
+        setup = ISS.split("function InitializeSetup()", 1)[1].split(
+            "function KeyHelperScript", 1
+        )[0]
+        self.assertIn("if WizardSilent() then", setup, "тихий режим не различается")
+        self.assertIn("Log(", setup, "в журнал ничего не пишется")
+        self.assertLess(
+            setup.index("if WizardSilent() then"),
+            setup.index("MsgBox("),
+            "окно показывается раньше проверки тихого режима",
+        )
+        self.assertIn("Result := False;", setup, "отказ не возвращается наверх")
 
 
 if __name__ == "__main__":

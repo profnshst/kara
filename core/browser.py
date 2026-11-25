@@ -165,6 +165,13 @@ LIST_MAX_ITEMS = 200
 WAIT_DEFAULT_TIMEOUT = 10.0
 WAIT_MAX_TIMEOUT = 30.0
 WAIT_POLL_STEP = 0.25
+# --- проверка результата действия -------------------------------------------
+#: Поручение владельца 25.11.2026: после действия Кара должна проверить, что оно
+#: сработало, а не отчитаться «нажала» без проверки. Клик, ввод и отправка
+#: сравнивают состояние страницы до и после; если ничего не изменилось, об этом
+#: честно сообщается, а не выдаётся успех.
+VERIFY_TIMEOUT = 1.0
+VERIFY_POLL_STEP = 0.1
 # --- перехват ответов сервера (action=json) ---------------------------------
 # Зачем: там, где список рисует скрипт (бесконечная прокрутка, подгрузка при
 # скролле), в DOM позиций НЕТ вовсе — взять их можно только из ответа сервера.
@@ -215,6 +222,42 @@ _JS_HTML = "(document.documentElement && document.documentElement.outerHTML) || 
 _JS_READY = "document.readyState"
 _JS_TITLE = "document.title"
 _JS_LOCATION = "location.href"
+
+#: Состояние страницы для проверки, что действие сработало: адрес, заголовок и
+#: начало видимого текста. Одна поездка в браузер — дешевле, чем три отдельных.
+_JS_PAGE_STATE = (
+    "(() => JSON.stringify({"
+    "u: location.href,"
+    "t: document.title,"
+    "x: ((document.body && document.body.innerText) || '').slice(0, 200)"
+    "}))()"
+)
+#: Значение поля ввода по селектору: по нему видно, что ввод действительно прошёл.
+#: Селектор подставляется ЧЕРЕЗ json.dumps (корректный строковый литерал JS),
+#: поэтому кавычки в селекторе не ломают выражение.
+_JS_FIELD_VALUE = (
+    "(() => {"
+    " const el = document.querySelector(__SELECTOR__);"
+    " if (!el) { return 'null'; }"
+    " const v = el.value !== undefined ? el.value : (el.innerText || '');"
+    " return JSON.stringify(String(v));"
+    "})()"
+)
+#: Поиск элемента по ТЕКСТУ для клика: возвращает точку в координатах страницы.
+#: Текст подставляется через json.dumps — кавычки в подписи кнопки безопасны.
+_JS_CLICK_TEXT = (
+    "(function(){var want=__TEXT__.toLowerCase();"
+    "var nodes=[].slice.call(document.querySelectorAll("
+    "'a,button,[role=button],input[type=submit],summary'));"
+    "for(var i=0;i<nodes.length;i++){var el=nodes[i];"
+    "var t=((el.innerText||el.value||'')+'').trim().toLowerCase();"
+    "if(t.indexOf(want)<0)continue;el.scrollIntoView({block:'center'});"
+    "var r=el.getBoundingClientRect();"
+    "if(r.width<2||r.height<2)continue;"
+    "return JSON.stringify({x:Math.round(r.left+r.width/2),"
+    "y:Math.round(r.top+r.height/2),t:t.slice(0,60)});}"
+    "return '';})()"
+)
 
 #: Список со страницы как данные. Селектор и лимит подставляются ЧЕРЕЗ
 #: json.dumps (это корректный строковый литерал JS) — модель не может «вылезти»
@@ -1150,7 +1193,12 @@ class Browser:
     # --- страницы ----------------------------------------------------------
 
     def open(self, url: str) -> dict:
-        """Открывает адрес в нашей вкладке (создаёт её при первом вызове)."""
+        """Открывает адрес в нашей вкладке (создаёт её при первом вызове).
+
+        Возвращает настоящий адрес и заголовок ПОСЛЕ перехода (а не тот, что
+        просили): так видно, что страница действительно открылась. ``blank``
+        говорит, осталась ли вкладка пустой — это признак неудачной загрузки.
+        """
         target = _validate_url(url)
         session = self._ensure_session()
         _log.debug("Открываю адрес (%s)", log.content(target))
@@ -1161,7 +1209,11 @@ class Browser:
             title = self._eval_string(_JS_TITLE, session)
         except BrowserError:
             current, title = target, ""
-        return {"url": current or target, "title": title}
+        return {
+            "url": current or target,
+            "title": title,
+            "blank": _blank_page(current or target),
+        }
 
     def text(self, max_chars: int = 9000) -> str:
         """Текст страницы для ответа инструмента — выжимка, а не полотно.
@@ -1337,7 +1389,10 @@ class Browser:
             except BrowserError:
                 continue
             tried.append(selector)
-            result = self.type_text(selector, query, submit=submit)
+            # Проверку ввода здесь НЕ дублируем: у поиска своя, более строгая
+            # проверка (_page_changed + кнопка «Найти»), а лишнее ожидание
+            # только удлинило бы ход.
+            result = self.type_text(selector, query, submit=submit, verify=False)
             if not result.get("ok"):
                 continue
             if not submit:
@@ -1355,7 +1410,7 @@ class Browser:
             # Кнопка «Найти» рядом: жмём её и снова проверяем.
             for label in ("Найти", "Искать", "Search", "Поиск"):
                 try:
-                    pressed = self.click_text(label)
+                    pressed = self.click_text(label, verify=False)
                 except BrowserError:
                     continue
                 if pressed.get("ok") and self._page_changed(session, before):
@@ -1422,6 +1477,78 @@ class Browser:
                 return True
         return False
 
+    # --- проверка результата действия ---------------------------------------
+
+    def _page_state(self, session_id: str):
+        """Отпечаток страницы: адрес, заголовок, начало текста.
+
+        ``None`` — прочитать не удалось. Тогда проверка честно говорит «не
+        знаю», а не выдумывает «сработало».
+        """
+        try:
+            raw = self._eval_string(_JS_PAGE_STATE, session_id)
+            data = json.loads(raw)
+        except (BrowserError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        return (data.get("u"), data.get("t"), data.get("x"))
+
+    def _action_state(self, session_id: str):
+        """Отпечаток, по которому видно, что действие сработало.
+
+        Кроме страницы учитывается число вкладок: ссылка с target=_blank
+        открывает новую вкладку, а текущая страница при этом не меняется.
+        """
+        state = self._page_state(session_id)
+        if state is None:
+            return None
+        try:
+            tabs = len(self._pages())
+        except BrowserError:
+            tabs = None
+        return (state, tabs)
+
+    def _wait_change(self, session_id: str, before):
+        """Ждёт отклика. True — изменилось, False — нет, None — сравнивать не с чем."""
+        if before is None:
+            return None
+        deadline = time.monotonic() + VERIFY_TIMEOUT
+        while True:
+            time.sleep(VERIFY_POLL_STEP)
+            now = self._action_state(session_id)
+            if now is not None and now != before:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+
+    def _field_value(self, selector: str, session_id: str):
+        """Значение поля ввода или None, если прочитать не удалось."""
+        expression = _JS_FIELD_VALUE.replace(
+            "__SELECTOR__", json.dumps(str(selector or ""), ensure_ascii=False)
+        )
+        try:
+            raw = self._eval_string(expression, session_id)
+            value = json.loads(raw)
+        except (BrowserError, ValueError):
+            return None
+        if value is None:
+            return None
+        return str(value)
+
+    def _wait_field_change(self, selector: str, session_id: str, before):
+        """Ждёт, пока значение поля изменится. True/False/None."""
+        if before is None:
+            return None
+        deadline = time.monotonic() + VERIFY_TIMEOUT
+        while True:
+            time.sleep(VERIFY_POLL_STEP)
+            now = self._field_value(selector, session_id)
+            if now is not None and now != before:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+
     def _page_hint(self, session: str) -> str:
         """Заголовок страницы для понятных сообщений об ошибке."""
         try:
@@ -1436,73 +1563,97 @@ class Browser:
         except BrowserError:
             return "адрес неизвестен"
 
-    def click_text(self, text: str) -> dict:
+    def click_text(self, text: str, verify: bool = True) -> dict:
         """Нажимает ссылку или кнопку по её ТЕКСТУ (CSS-селектор не нужен).
 
         Нужно для живых сайтов: модель не знает разметку, но видит слово «Заказы».
         Ищем видимый элемент с таким текстом и жмём по его центру настоящим
         событием мыши (не el.click(): часть сайтов слушает только реальные клики).
+
+        С 1.12.41 проверяет результат: сравнивает состояние страницы до и после
+        и возвращает ``changed`` (True/False/None). False значит «нажали, но
+        ничего не изменилось» — об этом честно сообщается, а не выдаётся успех.
         """
         session = self._ensure_session()
+        before = self._action_state(session) if verify else None
         literal = json.dumps(text, ensure_ascii=False)
-        expression = (
-            "(function(){var want=%s.toLowerCase();"
-            "var nodes=[].slice.call(document.querySelectorAll("
-            "'a,button,[role=button],input[type=submit],summary'));"
-            "for(var i=0;i<nodes.length;i++){var el=nodes[i];"
-            "var t=((el.innerText||el.value||'')+'').trim().toLowerCase();"
-            "if(t.indexOf(want)<0)continue;el.scrollIntoView({block:'center'});"
-            "var r=el.getBoundingClientRect();"
-            "if(r.width<2||r.height<2)continue;"
-            "return JSON.stringify({x:Math.round(r.left+r.width/2),"
-            "y:Math.round(r.top+r.height/2),t:t.slice(0,60)});}"
-            "return '';})()" % literal
-        )
+        expression = _JS_CLICK_TEXT.replace("__TEXT__", literal)
         raw = self._eval_string(expression, session)
         if not raw:
-            return {"ok": False, "reason": "не нашла на странице «%s»" % text}
+            return {"ok": False, "reason": "не нашла на странице «%s»" % text, "changed": None}
         try:
             point = json.loads(raw)
         except ValueError:
-            return {"ok": False, "reason": "не поняла, куда нажимать"}
+            return {"ok": False, "reason": "не поняла, куда нажимать", "changed": None}
         self._dispatch_click(int(point.get("x", 0)), int(point.get("y", 0)), session)
-        return {"ok": True, "reason": "нажала «%s»" % (point.get("t") or text)}
+        changed = self._wait_change(session, before) if verify else None
+        return {
+            "ok": True,
+            "reason": "нажала «%s»" % (point.get("t") or text),
+            "changed": changed,
+            "where": "страница",
+        }
 
-    def click(self, selector: str) -> dict:
-        """Клик по CSS-селектору через DOM + Input.dispatchMouseEvent."""
-        try:
-            session = self._ensure_session()
-            node = self._find_node(selector, session)
-            if node is None:
-                return {"ok": False, "reason": "Селектор не найден: %s" % selector}
-            self._scroll_into_view(node, session)
-            point = _quad_center(self._content_quads(node, session))
-            if point is None:
-                return {"ok": False, "reason": "Элемент не виден: %s" % selector}
-            self._dispatch_click(point[0], point[1], session)
-            return {"ok": True, "reason": "Клик выполнен"}
-        except BrowserError as e:
-            _log.debug("Клик не удался (%s): %s", log.content(selector), _short(e))
-            return {"ok": False, "reason": str(e)}
+    def click(self, selector: str, verify: bool = True) -> dict:
+        """Клик по CSS-селектору через DOM + Input.dispatchMouseEvent.
 
-    def type_text(self, selector: str, text: str, submit: bool = False) -> dict:
-        """Вводит текст в поле (Input.insertText), при submit — Enter.
-
-        Сам текст нигде не логируется: в нём может быть пароль.
+        С 1.12.41 проверяет результат: состояние страницы до и после, плюс число
+        вкладок (ссылка с target=_blank открывает новую, а текущая не меняется).
         """
         try:
             session = self._ensure_session()
+            before = self._action_state(session) if verify else None
             node = self._find_node(selector, session)
             if node is None:
-                return {"ok": False, "reason": "Селектор не найден: %s" % selector}
+                return {"ok": False, "reason": "Селектор не найден: %s" % selector, "changed": None}
+            self._scroll_into_view(node, session)
+            point = _quad_center(self._content_quads(node, session))
+            if point is None:
+                return {"ok": False, "reason": "Элемент не виден: %s" % selector, "changed": None}
+            self._dispatch_click(point[0], point[1], session)
+            changed = self._wait_change(session, before) if verify else None
+            return {
+                "ok": True,
+                "reason": "Клик выполнен",
+                "changed": changed,
+                "where": "страница",
+            }
+        except BrowserError as e:
+            _log.debug("Клик не удался (%s): %s", log.content(selector), _short(e))
+            return {"ok": False, "reason": str(e), "changed": None}
+
+    def type_text(
+        self, selector: str, text: str, submit: bool = False, verify: bool = True
+    ) -> dict:
+        """Вводит текст в поле (Input.insertText), при submit — Enter.
+
+        Сам текст нигде не логируется: в нём может быть пароль.
+        С 1.12.41 проверяет результат: без submit — изменилось ли значение поля,
+        с submit — изменилась ли страница.
+        """
+        try:
+            session = self._ensure_session()
+            # Без submit проверяем значение поля, с submit — страницу: снимаем
+            # только тот отпечаток, который потом сравним.
+            field_before = (
+                self._field_value(selector, session) if verify and not submit else None
+            )
+            page_before = self._action_state(session) if verify and submit else None
+            node = self._find_node(selector, session)
+            if node is None:
+                return {"ok": False, "reason": "Селектор не найден: %s" % selector, "changed": None}
             self._scroll_into_view(node, session)
             if not self._focus(node, session):
                 point = _quad_center(self._content_quads(node, session))
                 if point is None:
-                    return {"ok": False, "reason": "Поле не видно: %s" % selector}
+                    return {"ok": False, "reason": "Поле не видно: %s" % selector, "changed": None}
                 self._dispatch_click(point[0], point[1], session)
                 if not self._focus(node, session):
-                    return {"ok": False, "reason": "Поле не принимает фокус: %s" % selector}
+                    return {
+                        "ok": False,
+                        "reason": "Поле не принимает фокус: %s" % selector,
+                        "changed": None,
+                    }
             self._call("Input.insertText", {"text": text}, session_id=session)
             if submit:
                 for event_type in ("keyDown", "keyUp"):
@@ -1517,13 +1668,22 @@ class Browser:
                         },
                         session_id=session,
                     )
+                changed = self._wait_change(session, page_before) if verify else None
+                where = "страница"
+            else:
+                changed = (
+                    self._wait_field_change(selector, session, field_before) if verify else None
+                )
+                where = "поле"
             return {
                 "ok": True,
                 "reason": "Текст введён и отправлен" if submit else "Текст введён",
+                "changed": changed,
+                "where": where,
             }
         except BrowserError as e:
             _log.debug("Ввод не удался (%s): %s", log.content(selector), _short(e))
-            return {"ok": False, "reason": str(e)}
+            return {"ok": False, "reason": str(e), "changed": None}
 
     def screenshot(self) -> bytes:
         """PNG нашей вкладки (для зрения Кары)."""

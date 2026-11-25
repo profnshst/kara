@@ -54,7 +54,23 @@ ALLOWED_EXPRESSIONS = (
     browser._JS_READY,
     browser._JS_TITLE,
     browser._JS_LOCATION,
+    browser._JS_PAGE_STATE,
 )
+
+
+def _allowed_expression(expression):
+    """Внутреннее ли выражение: константа или шаблон с подставленным аргументом.
+
+    Шаблоны _JS_FIELD_VALUE и _JS_CLICK_TEXT подставляются с данными, поэтому
+    точного равенства константе нет — сверяем начало и конец (аргумент внутри).
+    """
+    if expression in ALLOWED_EXPRESSIONS:
+        return True
+    prefix, suffix = browser._JS_FIELD_VALUE.split("__SELECTOR__")
+    if expression.startswith(prefix) and expression.endswith(suffix):
+        return True
+    prefix, suffix = browser._JS_CLICK_TEXT.split("__TEXT__")
+    return expression.startswith(prefix) and expression.endswith(suffix)
 
 
 def free_port() -> int:
@@ -77,6 +93,16 @@ class FakeCDP:
         self.browser_closed = threading.Event()
         self.html_value = FAKE_HTML
         self.unknown_expressions = []
+        #: Состояние страницы и значение поля — их читает проверка результата
+        #: действия (core/browser.py: _page_state/_field_value).
+        self.page_state = [FAKE_URL, FAKE_TITLE, FAKE_TEXT]
+        self.field_value = ""
+        #: Куда «найдётся» элемент при клике по тексту и признак «не нашла».
+        self.click_text_point = {"x": 30, "y": 20, "t": "заказы"}
+        self.click_text_missing = False
+        #: Хук: что делает страница в ответ на действие (клик, ввод). None —
+        #: страница не реагирует, и проверка обязана честно сказать «не изменилась».
+        self.on_action = None
         self._targets = {}
         self._counter = 0
         self._session_counter = 0
@@ -213,11 +239,17 @@ class FakeCDP:
             "Runtime.enable",
             "DOM.scrollIntoViewIfNeeded",
             "DOM.focus",
+            "Page.setDocumentContent",
+        ):
+            return {}
+        if method in (
             "Input.insertText",
             "Input.dispatchKeyEvent",
             "Input.dispatchMouseEvent",
-            "Page.setDocumentContent",
         ):
+            # Действие доходит до страницы: у проверок есть шанс заметить отклик.
+            if self.on_action is not None:
+                self.on_action()
             return {}
         if method == "Page.navigate":
             with self._lock:
@@ -254,9 +286,25 @@ class FakeCDP:
             return FAKE_TITLE
         if expression == browser._JS_LOCATION:
             return FAKE_URL
+        if expression == browser._JS_PAGE_STATE:
+            return json.dumps(
+                {
+                    "u": self.page_state[0],
+                    "t": self.page_state[1],
+                    "x": self.page_state[2],
+                },
+                ensure_ascii=False,
+            )
+        prefix, suffix = browser._JS_CLICK_TEXT.split("__TEXT__")
+        if expression.startswith(prefix) and expression.endswith(suffix):
+            if self.click_text_missing:
+                return ""
+            return json.dumps(self.click_text_point, ensure_ascii=False)
+        if _allowed_expression(expression):
+            # Шаблон значения поля: селектор уже подставлен вызывающим.
+            return json.dumps(self.field_value, ensure_ascii=False)
         self.unknown_expressions.append(expression)
         return ""
-
     # --- удобства для проверок ---------------------------------------------
 
     def methods(self):
@@ -603,6 +651,92 @@ class PageActionTests(BrowserTestBase, unittest.TestCase):
         self.assertEqual(tabs[0]["url"], FAKE_URL)
 
 
+class ActionVerificationTests(BrowserTestBase, unittest.TestCase):
+    """Проверка результата действия: Кара не выдаёт «нажала» за успех.
+
+    Поручение владельца 25.11.2026. Действие возвращает changed: True — отклик
+    есть, False — отклика нет, None — проверить не удалось.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def _change_page(self):
+        self.fake.page_state = [FAKE_URL, "Выдача", "результаты поиска"]
+
+    def test_click_reports_change_when_page_reacts(self):
+        self.fake.on_action = self._change_page
+        result = self.browser.click("#send")
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["changed"], True)
+        self.assertEqual(result["where"], "страница")
+
+    def test_click_reports_no_change_when_page_stays(self):
+        result = self.browser.click("#send")
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["changed"], False)
+
+    def test_click_reports_unknown_when_state_unreadable(self):
+        # Страница не отдаёт отпечаток — честное «не знаю», а не «сработало».
+        self.browser._page_state = lambda session_id: None
+        result = self.browser.click("#send")
+        self.assertTrue(result["ok"], result)
+        self.assertIsNone(result["changed"])
+
+    def test_click_verification_can_be_skipped(self):
+        result = self.browser.click("#send", verify=False)
+        self.assertTrue(result["ok"], result)
+        self.assertIsNone(result["changed"])
+        for params, _session in self.fake.calls_of("Runtime.evaluate"):
+            self.assertNotEqual(
+                params["expression"], browser._JS_PAGE_STATE, "отпечаток снят зря"
+            )
+
+    def test_click_text_reports_change(self):
+        self.fake.on_action = self._change_page
+        result = self.browser.click_text("Заказы")
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["changed"], True)
+
+    def test_click_text_reports_missing_text(self):
+        self.fake.click_text_missing = True
+        result = self.browser.click_text("Заказы")
+        self.assertFalse(result["ok"], result)
+        self.assertIsNone(result["changed"])
+
+    def test_type_text_reports_field_change(self):
+        self.fake.on_action = lambda: setattr(self.fake, "field_value", "привет")
+        result = self.browser.type_text("#field", "привет")
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["changed"], True)
+        self.assertEqual(result["where"], "поле")
+
+    def test_type_text_reports_field_unchanged(self):
+        result = self.browser.type_text("#field", "привет")
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["changed"], False)
+        self.assertEqual(result["where"], "поле")
+
+    def test_type_text_submit_reports_page_change(self):
+        self.fake.on_action = self._change_page
+        result = self.browser.type_text("#field", "привет", submit=True)
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["changed"], True)
+        self.assertEqual(result["where"], "страница")
+
+    def test_type_text_submit_reports_no_page_change(self):
+        result = self.browser.type_text("#field", "привет", submit=True)
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["changed"], False)
+        self.assertEqual(result["where"], "страница")
+
+    def test_open_reports_loaded_page(self):
+        info = self.browser.open(FAKE_URL)
+        self.assertFalse(info["blank"], info)
+        self.assertEqual(info["title"], FAKE_TITLE)
+
+
 class TimeoutAndErrorTests(BrowserTestBase, unittest.TestCase):
     def test_hanging_cdp_raises_browser_error_instead_of_hanging(self):
         self.browser.timeout = 0.5
@@ -691,7 +825,10 @@ class SecurityTests(BrowserTestBase, unittest.TestCase):
         self.browser.print_to_pdf("<p>печать</p>", str(self.tmp / "doc.pdf"))
         self.assertEqual(self.fake.unknown_expressions, [], "утекло постороннее выражение")
         for params, _session in self.fake.calls_of("Runtime.evaluate"):
-            self.assertIn(params["expression"], ALLOWED_EXPRESSIONS)
+            self.assertTrue(
+                _allowed_expression(params["expression"]),
+                "в Runtime.evaluate ушло выражение: %s" % params["expression"],
+            )
 
     def test_page_content_and_typed_text_are_not_logged(self):
         with mock.patch.object(browser.log, "VERBOSE", False):

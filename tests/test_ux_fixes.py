@@ -655,12 +655,39 @@ class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     class FakeBrowser:
         def __init__(self):
             self.calls = []
+            #: Что вернёт проверка результата: True/False/None (см. _describe_action_change).
+            self.changed = None
+            self.blank = False
 
-        def click_text(self, label):
+        def open(self, url):
+            self.calls.append(("open", url))
+            return {"url": url, "title": "Страница", "blank": self.blank}
+
+        def click(self, selector, verify=True):
+            self.calls.append(("click", selector))
+            if selector == "#missing":
+                return {"ok": False, "reason": "Селектор не найден"}
+            return {"ok": True, "reason": "Клик выполнен", "changed": self.changed, "where": "страница"}
+
+        def type_text(self, selector, text, submit=False, verify=True):
+            self.calls.append(("type", selector, text, submit))
+            return {
+                "ok": True,
+                "reason": "Текст введён",
+                "changed": self.changed,
+                "where": "страница" if submit else "поле",
+            }
+
+        def click_text(self, label, verify=True):
             self.calls.append(("click_text", label))
             if label == "нет такого":
                 return {"ok": False, "reason": "не нашла на странице «нет такого»"}
-            return {"ok": True, "reason": "нажала «%s»" % label}
+            return {
+                "ok": True,
+                "reason": "нажала «%s»" % label,
+                "changed": self.changed,
+                "where": "страница",
+            }
 
         def search(self, query, submit=True, url=""):
             self.calls.append(("search", query, submit, url))
@@ -683,6 +710,61 @@ class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kara = self.make_kara(self.FakeBrowser())
         result = kara.run_tool("browser", {"action": "click_text", "text": "нет такого"})
         self.assertIn("Не получилось нажать", result)
+
+    def test_click_reports_verified_change(self):
+        fake = self.FakeBrowser()
+        fake.changed = True
+        kara = self.make_kara(fake)
+        result = kara.run_tool("browser", {"action": "click", "selector": "#send"})
+        self.assertIn("страница изменилась", result)
+
+    def test_click_reports_no_change_honestly(self):
+        """Поручение владельца 25.11.2026: «нажала» без проверки — больше не успех."""
+        fake = self.FakeBrowser()
+        fake.changed = False
+        kara = self.make_kara(fake)
+        result = kara.run_tool("browser", {"action": "click", "selector": "#send"})
+        self.assertIn("не сработало", result)
+        self.assertIn("look_screen", result)
+
+    def test_click_reports_unknown_verification(self):
+        fake = self.FakeBrowser()
+        fake.changed = None
+        kara = self.make_kara(fake)
+        result = kara.run_tool("browser", {"action": "click", "selector": "#send"})
+        self.assertIn("Проверить, сработало ли, не удалось", result)
+
+    def test_type_reports_field_change(self):
+        fake = self.FakeBrowser()
+        fake.changed = True
+        kara = self.make_kara(fake)
+        result = kara.run_tool(
+            "browser", {"action": "type", "selector": "#q", "text": "привет"}
+        )
+        self.assertIn("поле изменилось", result)
+
+    def test_type_reports_field_unchanged(self):
+        fake = self.FakeBrowser()
+        fake.changed = False
+        kara = self.make_kara(fake)
+        result = kara.run_tool(
+            "browser", {"action": "type", "selector": "#q", "text": "привет"}
+        )
+        self.assertIn("поле не изменилось", result)
+
+    def test_open_reports_blank_page(self):
+        fake = self.FakeBrowser()
+        fake.blank = True
+        kara = self.make_kara(fake)
+        result = kara.run_tool("browser", {"action": "open", "url": "https://example.com"})
+        self.assertIn("осталась пустой", result)
+
+    def test_open_reports_loaded_page(self):
+        fake = self.FakeBrowser()
+        kara = self.make_kara(fake)
+        result = kara.run_tool("browser", {"action": "open", "url": "https://example.com"})
+        self.assertIn("Открыла", result)
+        self.assertNotIn("пустой", result)
 
     def test_click_text_without_label(self):
         kara = self.make_kara(self.FakeBrowser())
@@ -713,7 +795,7 @@ class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         def fake_find(selector, session):
             return object() if selector in ("input#text", "textarea#text") else None
 
-        def fake_type(selector, text, submit=False):
+        def fake_type(selector, text, submit=False, verify=True):
             typed.append(selector)
             return {"ok": True, "reason": "ок"}
 
@@ -748,7 +830,7 @@ class BrowserActionTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
         typed = {}
 
-        def fake_type(selector, text, submit=False):
+        def fake_type(selector, text, submit=False, verify=True):
             typed.update(selector=selector, text=text, submit=submit)
             return {"ok": True, "reason": "ок"}
 
@@ -939,7 +1021,7 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         ), mock.patch.object(b, "_eval_string", lambda expr, session: "https://ya.ru/"), mock.patch.object(
             b, "_page_changed", lambda session, before: True
         ), mock.patch.object(b, "_find_node", lambda sel, s: object()), mock.patch.object(
-            b, "type_text", lambda sel, text, submit=False: {"ok": True, "reason": "ок"}
+            b, "type_text", lambda sel, text, submit=False, verify=True: {"ok": True, "reason": "ок"}
         ):
             result = b.search("погода Тверь", url="https://ya.ru")
         self.assertTrue(result["ok"])
@@ -1051,7 +1133,7 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         ), mock.patch.object(
             b, "_page_changed", lambda session, before: True
         ), mock.patch.object(b, "_find_node", lambda sel, s: object()), mock.patch.object(
-            b, "type_text", lambda sel, text, submit=False: {"ok": True, "reason": "ок"}
+            b, "type_text", lambda sel, text, submit=False, verify=True: {"ok": True, "reason": "ок"}
         ):
             result = b.search("погода")
         self.assertTrue(result["ok"], result)

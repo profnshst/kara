@@ -223,6 +223,27 @@ def _human_size(size: int) -> str:
     return "%d байт" % size
 
 
+def _describe_action_change(label: str, result: dict) -> str:
+    """Честный отчёт о действии браузера с проверкой результата.
+
+    Поручение владельца 25.11.2026: после действия Кара должна проверять, что
+    оно сработало, а не отчитываться «нажала» без проверки. ``changed`` приходит
+    из core/browser.py: True — отклик есть, False — отклика нет, None — проверить
+    не удалось. False НЕ выдаём за успех: так и говорим, что похоже на промах.
+    """
+    changed = result.get("changed")
+    where = str(result.get("where") or "страница")
+    verb = "изменилось" if where == "поле" else "изменилась"
+    if changed is True:
+        return "%s — %s %s." % (label, where, verb)
+    if changed is False:
+        return (
+            "%s, но %s не %s — похоже, действие не сработало. "
+            "Проверь снимком look_screen или другим селектором." % (label, where, verb)
+        )
+    return "%s. Проверить, сработало ли, не удалось." % label
+
+
 def _drop_duplicate_title(content: str, title: str) -> str:
     """Убирает из тела документа первую строку-заголовок, повторяющую title.
 
@@ -4353,6 +4374,11 @@ class Kara:
                 "url": str(info.get("url") or url),
                 "title": str(info.get("title") or ""),
             }
+            if info.get("blank"):
+                return (
+                    "Открыла адрес, но страница осталась пустой (%s) — похоже, "
+                    "не загрузилась. Скажи человеку правду." % (info.get("url") or url)
+                )
             return "Открыла: %s (%s)" % (info.get("title") or url, info.get("url") or url)
         if action == "text":
             text = browser.text(BROWSER_TEXT_CHARS)
@@ -4373,7 +4399,7 @@ class Kara:
             result = browser.click(selector)
             if not result.get("ok"):
                 return "Не нашла элемент «%s»: %s" % (selector, result.get("reason") or "не найдено")
-            return "Нажала «%s»." % selector
+            return _describe_action_change("Нажала на «%s»" % selector, result)
         if action in ("click_text", "press"):
             # Нажать по ТЕКСТУ: селектор знать не надо — удобно для живых сайтов
             # («Заказы», «Войти», «Купить»). Кара сама просила такую возможность.
@@ -4383,7 +4409,7 @@ class Kara:
             result = browser.click_text(label)
             if not result.get("ok"):
                 return "Не получилось нажать «%s»: %s" % (label, result.get("reason") or "не нашла")
-            return "Нажала: %s" % result.get("reason")
+            return _describe_action_change("Нажала на «%s»" % label, result)
         if action == "search":
             query = str(args.get("query") or args.get("text") or "").strip()
             if not query:
@@ -4449,7 +4475,8 @@ class Kara:
             result = browser.type_text(selector, text, submit=submit)
             if not result.get("ok"):
                 return "Не нашла поле «%s»: %s" % (selector, result.get("reason") or "не найдено")
-            return "Заполнила «%s»%s." % (selector, " и отправила форму" if submit else "")
+            label = "Заполнила «%s»%s" % (selector, " и отправила форму" if submit else "")
+            return _describe_action_change(label, result)
         if action == "screenshot":
             png = browser.screenshot()
             path = paths.temp_file(prefix="kara_page_", suffix=".png")

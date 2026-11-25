@@ -1480,10 +1480,16 @@ class Browser:
     # --- проверка результата действия ---------------------------------------
 
     def _page_state(self, session_id: str):
-        """Отпечаток страницы: адрес, заголовок, начало текста.
+        """Отпечаток НАШЕЙ страницы: адрес, заголовок, начало текста.
 
         ``None`` — прочитать не удалось. Тогда проверка честно говорит «не
         знаю», а не выдумывает «сработало».
+
+        Список вкладок браузера в отпечаток НЕ входит: живая проверка 25.11.2026
+        на 1.12.41 показала, что он шумит сам по себе — Edge открывает свои
+        служебные страницы (`edge://sync-confirmation-dialog`, промо-редиректы
+        `go.microsoft.com`) через секунду после запуска, и «ничего не делающий»
+        клик выглядел как успех.
         """
         try:
             raw = self._eval_string(_JS_PAGE_STATE, session_id)
@@ -1494,21 +1500,6 @@ class Browser:
             return None
         return (data.get("u"), data.get("t"), data.get("x"))
 
-    def _action_state(self, session_id: str):
-        """Отпечаток, по которому видно, что действие сработало.
-
-        Кроме страницы учитывается число вкладок: ссылка с target=_blank
-        открывает новую вкладку, а текущая страница при этом не меняется.
-        """
-        state = self._page_state(session_id)
-        if state is None:
-            return None
-        try:
-            tabs = len(self._pages())
-        except BrowserError:
-            tabs = None
-        return (state, tabs)
-
     def _wait_change(self, session_id: str, before):
         """Ждёт отклика. True — изменилось, False — нет, None — сравнивать не с чем."""
         if before is None:
@@ -1516,7 +1507,7 @@ class Browser:
         deadline = time.monotonic() + VERIFY_TIMEOUT
         while True:
             time.sleep(VERIFY_POLL_STEP)
-            now = self._action_state(session_id)
+            now = self._page_state(session_id)
             if now is not None and now != before:
                 return True
             if time.monotonic() >= deadline:
@@ -1573,9 +1564,12 @@ class Browser:
         С 1.12.41 проверяет результат: сравнивает состояние страницы до и после
         и возвращает ``changed`` (True/False/None). False значит «нажали, но
         ничего не изменилось» — об этом честно сообщается, а не выдаётся успех.
+        Ссылка с target=_blank открывает ДРУГУЮ вкладку: наша страница при этом
+        не меняется, поэтому такой клик выглядит как «не изменилась» — так и
+        говорим, а посмотреть новую вкладку можно действием tabs или look_screen.
         """
         session = self._ensure_session()
-        before = self._action_state(session) if verify else None
+        before = self._page_state(session) if verify else None
         literal = json.dumps(text, ensure_ascii=False)
         expression = _JS_CLICK_TEXT.replace("__TEXT__", literal)
         raw = self._eval_string(expression, session)
@@ -1597,12 +1591,11 @@ class Browser:
     def click(self, selector: str, verify: bool = True) -> dict:
         """Клик по CSS-селектору через DOM + Input.dispatchMouseEvent.
 
-        С 1.12.41 проверяет результат: состояние страницы до и после, плюс число
-        вкладок (ссылка с target=_blank открывает новую, а текущая не меняется).
+        С 1.12.41 проверяет результат: состояние НАШЕЙ страницы до и после.
         """
         try:
             session = self._ensure_session()
-            before = self._action_state(session) if verify else None
+            before = self._page_state(session) if verify else None
             node = self._find_node(selector, session)
             if node is None:
                 return {"ok": False, "reason": "Селектор не найден: %s" % selector, "changed": None}
@@ -1638,7 +1631,7 @@ class Browser:
             field_before = (
                 self._field_value(selector, session) if verify and not submit else None
             )
-            page_before = self._action_state(session) if verify and submit else None
+            page_before = self._page_state(session) if verify and submit else None
             node = self._find_node(selector, session)
             if node is None:
                 return {"ok": False, "reason": "Селектор не найден: %s" % selector, "changed": None}

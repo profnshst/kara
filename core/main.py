@@ -238,8 +238,9 @@ def _describe_action_change(label: str, result: dict) -> str:
         return "%s — %s %s." % (label, where, verb)
     if changed is False:
         return (
-            "%s, но %s не %s — похоже, действие не сработало. "
-            "Проверь снимком look_screen или другим селектором." % (label, where, verb)
+            "%s, но %s не %s — похоже, действие не сработало (или открылась "
+            "другая вкладка). Посмотри снимком look_screen, вкладки — действием "
+            "tabs, и скажи человеку правду." % (label, where, verb)
         )
     return "%s. Проверить, сработало ли, не удалось." % label
 

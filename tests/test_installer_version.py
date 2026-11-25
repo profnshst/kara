@@ -183,6 +183,48 @@ class ModelChoiceTests(unittest.TestCase):
             'ZVENOAI_MODEL_FALLBACK", "anthropic/claude-haiku-5.5"', config
         )
 
+    def test_installer_refreshes_superseded_model(self):
+        """Установка поверх прежней копии обязана подтянуть модель к нынешней.
+
+        Живая жалоба владельца 25.11.2026: у розданных людям Кары «осталась
+        джипет Луна», хотя в его собственной модель уже DeepSeek. Причина: `.env`
+        существующей установки установщик не перезаписывает (там настройки
+        владельца), а сборки до 1.12.37 писали туда `openai/gpt-6-luna`.
+        Теперь установщик заменяет ТОЛЬКО это прежнее значение по умолчанию.
+        """
+        self.assertIn("function RefreshEnvModel", ISS, "починки модели нет")
+        self.assertIn("openai/gpt-6-luna", ISS, "прежняя модель не названа")
+        self.assertIn("RefreshEnvModel(Path)", ISS, "починка не вызывается")
+        self.assertRegex(
+            ISS,
+            r"Lines\[I\] := 'ZVENOAI_MODEL=%s'" % re.escape(self.EXPECTED),
+            "замена обязана называть нынешнюю модель — иначе копии разойдутся",
+        )
+
+    def test_refresh_touches_only_the_superseded_line(self):
+        """Свой выбор владельца починка не трогает: смотрим только строку модели.
+
+        Условие узкое с двух сторон: строка обязана НАЧИНАТЬСЯ с `ZVENOAI_MODEL=`
+        (значит, не закомментирована и не чужая) и содержать именно прежнее
+        значение по умолчанию. `anthropic/claude-haiku-5.5` остаётся на месте:
+        это осознанный выбор владельца, а не устаревший образец.
+        """
+        self.assertIn("Pos('ZVENOAI_MODEL=', Lines[I]) = 1", ISS)
+        self.assertIn("Pos('openai/gpt-6-luna', Lines[I]) > 0", ISS)
+        self.assertNotIn("Pos('anthropic/claude-haiku-5.5', Lines[I])", ISS)
+
+    def test_refresh_keeps_the_owner_settings(self):
+        """Файл настроек переписывается целиком — значит, читается как UTF-8.
+
+        `.env` лежит в UTF-8 с BOM (так его пишет SaveStringsToUTF8File), и в нём
+        кириллица в комментариях. Если читать его как ANSI, комментарии уедут
+        кракозябрами. Проверяем, что читаем файл штатным загрузчиком, а не
+        хитрым самодельным разбором, и что перезапись — только при изменении.
+        """
+        self.assertIn("if not LoadStringsFromFile(Path, Lines) then", ISS)
+        self.assertRegex(ISS, r"if Result then\s+SaveStringsToUTF8File\(Path, Lines, False\);")
+        self.assertIn("if FileExists(Path) then", ISS)
+
 
 if __name__ == "__main__":
     unittest.main()

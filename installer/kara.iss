@@ -412,6 +412,38 @@ begin
   Result[12] := 'ZVENOAI_MODEL_FALLBACK=anthropic/claude-haiku-5.5';
 end;
 
+{ Обновляет модель в .env СУЩЕСТВУЮЩЕЙ установки.
+
+  Настройки владельца установщик не перезаписывает (см. ApplyEnv ниже), и из-за
+  этого копия, поставленная сборкой до 1.12.37, навсегда оставалась на прежней
+  модели: владелец 25.11.2026 заметил, что у розданных людям Кары «осталась
+  джипет Луна», хотя в его собственной модель уже DeepSeek. Меняем ТОЛЬКО
+  известное прежнее значение по умолчанию — собственный выбор владельца
+  (например, anthropic/claude-haiku-5.5) не трогаем.
+  Читаем через LoadStringsFromFile: наш .env лежит в UTF-8 с BOM, Inno 6.7
+  распознаёт BOM — кириллица в комментариях не портится (проверено живьём
+  25.11.2026: 13 строк на входе, 13 на выходе, изменилась только строка модели). }
+function RefreshEnvModel(const Path: String): Boolean;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := False;
+  if not FileExists(Path) then
+    Exit;
+  if not LoadStringsFromFile(Path, Lines) then
+    Exit;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if (Pos('ZVENOAI_MODEL=', Lines[I]) = 1) and
+       (Pos('openai/gpt-6-luna', Lines[I]) > 0) then
+    begin
+      Lines[I] := 'ZVENOAI_MODEL=deepseek/deepseek-v4.1-flash';
+      Result := True;
+    end;
+  if Result then
+    SaveStringsToUTF8File(Path, Lines, False);
+end;
+
 procedure ApplyEnv();
 var
   Path: String;
@@ -419,7 +451,11 @@ var
 begin
   Path := ExpandConstant('{app}\.env');
   if FileExists(Path) then
-    Exit;  { не перезаписываем настройки существующей установки }
+  begin
+    if RefreshEnvModel(Path) then
+      Log('Модель в .env обновлена: openai/gpt-6-luna -> deepseek/deepseek-v4.1-flash');
+    Exit;  { остальные настройки существующей установки не трогаем }
+  end;
   Lines := BuildEnvLines();
   { SaveStringsToUTF8File, а не SaveStringsToFile: Inno пишет ANSI/cp1251,
     а python-dotenv читает UTF-8 — на кириллице в комментариях импорт ядра

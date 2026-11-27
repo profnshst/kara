@@ -46,6 +46,11 @@ Source: "update_stop.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 ; настройки голоса не должны слетать при обновлении, а 1,3 ГБ — качаться заново.
 Source: "stage\VoiceLocal\*"; DestDir: "{localappdata}\Kara\voice-local"; Excludes: "config.json,token.txt,*.pt"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
 Source: "stage\VoiceLocal\config.json"; DestDir: "{localappdata}\Kara\voice-local"; Flags: onlyifdoesntexist skipifsourcedoesntexist
+; Сжатие чекпойнта F5 (*.pt) оставлено общим (lzma2/max): файл уже сжат, выигрыш
+; от сжатия всего ~8%, зато сборка дороже на ~5 минут. Пробовали отключать сжатие
+; точечно (nocompression) — установщик вырос с 1401 до 1566 МБ, а размер важнее
+; скорости сборки: его отдают людям. Нужна быстрая сборка — верни в строку ниже
+; `nocompression solidbreak` (одна правка).
 Source: "stage\VoiceLocal\models\*.pt"; DestDir: "{localappdata}\Kara\voice-local\models"; Flags: recursesubdirs createallsubdirs onlyifdoesntexist skipifsourcedoesntexist
 
 [Icons]
@@ -69,6 +74,19 @@ Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.v
 ; Шелл выбираем в [Code]: pwsh 7, а если его нет — Windows PowerShell.
 Filename: "pwsh.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist; Check: HasPowerShellSeven
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait; Check: HasNoPowerShellSeven
+
+[InstallDelete]
+; Модель аватара раньше лежала и в {app} (90 МБ) — теперь она только внутри PCK
+; preview\Kara.exe. Файлы прежних установок установщик сам не убирает (он копирует
+; поверх, а [UninstallDelete] при обновлении не срабатывает), поэтому чистим явно:
+; иначе лишние 90 МБ остались бы на каждой уже установленной копии.
+Type: filesandordirs; Name: "{app}\assets\models"
+; Байткод компонента локального голоса. В __pycache__ после переименований и
+; удалённых модулей остаётся СТАРЫЙ код, и Python может подхватить именно его.
+; Каталоги с байткодом удалять безопасно — они создаются заново при запуске.
+; Ни config.json, ни token.txt, ни эталоны голоса (*.wav) здесь нет: это данные
+; владельца, они не должны исчезать при обновлении.
+Type: filesandordirs; Name: "{localappdata}\Kara\voice-local\__pycache__"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
@@ -256,20 +274,39 @@ procedure StoreKeyViaDpapi(const AKey: String);
 var
   ResultCode: Integer;
   TempFile: String;
+  KeyFile: String;
 begin
   if AKey = '' then
     Exit;
   if not FileExists(KeyHelperScript()) then
     Exit;
   TempFile := ExpandConstant('{tmp}\kara_key.txt');
+  KeyFile := ExpandConstant('{localappdata}\Kara\key.bin');
   SaveStringToFile(TempFile, AKey, False);
   Exec('icacls.exe',
     '"' + TempFile + '" /inheritance:r /grant:r "' + GetUserNameString() + ':(F)"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  ResultCode := -1;
   Exec(PythonExe(), '"' + KeyHelperScript() + '" "' + TempFile + '"',
     ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  if FileExists(TempFile) then
-    DeleteFile(TempFile);
+  { Раньше код возврата помощника не проверялся, а временный файл удалялся
+    всегда: при сбое DPAPI ключ исчезал МОЛЧА, мастер писал «готово», а Кара
+    потом не отвечала. Теперь проверяем и код, и появление key.bin, и при
+    неудаче честно говорим человеку, что делать. }
+  if (ResultCode = 0) and FileExists(KeyFile) then
+  begin
+    if FileExists(TempFile) then
+      DeleteFile(TempFile);
+    Log('Ключ сохранён в защищённое хранилище: ' + KeyFile);
+    Exit;
+  end;
+  Log('Ключ НЕ сохранён (код помощника ' + IntToStr(ResultCode) + '), файл: ' + KeyFile);
+  { Временный файл с ключом не удаляем: его прочитает сам человек по подсказке
+    ниже — временная папка установщика уходит вместе с установкой. }
+  MsgBox('Не удалось сохранить API-ключ в защищённое хранилище Windows.' + #13#10#13#10 +
+    'Кара установится, но отвечать не сможет. Введите ключ ��ручную: правый клик ' +
+    'по значку Кары возле часов → «API-ключ…».' + #13#10#13#10 +
+    'Файл с ключом лежит здесь: ' + TempFile, mbError, MB_OK);
 end;
 
 function ReadEnvKey(const EnvPath: String): String;
@@ -355,7 +392,27 @@ begin
 end;
 
 procedure ApplyAutostart();
+var
+  Forced: String;
 begin
+  { Тихая установка: галочка мастера снята по умолчанию, а маркера на новой
+    машине нет — автозапуск не включался вообще (тот же симптом 23.11.2026, но
+    для розданных копий). Разрешаем задать его явно ключом командной строки:
+      KaraSetup-1.12.44.exe /VERYSILENT /AUTOSTART=1 }
+  Forced := Lowercase(Trim(ExpandConstant('{param:AUTOSTART|}')));
+  if (Forced = '1') or (Forced = 'yes') or (Forced = 'true') or (Forced = 'on') then
+  begin
+    if RegWriteStringValue(HKEY_CURRENT_USER, RunKeyPath, '{#MyAppName}',
+      AutostartCommand()) then
+    begin
+      ForceDirectories(ExtractFileDir(AutostartMarkerPath()));
+      SaveStringToFile(AutostartMarkerPath(), '1', False);
+      Log('Автозапуск: включён по ключу /AUTOSTART=' + Forced);
+    end
+    else
+      Log('Автозапуск: запись Run по ключу /AUTOSTART не удалась');
+    Exit;
+  end;
   if not FileExists(AutostartMarkerPath()) then
     Exit;  { автозапуска не было — выключать нечего, задачу мастера не трогаем }
   if (not WizardSilent()) and AutostartTouched
@@ -371,6 +428,36 @@ begin
   RestoreAutostart();
 end;
 
+{ Служба локального голоса после обновления.
+
+  Файлы компонента лежат в данных владельца, а работающая служба держала их
+  открытыми и продолжала жить СТАРЫМ кодом до выхода из системы. Перед
+  копированием её гасит update_stop.ps1 и, если она была запущена, оставляет
+  метку voice.state — здесь поднимаем её снова, уже с новым кодом.
+  Метка удаляется в любом случае: мусор в данных не копим. }
+function RestartVoiceService(): Boolean;
+var
+  State: String;
+  Launcher: String;
+  ResultCode: Integer;
+begin
+  Result := False;
+  State := ExpandConstant('{localappdata}\Kara\voice.state');
+  if not FileExists(State) then
+    Exit;
+  Launcher := ExpandConstant('{localappdata}\Kara\voice-local\voice_launch.vbs');
+  if FileExists(Launcher) then
+  begin
+    Result := Exec('wscript.exe', '//B //Nologo "' + Launcher + '"', '',
+      SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log('Служба локального голоса: перезапуск после обновления, код ' +
+      IntToStr(ResultCode));
+  end
+  else
+    Log('Служба локального голоса: нет ' + Launcher + ' — перезапускать нечего');
+  DeleteFile(State);
+end;
+
 procedure InitializeWizard();
 var
   I: Integer;
@@ -381,7 +468,9 @@ begin
     'Вставьте ваш API-ключ с zveno.ai (формат sk-...). Ключ будет зашифрован ' +
     'средствами Windows и сохранён только в вашей учётной записи ' +
     '(%LOCALAPPDATA%\Kara\key.bin). Если ключ уже введён ранее, поле можно оставить пустым.');
-  KeyPage.Add('API-ключ ZvenoAI:', False);
+  { Второй параметр Add — это APassword: True скрывает ввод. Ключ не должен
+    светиться на экране (скриншоты, запись экрана, взгляд через плечо). }
+  KeyPage.Add('API-ключ ZvenoAI:', True);
 
   { Автозапуск: находим его пункт в списке задач и, если он был включён раньше
     (маркер от удаления), показываем пункт ОТМЕЧЕННЫМ. Так владелец видит, что
@@ -492,6 +581,7 @@ begin
       автозапуск, и Кара не поднимается при входе. Явно снятую в мастере
       галочку уважаем: тогда не восстанавливаем и стираем маркер. }
     ApplyAutostart();
+    RestartVoiceService();
   end;
 end;
 

@@ -358,5 +358,47 @@ class ConstantsTests(unittest.TestCase):
             self.assertTrue(callable(getattr(journal, name)), name)
 
 
+class BareTokenMaskingTests(JournalTestCase, unittest.TestCase):
+    """«Голые» длинные токены прячем, а пути и хеши — нет (task-131)."""
+
+    TOKEN = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v"  # 43 символа, как токен моста
+
+    def test_bare_token_is_masked(self):
+        self.write(result="Файл bridge.token:\n" + self.TOKEN)
+        body = self.text()
+        self.assertNotIn(self.TOKEN, body, "токен без метки остался в журнале")
+        self.assertIn("***", body)
+
+    def test_bare_token_in_arguments_is_masked(self):
+        self.write(args={"note": self.TOKEN})
+        self.assertNotIn(self.TOKEN, self.text())
+
+    def test_short_token_is_not_masked(self):
+        short = self.TOKEN[:39]
+        self.write(result=short)
+        self.assertIn(short, self.text())
+
+    def test_sha256_is_not_damaged(self):
+        digest = "a1b2c3d4" * 8  # 64 hex-символа
+        self.write(args={"hash": digest}, result="sha256: " + digest)
+        body = self.text()
+        self.assertIn(digest, body, "хеш замаскировали — это ложное срабатывание")
+        self.assertNotIn("***", body)
+
+    def test_long_path_is_not_damaged(self):
+        folder = "a" * 50
+        path = "C:\\" + folder + "\\file.txt"
+        name = "b" * 50 + ".txt"
+        self.write(args={"path": path, "file": name})
+        body = self.text()
+        self.assertIn(folder, body, "путь замаскировали")
+        self.assertIn(name, body, "длинное имя файла замаскировали")
+        self.assertNotIn("***", body)
+
+    def test_labeled_secret_is_still_masked(self):
+        self.write(args={"api_key": self.TOKEN}, result="готово")
+        self.assertNotIn(self.TOKEN, self.text())
+
+
 if __name__ == "__main__":
     unittest.main()

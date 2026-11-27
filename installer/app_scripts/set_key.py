@@ -26,14 +26,20 @@ def main(argv: list) -> int:
         key = source.read_text(encoding="utf-8").strip()
     except OSError:
         return 3
-    finally:
-        try:
-            source.unlink()
-        except OSError:
-            pass
     if not key:
         return 4
-    secret.store_key(key)
+    # Сохраняем ДО удаления исходника. Раньше удаление стояло в finally и при
+    # сбое DPAPI ключ пропадал молча: мастер рапортовал «готово», а Кара потом
+    # не отвечала, и ключ было уже неоткуда взять.
+    try:
+        secret.store_key(key)
+    except Exception as exc:  # noqa: BLE001 — отказ должен дойти до установщика
+        print("ключ не сохранён: %s" % exc.__class__.__name__, file=sys.stderr)
+        return 5
+    try:
+        source.unlink()
+    except OSError:
+        pass
     return 0
 
 

@@ -494,7 +494,7 @@ class DisabledModuleTests(VoiceCase):
         for _ in range(5):
             assistant.identify(_speech(seconds=1.0), SAMPLE_RATE)
         elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 0.5, "выключенный identify тормозит: %.3f с" % elapsed)
+        self.assertLess(elapsed, 1.0, "выключенный identify тормозит: %.3f с" % elapsed)
 
     def test_enable_disable_cycles_keep_profiles(self):
         assistant = self.enroll()

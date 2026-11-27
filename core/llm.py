@@ -24,6 +24,10 @@ HISTORY_NAME = "history.json"
 # на 160 сообщениях промпт вырастет примерно до 14 000 токенов. Владелец цену
 # знал и выбрал это осознанно (см. HANDOFF §77).
 MAX_HISTORY = 160
+#: Потолок истории по знакам (аудит 27.11.2026): 160 длинных ответов — это
+#: десятки тысяч токенов на КАЖДОМ запросе. По знакам режем СТАРЫЕ реплики,
+#: свежие остаются; системная реплика в счёт не входит и не удаляется.
+HISTORY_CHAR_LIMIT = 40000
 # Ждём ответ модели не дольше минуты и пробуем ещё раз при сетевой ошибке.
 REQUEST_TIMEOUT = 60.0
 REQUEST_RETRIES = 2
@@ -717,6 +721,7 @@ class Llm:
                 entry["ts"] = ts.strip()
             msgs.append(entry)
         self._history = [self._history[0]] + msgs[-MAX_HISTORY:]
+        self._trim_history()
 
     def _save_history(self) -> None:
         """Атомарная запись: обрыв не портит существующий файл."""
@@ -986,22 +991,50 @@ class Llm:
             if self.tool_images:
                 # Инструмент может приложить картинку (скриншот страницы): отдаём
                 # её отдельным сообщением, чтобы модель действительно посмотрела.
-                shot: list = [{"type": "text", "text": "Скриншот от Кары:"}]
-                for b in self.tool_images:
-                    shot.append(
-                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b}}
-                    )
-                draft = draft + [{"role": "user", "content": shot}]
-                self.tool_images = []
+                # Список чистим в finally: иначе снимок из неудавшегося витка
+                # уедет в следующий ход (находка аудита 27.11.2026).
+                try:
+                    shot: list = [{"type": "text", "text": "Скриншот от Кары:"}]
+                    for b in self.tool_images:
+                        shot.append(
+                            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b}}
+                        )
+                    draft = draft + [{"role": "user", "content": shot}]
+                finally:
+                    self.tool_images = []
         if not answer:
             # Последний рубеж: витки кончились без ответа — не молчим.
             _log.warning("После всех витков ответа нет — беру запасной")
             answer = self._fallback_answer(draft)
         self._history.append({"role": "assistant", "content": answer})
-        if len(self._history) > MAX_HISTORY + 1:
-            self._history = [self._history[0]] + self._history[-MAX_HISTORY:]
+        self._trim_history()
         self._save_history()
         return answer
+
+    def _trim_history(self) -> None:
+        """Держит историю в рамках: по числу сообщений И по объёму знаков.
+
+        По числу было и раньше (``MAX_HISTORY``). Потолок по знакам добавлен
+        после аудита 27.11.2026: 160 длинных ответов Кары — это десятки тысяч
+        токенов, которые уходили в модель на каждом ходу. Режем СТАРЫЕ реплики:
+        свежий контекст важнее, системная реплика (индекс 0) остаётся всегда.
+        """
+        if not self._history:
+            return
+        head = self._history[0]
+        tail = self._history[1:]
+        if len(tail) > MAX_HISTORY:
+            tail = tail[-MAX_HISTORY:]
+        total = len(str(head.get("content") or ""))
+        kept: list = []
+        for item in reversed(tail):
+            size = len(str(item.get("content") or ""))
+            if kept and total + size > HISTORY_CHAR_LIMIT:
+                break
+            total += size
+            kept.append(item)
+        kept.reverse()
+        self._history = [head] + kept
 
     def _system_prompt(self, question: str = "") -> str:
         parts = [SYSTEM_PROMPT]

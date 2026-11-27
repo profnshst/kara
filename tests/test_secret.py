@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from unittest import mock
 
 import _kara_testbase  # noqa: F401
 from _kara_testbase import KaraTestCase
@@ -66,6 +67,61 @@ class SecretTests(KaraTestCase, unittest.TestCase):
 
     def test_key_path_uses_current_data_dir(self):
         self.assertEqual(secret.key_path(), paths.DATA_DIR / "key.bin")
+
+
+class SecretEntropyTests(KaraTestCase, unittest.TestCase):
+    """Энтропия Кары, старый файл владельца, состояния и кэш (task-131)."""
+
+    def test_roundtrip_with_entropy_and_not_without(self):
+        secret.store_key(SENTINEL)
+        self.assertEqual(secret.load_key(), SENTINEL)
+        raw = secret.key_path().read_bytes()
+        self.assertEqual(secret._crypt(raw, False, secret.ENTROPY).decode("utf-8"), SENTINEL)
+        with self.assertRaises(OSError):
+            secret._crypt(raw, False, None)
+
+    def test_old_file_without_entropy_is_read_and_migrated(self):
+        # Фикстура: так выглядел key.bin владельца до 1.12.44 (без энтропии).
+        legacy = secret._crypt(SENTINEL.encode("utf-8"), True, None)
+        secret.key_path().write_bytes(legacy)
+        self.assertEqual(secret.load_key(), SENTINEL, "старый ключ обязан читаться")
+        migrated = secret.key_path().read_bytes()
+        self.assertEqual(
+            secret._crypt(migrated, False, secret.ENTROPY).decode("utf-8"), SENTINEL
+        )
+        with self.assertRaises(OSError):
+            secret._crypt(migrated, False, None)  # файл перешифрован с энтропией
+
+    def test_states_missing_broken_and_ok(self):
+        self.assertEqual(secret.load_key_info(), ("", secret.STATE_MISSING))
+        secret.key_path().write_bytes(b"not-a-dpapi-blob")
+        self.assertEqual(secret.load_key_info(), ("", secret.STATE_BROKEN))
+        secret.store_key(SENTINEL)
+        self.assertEqual(secret.load_key_info(), (SENTINEL, secret.STATE_OK))
+
+    def test_cache_does_not_call_dpapi_twice(self):
+        secret.store_key(SENTINEL)
+        with mock.patch.object(secret, "_crypt", side_effect=secret._crypt) as spy:
+            secret.load_key()
+            secret.load_key()
+            secret.load_key()
+        self.assertEqual(spy.call_count, 0, "кэш не работает: DPAPI вызван %d раз" % spy.call_count)
+
+    def test_cache_is_dropped_after_save_and_external_change(self):
+        secret.store_key("sk-first-111")
+        self.assertEqual(secret.load_key(), "sk-first-111")
+        secret.store_key("sk-second-222")
+        self.assertEqual(secret.load_key(), "sk-second-222", "кэш отдал старое значение")
+        secret.key_path().write_bytes(b"garbage")  # правка файла мимо API
+        self.assertEqual(secret.load_key(), "", "кэш не заметил внешнюю правку")
+
+    def test_clear_key_forgets_cache(self):
+        secret.store_key(SENTINEL)
+        self.assertEqual(secret.load_key(), SENTINEL)
+        secret.clear_key()
+        self.assertEqual(secret.load_key(), "")
+        secret.store_key("sk-new-333")
+        self.assertEqual(secret.load_key(), "sk-new-333")
 
 
 if __name__ == "__main__":

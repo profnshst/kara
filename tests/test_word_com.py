@@ -9,6 +9,7 @@ Word на машине владельца установлен, поэтому �
 попадать под `taskkill` ни при каких условиях.
 """
 
+import os
 import subprocess
 import sys
 import time
@@ -254,18 +255,71 @@ class BusyDocumentTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         _make_docx(path)
         return path
 
-    def test_owner_lock_file_means_busy(self):
-        path = self._docx()
-        self.assertFalse(word_com._document_busy(path))
+    def lock_of(self, path: Path) -> Path:
         # Word создаёт рядом «~$клад.docx» (первые два символа имени заменяются).
         lock = path.with_name("~$" + path.name[2:])
         lock.write_bytes(b"x")
-        self.assertTrue(word_com._document_busy(path))
+        return lock
+
+    def test_lock_with_live_word_means_busy(self):
+        path = self._docx()
+        self.assertFalse(word_com._document_busy(path))
+        self.lock_of(path)
+        with mock.patch.object(word_com, "_word_pids_fast", lambda: [4242]):
+            self.assertTrue(word_com._document_busy(path))
+
+    def test_stale_lock_does_not_block_and_is_cleaned(self):
+        """Word не запущен, а «~$»-файл остался: он не должен блокировать.
+
+        Так бывает после аварийного `taskkill /F` (его делает сам модуль на
+        таймауте) и после падения Word — владелец закрывать Word уже не может.
+        """
+        path = self._docx()
+        lock = self.lock_of(path)
+        with mock.patch.object(word_com, "_word_pids_fast", lambda: []), \
+                mock.patch.object(word_com, "_run_word", return_value="PAGES=3") as runner:
+            pages = word_com.page_count(str(path))
+        self.assertEqual(pages, 3, "устаревший lock не должен мешать работе")
+        self.assertTrue(runner.called, "после уборки lock работа продолжается")
+        self.assertFalse(lock.exists(), "устаревший служебный файл не убран")
+
+    def test_read_only_document_says_about_rights_not_word(self):
+        """Файл «только для чтения» — это про права, а не про открытый Word."""
+        path = self._docx("ТолькоЧтение.docx")
+        os.chmod(str(path), 0o444)
+        self.addCleanup(os.chmod, str(path), 0o666)
+        problem = word_com._document_problem(path)
+        self.assertIn("только чтение", problem)
+        self.assertNotIn("Word", problem)
+        with self.assertRaises(DocError) as ctx:
+            word_com._require_free(path)
+        self.assertIn("только чтение", str(ctx.exception))
+
+    def test_read_only_stops_before_running_word(self):
+        path = self._docx("ТолькоЧтение2.docx")
+        os.chmod(str(path), 0o444)
+        self.addCleanup(os.chmod, str(path), 0o666)
+        with mock.patch.object(word_com, "_require_word"), \
+                mock.patch.object(word_com, "_run_word") as runner:
+            with self.assertRaises(DocError) as ctx:
+                word_com.update_fields(str(path))
+        self.assertIn("только чтение", str(ctx.exception))
+        runner.assert_not_called()
+
+    def test_file_held_by_another_program_is_reported_as_busy(self):
+        path = self._docx("Занят.docx")
+        # Настоящая Windows-ошибка «файл занят» приходит как WinError 32:
+        # winerror у OSError, собранного вручную, выставляем сами.
+        busy = PermissionError(13, "Файл занят другой программой")
+        busy.winerror = 32
+        with mock.patch.object(word_com, "_word_pids_fast", lambda: []), \
+                mock.patch("builtins.open", side_effect=busy):
+            problem = word_com._document_problem(path)
+        self.assertIn("занят другой программой", problem)
 
     def test_busy_document_refuses_with_clear_text(self):
         path = self._docx()
-        lock = path.with_name("~$" + path.name[2:])
-        lock.write_bytes(b"x")
+        self.lock_of(path)
         for call in (
             lambda: word_com.update_fields(str(path)),
             lambda: word_com.page_count(str(path)),
@@ -273,8 +327,9 @@ class BusyDocumentTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             lambda: word_com.apply_format(str(path), {"font": "Arial"}),
         ):
             with self.subTest(call=call):
-                with self.assertRaises(DocError) as ctx:
-                    call()
+                with mock.patch.object(word_com, "_word_pids_fast", lambda: [4242]):
+                    with self.assertRaises(DocError) as ctx:
+                        call()
                 self.assertIn("открыт в Word", str(ctx.exception))
                 self.assertIn("закрой", str(ctx.exception))
                 self.assertNotIn("Traceback", str(ctx.exception))
@@ -282,8 +337,9 @@ class BusyDocumentTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_busy_check_does_not_start_word(self):
         """Проверка занятости — до запуска Word: PowerShell не вызывается вовсе."""
         path = self._docx()
-        path.with_name("~$" + path.name[2:]).write_bytes(b"x")
-        with mock.patch.object(word_com, "_run_word") as runner:
+        self.lock_of(path)
+        with mock.patch.object(word_com, "_word_pids_fast", lambda: [4242]), \
+                mock.patch.object(word_com, "_run_word") as runner:
             with self.assertRaises(DocError):
                 word_com.page_count(str(path))
         runner.assert_not_called()

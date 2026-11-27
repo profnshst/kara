@@ -24,6 +24,7 @@ Word и COM здесь не нужны: шаблон собирается python
 """
 
 import os
+import re
 from pathlib import Path
 
 from . import docs, log, paths
@@ -138,6 +139,74 @@ def template_path(title_page: str = TITLE_PAGE_PLACEHOLDERS, fields=None) -> Pat
         digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:10]
         return base / ("%s%s.docx" % (TEMPLATE_FILLED_PREFIX, digest))
     return base / TEMPLATE_FILE_NAME
+
+
+#: Сколько файлов кэша «заполненного» титула держим. Каждый новый набор полей
+#: (организация, тема, исполнитель, город, год) даёт свой gost-<хеш>.docx, и без
+#: уборки они копились навсегда (находка 27.11.2026).
+TEMPLATE_CACHE_KEEP = 5
+#: Имя файла кэша: gost-<10 шестнадцатеричных знаков>.docx. Именно шестнадцать:
+#: gost-empty.docx и gost-no-title.docx тоже начинаются с «gost-», но это НЕ
+#: кэш — их не удаляем никогда.
+_FILLED_CACHE_RE = re.compile(
+    r"^%s[0-9a-f]{10}\.docx$" % re.escape(TEMPLATE_FILLED_PREFIX)
+)
+
+
+def filled_cache_files() -> list:
+    """Файлы кэша заполненного титула (только наши gost-<хеш>.docx)."""
+    base = Path(paths.DATA_DIR) / TEMPLATE_DIR_NAME
+    try:
+        items = [item for item in base.iterdir() if _FILLED_CACHE_RE.match(item.name)]
+    except OSError:
+        return []
+    result = []
+    for item in items:
+        try:
+            if item.is_file():
+                result.append(item)
+        except OSError:
+            continue
+    return result
+
+
+def prune_filled_cache(keep: int = TEMPLATE_CACHE_KEEP, protected=None) -> int:
+    """Убирает старые файлы кэша заполненного титула, оставляя `keep` свежих.
+
+    Трогаем ТОЛЬКО кэш: `gost.docx` владельца (его можно заменить своим),
+    `gost-empty.docx` и `gost-no-title.docx` не удаляются никогда.
+    ``protected`` — файл, который как раз создаётся: его не трогаем, даже если
+    время изменения у него почему-то оказалось старым. Возвращает число
+    удалённых файлов.
+    """
+    try:
+        keep = max(1, int(keep))
+    except (TypeError, ValueError):
+        keep = TEMPLATE_CACHE_KEEP
+    current = Path(protected) if protected is not None else None
+    files = filled_cache_files()
+    allowed = keep - (1 if current is not None and current in files else 0)
+    candidates = [item for item in files if item != current]
+    extra = len(candidates) - max(0, allowed)
+    if extra <= 0:
+        return 0
+
+    def changed_at(item):
+        try:
+            return item.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    removed = 0
+    for item in sorted(candidates, key=changed_at)[:extra]:
+        try:
+            item.unlink()
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        _log.info("Кэш ГОСТ-шаблонов: убрано старых файлов — %d", removed)
+    return removed
 
 
 def _title_mode(title_page, fields=None) -> str:
@@ -313,5 +382,9 @@ def ensure_template(title_page: str = TITLE_PAGE_PLACEHOLDERS, fields=None) -> P
             pass
         raise docs.DocError("Не смогла сохранить ГОСТ-шаблон: %s" % docs._short(e)) from e
     docs._modernize_docx(target)
+    if mode == "filled":
+        # Кэш заполненного титула копится файлом на каждый набор полей —
+        # держим только последние TEMPLATE_CACHE_KEEP.
+        prune_filled_cache(protected=target)
     _log.info("ГОСТ-шаблон создан: %s (титул: %s)", target, mode)
     return target

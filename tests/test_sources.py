@@ -167,11 +167,18 @@ class SourcesStoreTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(sources.prune(), 0)
 
     def test_commit_prunes_over_the_cap(self):
+        """Потолок по числу записей держится, но уборка идёт по счётчику.
+
+        С 27.11.2026 prune зовётся не на каждом ходу, а раз в PRUNE_EVERY
+        записей: иначе каждый ход читал бы и разбирал весь файл (находка аудита).
+        """
         self._write_raw([{"ts": _stamp(), "entries": [{"kind": "search", "query": str(i)}]}
                          for i in range(sources.MAX_RECORDS)])
-        sources.add("search", query="новый ход")
-        sources.commit()
-        self.assertEqual(len(sources.recent(limit=10_000)), sources.MAX_RECORDS)
+        sources._COMMITS_SINCE_PRUNE = 0
+        for _ in range(sources.PRUNE_EVERY):
+            sources.add("search", query="новый ход")
+            sources.commit()
+        self.assertLessEqual(len(sources.recent(limit=10_000)), sources.MAX_RECORDS)
 
     def _write_raw(self, records):
         target = sources.store_path()

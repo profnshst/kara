@@ -49,6 +49,12 @@ const BACKOFF_STEPS: Array[float] = [1.0, 2.0, 4.0, 8.0, 30.0]
 const CONTENT_MARGIN := 12.0
 #: Через сколько после изменения сцены замерять область (кадры должны устояться).
 const CONTENT_MEASURE_DELAY := 0.4
+#: Не чаще раза в секунду: замер читает кадр с GPU (полный readback), а силуэт
+#: так часто не меняется — иначе заметен микрофриз ровно в момент показа окна.
+const CONTENT_MEASURE_MIN_GAP := 1.0
+#: Сколько пакетов разбираем за один кадр: всплеск (пачка строк чата, напоминания)
+#: не должен растягивать кадр — остаток очереди разберём следующим кадром.
+const BRIDGE_PACKETS_PER_FRAME := 64
 #: Ниже этой доли площади замер считается мусором и не применяется.
 const CONTENT_MIN_AREA := 0.08
 const VRM_SHAPES := {
@@ -163,6 +169,8 @@ var content_rect := Rect2()
 #: Таймер до замера области; -1 — замер не запланирован.
 var content_measure_wait := -1.0
 var content_measuring := false
+#: Когда последний раз реально читали кадр для замера (мс): троттлинг ≥1 с.
+var content_measure_last_ms := 0
 var ui_mode := "dialog"
 var win_visible := false
 var win_alpha := 0.0
@@ -197,6 +205,8 @@ var fade_mats: Dictionary = {}
 var settings_writes := true
 var bridge_state := "idle"
 var bridge_online := false
+#: Типы сообщений, о которых уже предупредили (чтобы не спамить каждый кадр).
+var bridge_unknown_seen := {}
 var face_sk: Skeleton3D
 var head_bone := -1
 var eye_l := -1
@@ -1032,10 +1042,18 @@ func _force_repaint() -> void:
 
 
 func _schedule_content_measure(invalidate: bool = false) -> void:
-	# Замер читает кадр с GPU: делаем это не каждый кадр, а по событию.
+	# Замер читает кадр с GPU: делаем это не каждый кадр, а по событию — и не
+	# чаще раза в секунду (CONTENT_MEASURE_MIN_GAP). Шесть поводов замера
+	# (зум, показ окна, разворот, смена модели) в момент показа складывались в
+	# несколько полных readback подряд — это заметный микрофриз (аудит task-128).
 	if invalidate:
 		content_rect = Rect2()
-	content_measure_wait = CONTENT_MEASURE_DELAY
+	var wait := CONTENT_MEASURE_DELAY
+	if content_measure_last_ms > 0:
+		var since := float(Time.get_ticks_msec() - content_measure_last_ms) / 1000.0
+		if since < CONTENT_MEASURE_MIN_GAP:
+			wait = maxf(wait, CONTENT_MEASURE_MIN_GAP - since)
+	content_measure_wait = wait
 
 
 func _measure_content_rect() -> void:
@@ -1046,6 +1064,8 @@ func _measure_content_rect() -> void:
 	content_measuring = false
 	if avatar == null or not avatar.visible or win_alpha < 0.5:
 		return
+	# Отмечаем время чтения кадра: троттлинг в _schedule_content_measure.
+	content_measure_last_ms = Time.get_ticks_msec()
 	var img := get_viewport().get_texture().get_image()
 	if img == null:
 		return
@@ -1320,20 +1340,37 @@ func _arm_speech(words: Array, append: bool = false) -> void:
 	# 0,3 с после конца слов, и порция, пришедшая в этот зазор, не должна якорить
 	# таймлайн заново.
 	if append and not speech_words.is_empty():
+		# Порция может относиться к НОВОЙ фразе: ядро оговорилось и прислало
+		# append=true на новом аудио. Её слова идут с t≈0, совпадают по t с уже
+		# известными и молча отбрасывались как дубли — рот оставался на прошлом
+		# таймлайне. Признак новой фразы: порция НЕ продвигает таймлайн (все t не
+		# больше последнего известного) И мы уже ушли вперёд её слов больше чем на
+		# 0,3 с (тот же зазор, что у конца речи). Так обычная досылка «в срок» и
+		# повтор порции ядром по-прежнему не переякоривают часы.
 		var known := {}
+		var last_t := 0.0
 		for item: Dictionary in speech_words:
 			known[float(item["t"])] = true
+			last_t = maxf(last_t, float(item["t"]))
+		var new_max := 0.0
 		for item: Dictionary in incoming:
-			if known.has(float(item["t"])):
-				continue    # дубль по t: ту же порцию ядро может повторить
-			speech_words.append(item)
-			known[float(item["t"])] = true
-		speech_words.sort_custom(func(a, b): return float(a["t"]) < float(b["t"]))
-		var tail: Dictionary = speech_words[speech_words.size() - 1]
-		speech_total = float(tail["t"]) + float(tail["d"])
-		# word_cur не сбрасываем: список только растёт, курсор остаётся валидным.
-		speech_active = true
-		return
+			new_max = maxf(new_max, float(item["t"]))
+		var elapsed_now := float(Time.get_ticks_usec() - speech_t0) / 1000000.0
+		if new_max <= last_t and elapsed_now > new_max + 0.3:
+			# Новая фраза: заменяем список и якорим часы заново.
+			append = false
+		else:
+			for item: Dictionary in incoming:
+				if known.has(float(item["t"])):
+					continue    # дубль по t: ту же порцию ядро может повторить
+				speech_words.append(item)
+				known[float(item["t"])] = true
+			speech_words.sort_custom(func(a, b): return float(a["t"]) < float(b["t"]))
+			var tail: Dictionary = speech_words[speech_words.size() - 1]
+			speech_total = float(tail["t"]) + float(tail["d"])
+			# word_cur не сбрасываем: список только растёт, курсор остаётся валидным.
+			speech_active = true
+			return
 	speech_words.clear()
 	speech_words.append_array(incoming)
 	speech_words.sort_custom(func(a, b): return float(a["t"]) < float(b["t"]))
@@ -1761,12 +1798,29 @@ func _drop_bridge() -> void:
 		bridge_online = false
 		print("[bridge] CLOSED (таймаут)")
 		_apply_state("idle")
+		_on_bridge_lost()
 		_update_hint()
 	ws = _new_bridge_peer()
 	conn_wait = 0.0
 	ping_wait = HEARTBEAT_S
 	last_packet_ms = Time.get_ticks_msec()
 	reconnect_wait = _backoff_next()
+
+func _on_bridge_lost() -> void:
+	# Ядро пропало. Всё, что держится ТОЛЬКО его командами, обязано сброситься,
+	# иначе окно залипает до перезапуска (находки аудита task-128).
+	# 1) Пауза «поверх всех»: её держит ядро, пока открыто меню трея. При мёртвом
+	#    ядре меню закрыто, а окно иначе навсегда осталось бы «на паузе» и снова
+	#    пряталось за другие окна.
+	if topmost_paused:
+		topmost_paused = false
+		_set_topmost_enabled(true)
+		_ensure_on_top(true)
+	# 2) Кнопка отправки: без этого она ждала бы ответа от мёртвого ядра до
+	#    CHAT_TIMEOUT_MS (180 с) — владелец видел бы «жду подтверждения» впустую.
+	if chat_pending:
+		_chat_unlock()
+		_chat_append("[color=#%s][i]Мост оборвался — ответа не будет[/i][/color]" % _chat_hex("muted"))
 
 func _poll_bridge(delta: float) -> void:
 	ws.poll()
@@ -1795,7 +1849,11 @@ func _poll_bridge(delta: float) -> void:
 			_report_visibility(true)
 			_update_hint()
 		var got_packet := false
-		while ws.get_available_packet_count() > 0:
+		# Ограничиваем разбор за кадр: всплеск пакетов не должен растягивать кадр,
+		# остаток очереди спокойно разберём следующим (аудит task-128).
+		var budget := BRIDGE_PACKETS_PER_FRAME
+		while budget > 0 and ws.get_available_packet_count() > 0:
+			budget -= 1
 			got_packet = true
 			var data := ws.get_packet().get_string_from_utf8()
 			# JSON.new().parse() вместо JSON.parse_string(): битый кадр просто
@@ -1861,6 +1919,14 @@ func _poll_bridge(delta: float) -> void:
 					_chat_append("[color=#%s][i]Вложения: %s[/i][/color]" % [_chat_hex("muted"), _chat_esc(", ".join(names))])
 			elif msg is Dictionary and msg.get("type") == "confirm_request":
 				_confirm_show(msg as Dictionary)
+			elif msg is Dictionary:
+				# Сообщение ядра с неизвестным типом раньше пропадало молча, и
+				# дрейф протокола было не видно (аудит task-128). Говорим один
+				# раз на тип, чтобы не спамить лог на каждом пакете.
+				var unknown := str((msg as Dictionary).get("type", ""))
+				if not unknown.is_empty() and not bridge_unknown_seen.has(unknown):
+					bridge_unknown_seen[unknown] = true
+					push_warning("[bridge] неизвестный тип сообщения: " + unknown)
 		if got_packet:
 			last_packet_ms = Time.get_ticks_msec()
 		# Хартбит: раз в 10 с отправляем ping, чтобы ядро подтверждало жизнь.
@@ -1883,6 +1949,7 @@ func _poll_bridge(delta: float) -> void:
 			bridge_online = false
 			print("[bridge] CLOSED")
 			_apply_state("idle")
+			_on_bridge_lost()
 			_update_hint()
 		# В закрытом состоянии тоже пересоздаём peer, а не переиспользуем сокет.
 		ws = _new_bridge_peer()

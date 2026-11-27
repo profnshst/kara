@@ -1,5 +1,7 @@
 import inspect
 import re
+import threading
+import time
 
 import numpy
 
@@ -19,13 +21,52 @@ HOTWORDS = "Кара"
 #: Держим её короткой: длинная подсказка иногда «протекает» в текст распознавания.
 NAME_PROMPT = "Кара — голосовой ассистент."
 
-#: Частые ослышки имени. Заменяем только то, что не является падежом «Кары»:
-#: «Каре», «Кару», «Кары», «Карой» — нормальные формы, их не трогаем.
-NAME_TYPOS = r"кари|карэ|карра|каррэ|кэрэ|кэра|караа|кара|kara"
-_NAME_RE = re.compile(r"\b(?:" + NAME_TYPOS + r")\b", re.IGNORECASE)
+# --- правка ослышек имени ----------------------------------------------------
+#: Явные искажения: таких слов в русском нет, поэтому правим где угодно.
+NAME_TYPOS_ALWAYS = r"кари|карэ|карра|каррэ|кэрэ|кэра|караа|kara"
+#: «Кара» — ещё и обычное слово («кара» = наказание), поэтому его правим ТОЛЬКО
+#: как обращение: в начале реплики или в запятых-выделении. Иначе «это кара за
+#: грехи» превращалось бы в «это Кара за грехи» (находка аудита task-124).
+NAME_TYPOS_ADDRESS = r"кара"
+_ALWAYS_RE = re.compile(r"\b(?:" + NAME_TYPOS_ALWAYS + r")\b", re.IGNORECASE)
+_ADDRESS_RE = re.compile(r"\b(?:" + NAME_TYPOS_ADDRESS + r")\b", re.IGNORECASE)
+
+#: Сколько разумно ждать распознавание одной реплики. Дольше — это уже не «долго»,
+#: а сбой: процессор занят чужим или модель деградировала. Владелец должен
+#: услышать «не расслышала», а не тишину (находка аудита task-124).
+TRANSCRIBE_TIMEOUT = 25.0
+#: С какого момента писать в журнал «всё ещё распознаю» — чтобы долгое ожидание
+#: было видно, а не выглядело зависанием.
+TRANSCRIBE_SLOW_WARN = 8.0
 
 #: Умеет ли установленная версия faster-whisper подсказывать горячие слова.
 _SUPPORTS_HOTWORDS = "hotwords" in inspect.signature(WhisperModel.transcribe).parameters
+
+
+class TranscriptionTimeout(TimeoutError):
+    """Распознавание не уложилось в отведённый предел.
+
+    Наследник встроенного TimeoutError (в Python 3.11+ это же и
+    ``asyncio.TimeoutError``), поэтому вызывающий может ловить любой из них.
+    """
+
+
+def _name_case(match: "re.Match") -> str:
+    """«КАРИ» → «КАРА», «Кари» → «Кара»: регистр исходного слова сохраняем."""
+    return "КАРА" if match.group(0).isupper() else "Кара"
+
+
+def _is_address(text: str, match: "re.Match") -> bool:
+    """Похоже ли «кара» на обращение к ассистенту, а не на слово «наказание»."""
+    prefix = text[: match.start()].rstrip()
+    suffix = text[match.end() :].lstrip()
+    if not prefix or prefix[-1] in ".!?…":
+        # Начало реплики или предложения: «Кара, включи музыку», «кара включи».
+        return True
+    if match.group(0)[:1].isupper() and (prefix.endswith(",") or suffix.startswith(",")):
+        # Выделение запятыми: «Слушай, Кара, который час».
+        return True
+    return False
 
 
 def fix_name(text: str) -> str:
@@ -34,19 +75,23 @@ def fix_name(text: str) -> str:
     Модель всё равно иногда ошибается (акцент, шум, быстрая речь), поэтому
     подсказки декодеру дополняются детерминированной правкой: «Кари, послушай»
     → «Кара, послушай». Имя собственное пишем с большой буквы (в том числе если
-    распозналось строчными). Падежи («Каре», «Кару», «Кары») не трогаем — это
-    нормальные формы имени, и модель языка понимает их правильно.
+    распозналось строчными). Падежи («Каре», «Кару», «Кары», «Карой») не трогаем —
+    это нормальные формы имени, и модель языка понимает их правильно.
     """
     if not text:
         return text
-
-    def replace(match: "re.Match") -> str:
-        return "КАРА" if match.group(0).isupper() else "Кара"
-
-    return _NAME_RE.sub(replace, text)
+    original = text
+    text = _ADDRESS_RE.sub(
+        lambda match: _name_case(match) if _is_address(original, match) else match.group(0),
+        original,
+    )
+    return _ALWAYS_RE.sub(_name_case, text)
 
 
 class Stt:
+    #: Предел ожидания распознавания: экземпляр может переопределить.
+    timeout = TRANSCRIBE_TIMEOUT
+
     def __init__(self, model_size: str, device: str, compute: str):
         candidates = [(device, compute)]
         if (device, compute) != ("cpu", "int8"):
@@ -86,6 +131,44 @@ class Stt:
             raise RuntimeError("STT не инициализирован")
 
     def transcribe(self, path: str) -> str:
+        """Распознаёт запись, ожидая не дольше ``timeout`` секунд.
+
+        Дольше ждать нельзя: faster-whisper отдаёт ленивый генератор, поэтому
+        «зависнуть» может и обход сегментов, а поток Python отменить невозможно.
+        Поэтому считаем в отдельном потоке-демоне, а ждём ограниченное время:
+        голосовой ход всегда заканчивается (вызывающий скажет «не расслышала»),
+        даже если модель застряла (находка аудита task-124).
+        """
+        limit = float(getattr(self, "timeout", TRANSCRIBE_TIMEOUT) or TRANSCRIBE_TIMEOUT)
+        outcome = {}
+
+        def work() -> None:
+            try:
+                outcome["text"] = self._transcribe_now(path)
+            except BaseException as error:  # noqa: BLE001 — вернём ошибку вызывающему
+                outcome["error"] = error
+
+        worker = threading.Thread(target=work, name="kara-stt", daemon=True)
+        worker.start()
+        started = time.monotonic()
+        warned = False
+        while worker.is_alive():
+            worker.join(timeout=0.1)
+            waited = time.monotonic() - started
+            if not warned and waited >= TRANSCRIBE_SLOW_WARN:
+                warned = True
+                _log.info("Распознавание идёт дольше %.0f с — жду до %.0f с", waited, limit)
+            if waited >= limit:
+                break
+        if worker.is_alive():
+            _log.warning("Распознавание не уложилось в %.1f с — прекращаю ждать", limit)
+            raise TranscriptionTimeout("распознавание не уложилось в %.1f с" % limit)
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("text") or ""
+
+    def _transcribe_now(self, path: str) -> str:
+        """Собственно распознавание: без ограничения по времени (см. transcribe)."""
         kwargs = {"language": "ru", "vad_filter": True, "initial_prompt": NAME_PROMPT}
         if _SUPPORTS_HOTWORDS:
             kwargs["hotwords"] = HOTWORDS

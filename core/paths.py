@@ -94,7 +94,26 @@ def temp_file(prefix: str, suffix: str) -> Path:
         return Path(tempfile.gettempdir()) / (prefix + os.urandom(6).hex() + suffix)
 
 
-TEMP_PATTERNS = ("kara_*.mp3", "kara_ptt_*.wav", "kara_*.jpg", "kara_*.tmp")
+#: Шаблоны уборки. Раньше здесь были только mp3/ptt-wav/jpg/tmp, поэтому
+#: kara_page_*.png (main.py:4483), kara_scan_*.png (docs.py:447),
+#: kara_ocr_*.ps1/.lst/.json (ocr.py:140,181-183), kara_sapi_*.wav (tts.py:1041)
+#: и kara_local_*.wav (tts.py:1105) не убирались никогда — проба 27.11.2026:
+#: cleanup_temp(0) удалил 4 вида из 9. Префиксы перечислены точно, а не одним
+#: «kara_*.*»: чужой файл с нашим началом имени уборка трогать не должна
+#: (это проверяет test_cleanup_temp_leaves_foreign_files_alone).
+TEMP_PATTERNS = (
+    "kara_*.mp3",  # tts.py — озвучка (prefix задаёт вызывающий)
+    "kara_*.tmp",  # temp_file по умолчанию
+    "kara_ptt_*.wav",  # mic.py — запись с микрофона
+    "kara_sapi_*.wav",  # tts.py — SAPI
+    "kara_local_*.wav",  # tts.py — локальный голос
+    "kara_paste_*.jpg",  # main.py — картинка из буфера
+    "kara_page_*.png",  # main.py — кадр для зрения
+    "kara_scan_*.png",  # docs.py — страница скана PDF
+    "kara_ocr_*.ps1",  # ocr.py — скрипт (и kara_ocr_langs_*.ps1)
+    "kara_ocr_*.lst",  # ocr.py — список файлов
+    "kara_ocr_*.json",  # ocr.py — вывод OCR
+)
 
 
 def cleanup_temp(max_age_seconds: float = 3600.0) -> int:

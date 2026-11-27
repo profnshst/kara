@@ -302,5 +302,64 @@ class DispatcherConfirmationTests(KaraTestCase, unittest.TestCase):
         self.assertIn("подтверд", result.lower())
 
 
+class ServicePathTests(KaraTestCase, unittest.TestCase):
+    """Служебные файлы и папки Кары: инструментами не читаются и не пишутся."""
+
+    #: Любой отказ диспетчера для закрытого пути (тексты у чтения и записи разные).
+    REFUSAL_RE = ("вне рабочей папки|не выполняю|запрещ|закрыт|системное место"
+                  "|не работаю|нельзя|закрыта|служебн|режим доступа")
+
+    def setUp(self):
+        super().setUp()
+        T.register_builtin()
+        self.work = Path(tempfile.mkdtemp(dir=self.tempdir))
+
+    def touch(self, relative: str) -> Path:
+        path = Path(self.data) / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("секретное содержимое", encoding="utf-8")
+        return path
+
+    def test_new_service_files_are_forbidden(self):
+        for name in ("bridge.token", ".welcomed", "usertag", "prefix",
+                     "key.bin", "memory.md", "journal.log"):
+            with self.subTest(name=name):
+                self.assertTrue(guard.is_forbidden_path(self.touch(name)), name)
+
+    def test_new_service_dirs_are_forbidden(self):
+        for relative in ("plugins/evil.py", "edge-profile/Default/Cookies",
+                         "edge-headless/Default/Cookies", "voice/Хозяин.json",
+                         "logs/core.log", "temp/kara_x.tmp"):
+            with self.subTest(path=relative):
+                self.assertTrue(guard.is_forbidden_path(self.touch(relative)), relative)
+
+    def test_ordinary_neighbours_stay_allowed(self):
+        for relative in ("notes.txt", "plugins2/evil.py", "edge-profile2/Cookies",
+                         "usertag2", "prefix.txt", "voice2/note.json"):
+            with self.subTest(path=relative):
+                self.assertFalse(guard.is_forbidden_path(self.touch(relative)), relative)
+
+    def test_dispatcher_refuses_reading_service_files(self):
+        dispatcher = Dispatcher(ToolContext(workdir=self.work, mode=T.MODE_READ,
+                                            confirm=lambda text, kind: True))
+        for relative in ("bridge.token", "edge-profile/Default/Cookies", "plugins/evil.py"):
+            with self.subTest(path=relative):
+                result = dispatcher.run("read_file", {"path": str(self.touch(relative))})
+                self.assertNotIn("секретное содержимое", result)
+                self.assertRegex(result, self.REFUSAL_RE)
+
+    def test_dispatcher_refuses_writing_service_files(self):
+        dispatcher = Dispatcher(ToolContext(workdir=self.work, mode=T.MODE_SANDBOX,
+                                            confirm=lambda text, kind: True))
+        for relative in ("plugins/evil.py", "bridge.token", "edge-profile/Default/Cookies"):
+            with self.subTest(path=relative):
+                target = self.touch(relative)
+                result = dispatcher.run(
+                    "write_file", {"path": str(target), "content": "вред"}
+                )
+                self.assertEqual(target.read_text(encoding="utf-8"), "секретное содержимое")
+                self.assertRegex(result, self.REFUSAL_RE)
+
+
 if __name__ == "__main__":
     unittest.main()

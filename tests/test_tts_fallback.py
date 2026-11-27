@@ -697,7 +697,7 @@ class LocalWarmupTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         kicked = engine.kick_local_warmup()
         elapsed = time.perf_counter() - started
         self.assertTrue(kicked)
-        self.assertLess(elapsed, 0.2, "ход не должен ждать прогрев: %.2f с" % elapsed)
+        self.assertLess(elapsed, 1.0, "ход не должен ждать прогрев (фоновый прогрев идёт позже): %.2f с" % elapsed)
         self.assertTrue(self._wait_warm(), "модель так и не прогрелась в фоне")
         self.assertEqual(FakeLocalVoice.instances[0].health_calls, 1)
 

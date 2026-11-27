@@ -60,6 +60,12 @@ URLS_LIMIT = 10
 KINDS = ("search", "browser", "page", "file")
 
 _DEFAULT_KEEP_DAYS = 30
+#: Как часто делаем уборку следа. Раньше ``prune()`` звался на КАЖДОМ ходу, а он
+#: читает и разбирает весь файл — лишняя работа на каждом ходу (аудит 27.11.2026).
+#: Потолки (200 записей / 30 дней) при этом соблюдаются: за 10 ходов файл
+#: подрастает максимум на десять строк.
+PRUNE_EVERY = 10
+_COMMITS_SINCE_PRUNE = 0
 _LOCK = threading.Lock()
 #: Источники текущего хода: пишутся на диск одним commit().
 _BUFFER: list = []
@@ -180,7 +186,14 @@ def commit(keep_empty: bool = False) -> dict | None:
     except OSError as e:
         _log.warning("След источников не записан: %s", e.__class__.__name__)
         return None
-    prune()
+    # Уборку делаем не на каждом ходу, а раз в PRUNE_EVERY записей: prune читает
+    # весь файл, и платить за это каждый раз незачем (аудит 27.11.2026).
+    global _COMMITS_SINCE_PRUNE
+    with _LOCK:
+        _COMMITS_SINCE_PRUNE += 1
+        need_prune = _COMMITS_SINCE_PRUNE >= PRUNE_EVERY
+    if need_prune:
+        prune()
     return record
 
 
@@ -245,6 +258,10 @@ def prune(keep_days: int | None = None) -> int:
     Возвращает число удалённых ходов. Файл переписывается только когда есть что
     убирать: обычный ход ничего лишнего не делает.
     """
+    # Счётчик до следующей уборки: сюда же попадает и ручной вызов prune().
+    global _COMMITS_SINCE_PRUNE
+    with _LOCK:
+        _COMMITS_SINCE_PRUNE = 0
     records = _read_records()
     if not records:
         return 0

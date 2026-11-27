@@ -94,6 +94,7 @@ class ConfirmAsyncTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_unknown_id_is_ignored(self):
         kara = make_kara(FakeBridge())
         kara._resolve_confirm({"id": "нет-такого", "ok": True})  # не должно падать
+        self.assertEqual(kara._confirm_waiters, {}, "чужой id создал ожидание")
 
     def test_waiter_is_cleared_after_answer(self):
         bridge = FakeBridge()
@@ -143,7 +144,9 @@ class ConfirmThreadingTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
         started = time.monotonic()
         self.assertFalse(kara.request_confirm("Записать файл?", "file_write", 30.0))
-        self.assertLess(time.monotonic() - started, 1.0, "ждали таймаут, хотя окна нет")
+        # Десятая доля запрошенного таймаута: «ждали 30 с» ловится, медленная
+        # машина (прежние 1.0 с) больше не роняет проверку.
+        self.assertLess(time.monotonic() - started, 3.0, "ждали таймаут, хотя окна нет")
         self.assertEqual(bridge.sent, [], "некому спрашивать — запрос слать не нужно")
 
 

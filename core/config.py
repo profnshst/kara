@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import threading
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -8,6 +9,11 @@ from dotenv import load_dotenv
 from . import log, paths, secret
 
 _log = log.get("kara.config")
+
+#: Кэш настроек: ключ (путь, mtime_ns, размер) → значения. Замок нужен потому,
+#: что load_settings зовут и из рабочего потока (след источников), и из цикла.
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict = {}
 
 
 def load_env_file(path=None) -> str:
@@ -613,16 +619,36 @@ def apply_settings(patch, base=None):
 
 
 def load_settings():
+    """Настройки с диска (с кэшем по mtime+размеру файла).
+
+    Кэш появился после аудита 27.11.2026: ``load_settings`` зовётся на каждом
+    ходу (след источников) и из трея, а каждое чтение — это открытие файла и
+    ``json.loads``. Ключ включает путь (проверки подменяют каталог данных) и
+    пару (mtime, размер): правка файла снаружи кэш сбрасывает, а свой
+    ``save_settings`` чистит его явно.
+    """
+    target = paths.resolve("settings.json")
+    try:
+        info = target.stat()
+        key = (str(target), info.st_mtime_ns, info.st_size)
+    except OSError:
+        key = (str(target), None, None)
+    with _CACHE_LOCK:
+        cached = _CACHE.get(key)
+        if cached is not None:
+            return dict(cached)
     s = dict(DEFAULTS)
     raw = paths.read_text("settings.json")
-    if raw is None:
-        return s
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return s
-    if isinstance(data, dict):
-        s, _ = apply_settings(data, s)
+    if raw is not None:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            s, _ = apply_settings(data, s)
+    with _CACHE_LOCK:
+        _CACHE.clear()
+        _CACHE[key] = dict(s)
     return s
 
 
@@ -634,3 +660,5 @@ def save_settings(s):
         json.dumps(s, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     os.replace(temp, target)
+    with _CACHE_LOCK:
+        _CACHE.clear()

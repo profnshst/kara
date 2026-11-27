@@ -1163,10 +1163,6 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("Автодок", result["reason"], "не ясно, на какой странице искали")
 
-    def test_search_action_passes_url(self):
-        # Перенесено в BrowserActionTests: здесь нет ни FakeBrowser, ни make_kara.
-        pass
-
 
 class BridgeSanitizerTests(unittest.TestCase):
     """Мост — последний рубеж: разметка вызова не уходит клиенту ни при каком пути."""

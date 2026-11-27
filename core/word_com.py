@@ -136,26 +136,73 @@ def _owner_lock_file(path: Path) -> Path:
     return path.with_name("~$" + path.name[2:])
 
 
-def _document_busy(path: Path) -> bool:
-    """Документ занят: открыт в Word (есть «~$»-файл) или недоступен на запись."""
+def _word_alive() -> bool:
+    """Есть ли сейчас ЖИВОЙ процесс Word (Word при этом не запускаем).
+
+    `_word_pids_fast` отвечает через tasklist за 0,1–0,3 с и на неудаче отдаёт
+    [-1] («не знаю, считай что есть») — здесь это то, что нужно: сомнение
+    трактуем в пользу «Word жив».
+    """
     try:
-        if _owner_lock_file(path).exists():
-            return True
-    except OSError:
-        pass
-    try:
-        with open(str(path), "r+b"):
-            return False
-    except OSError:
+        return bool(_word_pids_fast())
+    except Exception as e:  # noqa: BLE001 — не смогли посмотреть: осторожничаем
+        _log.debug("Не смогла проверить процессы Word: %s", e.__class__.__name__)
         return True
 
 
-def _require_free(path: Path) -> None:
-    """Перед запуском Word: документ не должен быть открыт в Word."""
-    if _document_busy(path):
-        raise DocError(
-            "Документ «%s» открыт в Word — закрой его и повтори" % path.name
+def _document_problem(path: Path) -> str:
+    """Почему с документом работать нельзя ("" — можно).
+
+    «~$имя.docx» — служебный файл Word, но он остаётся и после аварийного
+    убийства Word (`taskkill /F` не даёт Word убрать свой lock, и это делает
+    тот же модуль на таймауте) и после падения Word. Поэтому одного наличия
+    файла мало: занятым считаем только при ЖИВОМ процессе Word, а устаревший
+    lock убираем сами — иначе владелец упирается в «закрой Word», которого
+    закрывать нечего, и не находит скрытый «~$»-файл (находка 27.11.2026).
+    """
+    lock = _owner_lock_file(path)
+    try:
+        has_lock = lock.exists()
+    except OSError:
+        has_lock = False
+    if has_lock:
+        if _word_alive():
+            return "Документ «%s» открыт в Word — закрой его и повтори" % path.name
+        try:
+            lock.unlink()
+            _log.info("Убран устаревший файл блокировки Word: %s", lock.name)
+        except OSError as e:
+            _log.debug("Устаревший lock не убрался (%s): %s", lock.name, e.__class__.__name__)
+            return (
+                "Документ «%s» заблокирован: Word не запущен, но рядом остался "
+                "служебный файл «%s» — удали его и повтори" % (path.name, lock.name)
+            )
+    try:
+        with open(str(path), "r+b"):
+            pass
+    except PermissionError as e:
+        # Windows различает отказ прав (5) и «файл занят» (32): советы разные.
+        if getattr(e, "winerror", None) == 32 or "being used" in str(e).lower():
+            return "Документ «%s» занят другой программой — закрой его и повтори" % path.name
+        return (
+            "Документ «%s» защищён от записи: снимите атрибут «только чтение» "
+            "(или сохраните копию под другим именем)" % path.name
         )
+    except OSError:
+        return "Документ «%s» недоступен для записи — проверь права на папку" % path.name
+    return ""
+
+
+def _document_busy(path: Path) -> bool:
+    """Занят ли документ (совместимость): см. _document_problem."""
+    return bool(_document_problem(path))
+
+
+def _require_free(path: Path) -> None:
+    """Перед запуском Word: документ не должен быть занят, а файл — только для чтения."""
+    problem = _document_problem(path)
+    if problem:
+        raise DocError(problem)
 
 
 #: Признаки «файл занят» в сообщении COM/Word — отдаём понятный текст.

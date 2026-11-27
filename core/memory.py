@@ -378,6 +378,10 @@ def _write_sections(data: dict) -> None:
         # зависеть от платформы (в блокноте CRLF тоже читается).
         with temp.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(_render_sections(data))
+            # fsync до replace: без него после сбоя питания поверх памяти мог
+            # встать пустой или обрезанный файл (находка 27.11.2026).
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(temp, target)
     except OSError as e:
         try:
@@ -388,21 +392,62 @@ def _write_sections(data: dict) -> None:
         raise MemoryError("Не удалось сохранить память: %s" % e.__class__.__name__) from e
 
 
+#: Сколько поколений копии держим: memory.md.bak (свежая) и memory.md.bak.1.
+#: Одного поколения мало: следующая уборка затирала единственную копию.
+BACKUP_GENERATIONS = 2
+
+
+def _backup_paths() -> list:
+    """Пути копий от свежей к старой: memory.md.bak, memory.md.bak.1, …"""
+    base = file_path()
+    return [
+        base.with_name(base.name + ".bak" + ("" if index == 0 else ".%d" % index))
+        for index in range(BACKUP_GENERATIONS)
+    ]
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Пишет байты через временный файл рядом + fsync + os.replace."""
+    temp = path.with_name(path.name + ".tmp")
+    try:
+        with temp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temp, path)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def backup() -> str:
-    """Копия файла рядом (memory.md.bak) перед уборкой. Пусто — копировать нечего."""
+    """Копия файла рядом (memory.md.bak) перед уборкой. Пусто — копировать нечего.
+
+    Копия пишется атомарно (временный файл + fsync + replace): обрезанной копии,
+    которая выглядит рабочей, быть не должно. Поколений — BACKUP_GENERATIONS:
+    свежая в memory.md.bak, предыдущая в memory.md.bak.1.
+    """
     try:
         data = file_path().read_bytes()
     except OSError:
         return ""
     if not data:
         return ""
-    target = file_path().with_name(file_path().name + ".bak")
+    generations = _backup_paths()
     try:
-        target.write_bytes(data)
+        # Сдвигаем поколения (самое старое теряется): .bak → .bak.1
+        for older, newer in zip(reversed(generations[1:]), reversed(generations[:-1])):
+            if newer.exists():
+                os.replace(newer, older)
+        _write_bytes_atomic(generations[0], data)
     except OSError as e:
         _log.warning("Память: копия не сделана (%s)", e.__class__.__name__)
         return ""
-    return str(target)
+    _log.info("Память: копия для отката обновлена (поколений: %d)", len(generations))
+    return str(generations[0])
 
 
 # --- архив памяти (просьба владельца 21.11.2026) --------------------------

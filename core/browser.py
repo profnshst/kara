@@ -606,9 +606,17 @@ def headless_data_dir() -> str:
 def _launch_args(path: str, port: int, data_dir: str, profile: str, visible: bool) -> list:
     """Командная строка запуска Edge. Видимость — единственное отличие.
 
-    `--remote-allow-origins=*` нужен с Chrome/Edge 111+: без него WebSocket CDP
-    отбивает соединение (владелец, Edge 157). Профиль Кары (`edge-profile`) при
-    этом НЕ пересоздаётся: входы владельца в нём сохраняются между запусками.
+    Раньше здесь стоял `--remote-allow-origins=*`. Он снимает защиту Edge от
+    WebSocket-подключений к DevTools с ЛЮБЫМ заголовком Origin — то есть любая
+    открытая в этом же браузере страница (или локальный процесс, знающий порт)
+    могла подключиться к CDP и действовать в профиле владельца с его входами.
+    Флаг был не нужен: наш клиент (websockets, core/browser.py:1900) Origin не
+    отправляет вовсе, а Edge отбивает только запросы С Origin. Проверено живьём
+    27.11.2026: headless Edge с временным профилем, запуск без флага — рукопожатие
+    CDP проходит, страница открывается и читается.
+
+    Профиль Кары (`edge-profile`) при этом НЕ пересоздаётся: входы владельца в нём
+    сохраняются между запусками.
     """
     args = [
         path,
@@ -617,7 +625,6 @@ def _launch_args(path: str, port: int, data_dir: str, profile: str, visible: boo
         "--profile-directory=%s" % (profile or "Default"),
         "--no-first-run",
         "--no-default-browser-check",
-        "--remote-allow-origins=*",
     ]
     if not visible:
         args.append("--headless=new")

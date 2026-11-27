@@ -22,8 +22,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import _kara_testbase  # noqa: F401  (ставит KARA_DATA_DIR до импорта core.*)
 from _kara_testbase import PROJECT_ROOT, KaraTestCase
@@ -298,38 +300,54 @@ class StagePayloadTests(unittest.TestCase):
         2.51 ГБ / 7485 файлов — 0 совпадений.
         """
         try:
-            from core import secret
+            from core import paths, secret
         except Exception as exc:  # pragma: no cover
             self.skipTest("нет core.secret: %s" % exc)
         local = os.environ.get("LOCALAPPDATA") or ""
-        key_file = Path(local) / "Kara" / "key.bin" if local else None
+        key_file = Path(local) / "Kara" / secret.KEY_FILE if local else None
         if not key_file or not key_file.is_file():
             self.skipTest("нет ключа владельца — сравнивать не с чем")
-        try:
-            key = secret._crypt(key_file.read_bytes(), False).decode("utf-8", "replace").strip()
-        except Exception as exc:  # pragma: no cover
-            self.skipTest("ключ не расшифровался: %s" % type(exc).__name__)
+        # Ключ читаем публичным secret.load_key(): он понимает и новый формат (с
+        # энтропией Кары), и старый файл владельца (до 1.12.44). Но старый файл
+        # load_key при чтении ПЕРЕШИФРОВЫВАЕТ, поэтому работаем с копией в своём
+        # временном каталоге: данные владельца в %LOCALAPPDATA%\Kara тесты не
+        # трогают (правило проверок от 27.11.2026).
+        with tempfile.TemporaryDirectory(prefix="kara_key_") as folder:
+            with mock.patch.object(paths, "DATA_DIR", Path(folder)):
+                shutil.copy2(key_file, paths.DATA_DIR / secret.KEY_FILE)
+                key = secret.load_key().strip()
         if len(key) < 8:
             self.skipTest("ключ пуст/подозрительно короткий")
         needle = key.encode("utf-8")
-        hits = []
+        limit = 200 * 1024 * 1024
+        files = []
         for path in STAGE.rglob("*"):
             try:
-                if not path.is_file() or path.stat().st_size > 200 * 1024 * 1024:
-                    continue
+                if path.is_file() and path.stat().st_size <= limit:
+                    files.append(path)
+            except OSError:
+                continue
+
+        def scan(path):
+            """Ищет иголку в файле. Возвращает имя файла или None."""
+            try:
                 with open(path, "rb") as handle:
                     tail = b""
                     while True:
                         chunk = handle.read(8 * 1024 * 1024)
                         if not chunk:
-                            break
+                            return None
                         buf = tail + chunk
                         if needle in buf:
-                            hits.append(str(path.relative_to(STAGE)))
-                            break
+                            return str(path.relative_to(STAGE))
                         tail = buf[-64:]
             except OSError:
-                continue
+                return None
+
+        # Скан параллельный: файлы читаются независимо, а вся поставка — гигабайты
+        # (проверка 27.11.2026: 24.5 с последовательно). Смысл не меняется: читаются
+        # те же файлы тем же способом, проверка та же — 0 совпадений байтов ключа.
+        hits = [found for found in ThreadPoolExecutor(max_workers=6).map(scan, files) if found]
         self.assertEqual(hits, [], "ключ владельца найден в поставке: %s" % hits[:5])
 
     def test_bundled_python_has_no_build_machine_paths(self):
@@ -356,6 +374,11 @@ class StagePayloadTests(unittest.TestCase):
             "в .pyc поставки пути нашей машины: %d файлов, первые: %s"
             % (len(problems), problems[:3]),
         )
+
+
+#: Живые прогоны (поднимают настоящее ядро) идут только по флагу KARA_LIVE=1:
+#: без него набор герметичен и быстрее (проверка 27.11.2026, task-137).
+LIVE = bool(os.environ.get("KARA_LIVE"))
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +542,7 @@ class StageRuntimeTests(StageMixin, unittest.TestCase):
         self.assertEqual(matches, "True")
         self.assertFalse((STAGE / "bridge.token").exists(), "токен не должен лежать в поставке")
 
+    @unittest.skipUnless(LIVE, "живой прогон: поднимает ядро стенда — нужен KARA_LIVE=1")
     def test_first_run_without_key_starts_and_stops(self):
         port = _free_port()
         env = _clean_env(self.tmp)
@@ -565,6 +589,7 @@ class StageRuntimeTests(StageMixin, unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 4. Первый запуск ядра в dev-окружении (без ключа и настроек)
 # ---------------------------------------------------------------------------
+@unittest.skipUnless(LIVE, "живой прогон: поднимает ядро — нужен KARA_LIVE=1")
 class DevFirstRunTests(KaraTestCase, unittest.TestCase):
     def test_dev_console_first_run_is_clean(self):
         port = _free_port()

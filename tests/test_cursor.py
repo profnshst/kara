@@ -10,6 +10,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -208,6 +209,40 @@ class ScreenWatchTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         frame = screen_watch.grab_frame(lambda: img)
         self.assertEqual(len(frame), screen_watch.GRID[0] * screen_watch.GRID[1])
         self.assertTrue(all(abs(v - 200.0) < 1e-6 for v in frame))
+
+    def test_box_resize_matches_slow_path(self):
+        """Быстрый путь (resize BOX) даёт те же средние, что и цикл по пикселям."""
+        from PIL import Image
+
+        img = Image.new("L", screen_watch.FRAME_SIZE)
+        width, height = screen_watch.FRAME_SIZE
+        img.putdata([(x * 255) // (width - 1) for _y in range(height) for x in range(width)])
+        fast = screen_watch.grab_frame(lambda: img)
+        slow = screen_watch._cells_by_loop(img.resize(screen_watch.FRAME_SIZE))
+        self.assertEqual(len(fast), len(slow))
+        for got, expected in zip(fast, slow):
+            self.assertAlmostEqual(got, expected, delta=1.5)
+
+
+class CursorScreenGeometryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Экран — виртуальный рабочий стол, а не первый монитор (task-135, находка 9)."""
+
+    def test_driver_uses_virtual_desktop_metrics(self):
+        metrics = {
+            cursor_mod.SM_XVIRTUALSCREEN: -1920,
+            cursor_mod.SM_YVIRTUALSCREEN: 0,
+            cursor_mod.SM_CXVIRTUALSCREEN: 4480,
+            cursor_mod.SM_CYVIRTUALSCREEN: 1440,
+        }
+        driver = cursor_mod.Driver.__new__(cursor_mod.Driver)  # без настоящего user32
+        driver.user32 = SimpleNamespace(GetSystemMetrics=lambda index: metrics.get(index, 0))
+        self.assertEqual(driver.screen_size(), (4480, 1440))
+        self.assertEqual(driver.screen_rect(), (-1920, 0, 2560, 1440))
+
+    def test_fake_driver_screen_rect_honours_origin(self):
+        drv = cursor_mod.FakeDriver(screen=(100, 80), origin=(-100, 0))
+        self.assertEqual(drv.screen_rect(), (-100, 0, 0, 80))
+        self.assertEqual(drv.screen_size(), (100, 80))
 
 
 class CursorWiringTests(_kara_testbase.KaraTestCase, unittest.TestCase):

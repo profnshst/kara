@@ -12,8 +12,11 @@
 Тесты герметичны: команды и процессы подменяются, ничего в системе не запускается.
 """
 
+import asyncio
+import json
 import subprocess
 import sys
+import threading
 import time
 import types
 import unittest
@@ -24,9 +27,40 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _kara_testbase  # noqa: E402
 
+from core import bridge as bridge_mod  # noqa: E402
 from core import browser as browser_mod  # noqa: E402
+from core import config  # noqa: E402
+from core import llm as llm_mod  # noqa: E402
+from core import main as main_mod  # noqa: E402
+from core import sources  # noqa: E402
 from core import tools as T  # noqa: E402
 from core.tools.dispatch import Dispatcher, ToolContext, ToolSpec  # noqa: E402
+
+
+def _pid_alive(pid: int) -> bool:
+    """Жив ли процесс: спрашиваем Windows, а не полагаемся на свои догадки."""
+    done = subprocess.run(
+        ["tasklist", "/FI", "PID eq %d" % pid, "/NH"],
+        capture_output=True,
+        text=True,
+    )
+    return str(pid) in (done.stdout or "")
+
+
+class FakeClient:
+    """Подставной клиент моста: умеет падать и подвисать."""
+
+    def __init__(self, fail=False, delay=False):
+        self.fail = fail
+        self.delay = delay
+        self.sent = []
+
+    async def send(self, data):
+        if self.fail:
+            raise ConnectionResetError("обрыв")
+        if self.delay:
+            await asyncio.sleep(5)
+        self.sent.append(data)
 
 
 class FakeProcess:
@@ -93,7 +127,9 @@ class CancelFlagTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_timeout_sets_the_flag_and_refuses(self):
         dispatcher = self.make_dispatcher()
         result = dispatcher.run("slow_probe", {})
-        self.assertIn("не успел", result)
+        self.assertIn("не успела", result)
+        self.assertNotIn("был остановлен", result,
+                         "обещать «остановила» нельзя: обработчик ещё жив (аудит 27.11.2026)")
         self.assertIs(dispatcher.ctx.extra.get("cancel"), True,
                       "после таймаута флаг обязан стоять — иначе живой обработчик не остановится")
 
@@ -115,10 +151,13 @@ class CancelFlagTests(_kara_testbase.KaraTestCase, unittest.TestCase):
                           "новый ход обязан начинаться с чистым флагом")
 
     def test_next_command_runs_after_a_timeout(self):
-        """Главная регрессия: после таймаута обычная команда обязана выполняться."""
+        """Главная регрессия: после таймаута команда выполняется В ТОМ ЖЕ ходу.
+
+        Раньше флаг жил до конца хода, и любая следующая команда отвечала
+        «Остановлено пользователем» (находка аудита 27.11.2026).
+        """
         dispatcher = self.make_dispatcher()
         dispatcher.run("slow_probe", {})
-        dispatcher.start_turn()
         result = dispatcher.run("run_command", {"command": "echo привет"})
         self.assertNotIn("Остановлено пользователем", result)
         self.assertIn("привет", result)
@@ -237,6 +276,236 @@ class KillOwnTreeTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             note = browser_mod._kill_own_tree(types.SimpleNamespace(pid=1))
         self.assertFalse(run.called)
         self.assertTrue(note)
+
+
+class ShutdownStopsToolTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Штатный выход гасит работающий инструмент (находка аудита 27.11.2026)."""
+
+    def test_shutdown_asks_the_dispatcher_to_stop(self):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara._closed = False
+        kara._closing = False
+        kara.settings = {}
+        kara.mic = types.SimpleNamespace(is_active=False)
+        kara.llm = types.SimpleNamespace(save_history=lambda: None)
+        reasons = []
+        kara._dispatcher = types.SimpleNamespace(stop=lambda reason="": reasons.append(reason))
+
+        async def noop(*args, **kwargs):
+            return None
+
+        with mock.patch.object(main_mod.Kara, "_stop_mouse_ptt", lambda self: None), \
+                mock.patch.object(main_mod.Kara, "_stop_browser", lambda self: None), \
+                mock.patch.object(main_mod.audio, "stop", lambda: None), \
+                mock.patch.object(main_mod.Kara, "stop", noop):
+            asyncio.run(kara.shutdown(notify_gui=False))
+        self.assertEqual(reasons, ["выход"], "выход обязан погасить инструмент")
+
+    @unittest.skipUnless(sys.platform == "win32", "проверяем процессы Windows")
+    def test_long_command_dies_on_shutdown(self):
+        """Длинная команда + штатный выход → процесс не остаётся сиротой."""
+        T.register_builtin()
+        ctx = ToolContext(workdir=self.tmp, mode="sandbox", confirm=lambda *a, **k: True)
+        dispatcher = Dispatcher(ctx)
+        box = {}
+
+        def call():
+            try:
+                box["out"] = dispatcher.run(
+                    "run_command",
+                    {"command": "powershell -NoProfile -Command Start-Sleep -Seconds 30"},
+                )
+            except Exception as e:  # noqa: BLE001 — ожидаемый отказ после стопа
+                box["err"] = e
+
+        worker = threading.Thread(target=call, daemon=True)
+        worker.start()
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and dispatcher._proc is None:
+            time.sleep(0.05)
+        self.assertIsNotNone(dispatcher._proc, "длинная команда не запустилась")
+        pid = dispatcher._proc.pid
+        # Это ровно то, что теперь делает shutdown().
+        dispatcher.stop("выход")
+        worker.join(15.0)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.1)
+        self.assertFalse(_pid_alive(pid), "процесс %s пережил выход Кары" % pid)
+
+
+class HotkeyGuardTests(unittest.TestCase):
+    """Исключение в хуке клавиатуры не убивает остальные нажатия."""
+
+    def make_handler(self, events):
+        loop = types.SimpleNamespace(
+            call_soon_threadsafe=lambda fn, *a: fn(*a)
+        )
+        return main_mod.make_key_handler(
+            {"ptt": "f9", "see": "f10", "clip": "f8"},
+            loop,
+            types.SimpleNamespace(put_nowait=events.append),
+            {"t": 0.0},
+            {"t": 0.0},
+        )
+
+    def test_exception_does_not_break_the_next_key(self):
+        events = []
+        handler = self.make_handler(events)
+        with self.assertLogs("kara.main", level="ERROR"):
+            # У события нет .name — внутри обработчика будет исключение.
+            handler(types.SimpleNamespace(event_type="down"))
+        handler(types.SimpleNamespace(name="f9", event_type="down", scan_code=0))
+        self.assertEqual(events, ["press"], "после исключения хук обязан работать дальше")
+
+    def test_see_and_clip_still_reach_the_queue(self):
+        events = []
+        handler = self.make_handler(events)
+        handler(types.SimpleNamespace(name="f10", event_type="down", scan_code=68))
+        handler(types.SimpleNamespace(name="f8", event_type="down", scan_code=66))
+        self.assertEqual(events, ["see", "clip"])
+
+
+class BridgeDropTests(unittest.TestCase):
+    """Мёртвый клиент моста убирается, живые не страдают (аудит 27.11.2026)."""
+
+    def test_broken_client_is_dropped(self):
+        bridge = bridge_mod.Bridge("127.0.0.1", 0)
+        good = FakeClient()
+        bad = FakeClient(fail=True)
+        bridge._clients = {good, bad}
+        with self.assertLogs("kara.bridge", level="WARNING") as logs:
+            asyncio.run(bridge.send({"type": "state", "state": "idle"}))
+        self.assertEqual(bridge._clients, {good}, "битый клиент должен уйти из набора")
+        self.assertEqual(len(good.sent), 1, "живой клиент обязан получить сообщение")
+        self.assertTrue(any("отключён" in line for line in logs.output), logs.output)
+
+    def test_send_to_broken_client_is_logged(self):
+        bridge = bridge_mod.Bridge("127.0.0.1", 0)
+        bad = FakeClient(fail=True)
+        bridge._clients = {bad}
+        with self.assertLogs("kara.bridge", level="WARNING"):
+            asyncio.run(bridge.send_to(bad, {"type": "state"}))
+        self.assertEqual(bridge._clients, set())
+
+    def test_cancelled_broadcast_keeps_clients(self):
+        """Отмена самой рассылки — не вина клиента: из набора не убираем."""
+
+        async def scenario():
+            bridge = bridge_mod.Bridge("127.0.0.1", 0)
+            slow = FakeClient(delay=True)
+            bridge._clients = {slow}
+            task = asyncio.ensure_future(bridge.send({"type": "state"}))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            return bridge, slow
+
+        bridge, slow = asyncio.run(scenario())
+        self.assertEqual(bridge._clients, {slow})
+
+
+class SettingsCacheTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Кэш настроек по (mtime, размер) с явной инвалидацией (аудит 27.11.2026)."""
+
+    def test_new_value_after_save(self):
+        config.save_settings({**config.DEFAULTS, "sources_depth": 4})
+        self.assertEqual(config.load_settings()["sources_depth"], 4)
+        config.save_settings({**config.DEFAULTS, "sources_depth": 5})
+        self.assertEqual(config.load_settings()["sources_depth"], 5,
+                         "после save_settings кэш обязан отдать новое значение")
+
+    def test_callers_cannot_spoil_the_cache(self):
+        config.save_settings({**config.DEFAULTS, "sources_depth": 4})
+        first = config.load_settings()
+        first["sources_depth"] = 1
+        self.assertEqual(config.load_settings()["sources_depth"], 4,
+                         "правка возвращённого словаря не должна портить кэш")
+
+    def test_second_call_does_not_read_the_file(self):
+        config.save_settings(dict(config.DEFAULTS))
+        config.load_settings()
+        with mock.patch.object(config.paths, "read_text") as read:
+            config.load_settings()
+        self.assertFalse(read.called, "повторный вызов обязан брать значение из кэша")
+
+    def test_change_from_outside_is_picked_up(self):
+        config.save_settings({**config.DEFAULTS, "sources_depth": 2})
+        self.assertEqual(config.load_settings()["sources_depth"], 2)
+        path = config.paths.resolve("settings.json")
+        path.write_text(
+            json.dumps({**config.DEFAULTS, "sources_depth": 5}), encoding="utf-8"
+        )
+        self.assertEqual(config.load_settings()["sources_depth"], 5,
+                         "правка файла снаружи должна сбрасывать кэш")
+
+
+class SourcesPruneCadenceTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Уборка следа — не на каждом ходу (аудит 27.11.2026)."""
+
+    def setUp(self):
+        super().setUp()
+        sources.reset_buffer()
+        sources._COMMITS_SINCE_PRUNE = 0
+        self.addCleanup(sources.reset_buffer)
+
+    def test_usual_turn_does_not_read_the_whole_trace(self):
+        sources.add("search", query="раз", urls=["https://example.com/1"])
+        with mock.patch.object(sources, "prune") as prune, \
+                mock.patch.object(sources, "_read_records",
+                                  side_effect=AssertionError("весь файл читать не должны")):
+            record = sources.commit()
+        self.assertIsNotNone(record)
+        self.assertFalse(prune.called, "на обычном ходу уборка не нужна")
+
+    def test_prune_runs_once_per_cadence(self):
+        with mock.patch.object(sources, "prune") as prune:
+            for number in range(sources.PRUNE_EVERY):
+                sources.add("search", query="раз", urls=["https://example.com/%d" % number])
+                sources.commit()
+        self.assertEqual(prune.call_count, 1,
+                         "уборка ожидается раз в PRUNE_EVERY записей")
+
+
+class HistoryLimitTests(unittest.TestCase):
+    """История ограничена и по объёму знаков (аудит 27.11.2026)."""
+
+    def make_llm(self):
+        llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        llm._history = [{"role": "system", "content": "ты Кара"}]
+        return llm
+
+    def test_char_limit_keeps_the_newest(self):
+        llm = self.make_llm()
+        for number in range(160):
+            llm._history.append(
+                {"role": "assistant", "content": ("ответ%03d " % number) + "я" * 990}
+            )
+        llm._trim_history()
+        total = sum(len(str(m.get("content") or "")) for m in llm._history)
+        self.assertLessEqual(total, llm_mod.HISTORY_CHAR_LIMIT + 1000,
+                             "история обязана укладываться в потолок знаков")
+        self.assertEqual(llm._history[0]["role"], "system")
+        self.assertIn("ответ159", llm._history[-1]["content"], "свежий ответ обязан остаться")
+        self.assertLess(len(llm._history), 160)
+
+    def test_number_limit_still_holds(self):
+        llm = self.make_llm()
+        for _ in range(300):
+            llm._history.append({"role": "user", "content": "коротко"})
+        llm._trim_history()
+        self.assertLessEqual(len(llm._history), llm_mod.MAX_HISTORY + 1)
+
+    def test_tool_images_are_cleared_in_finally(self):
+        source = Path(llm_mod.__file__).read_text(encoding="utf-8")
+        block = source.split("if self.tool_images:")[1][:1500]
+        self.assertIn("try:", block)
+        self.assertIn("finally:", block)
+        self.assertIn("self.tool_images = []", block)
+        self.assertLess(block.index("finally:"), block.index("self.tool_images = []"))
 
 
 if __name__ == "__main__":

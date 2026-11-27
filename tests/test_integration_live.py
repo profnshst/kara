@@ -24,6 +24,10 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 import _kara_testbase  # noqa: F401
+
+#: Живые прогоны (поднимают настоящее ядро) идут только по флагу:
+#: без него набор герметичен и быстрее (проверка 27.11.2026, task-137).
+LIVE = bool(os.environ.get("KARA_LIVE"))
 from _kara_testbase import PROJECT_ROOT
 
 TOKEN = "live-smoke-token-0123456789abcdef"
@@ -38,6 +42,7 @@ def _free_port() -> int:
         sock.close()
 
 
+@unittest.skipUnless(LIVE, "живой прогон: поднимает настоящее ядро — нужен KARA_LIVE=1")
 class LiveCoreSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

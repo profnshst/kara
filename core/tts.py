@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import edge_tts
@@ -171,9 +172,78 @@ LOCAL_VOICE_WARM_TIMEOUT = 90.0
 #: дёргать службу на каждом ходу незачем (замеры: загрузка 11–31 с, простой
 #: 181–183 с — пауза в разговоре не должна наказывать следующий ответ).
 LOCAL_VOICE_HEALTH_INTERVAL = 5.0
+#: Сколько раз пробовать /say, если служба ответила 503 «занято»: второй раз
+#: после короткого ожидания. Больше нельзя — это уже задержка ответа.
+LOCAL_VOICE_BUSY_ATTEMPTS = 2
 #: Предел фрагмента локального синтеза, знаков: длинное предложение режем по
 #: запятым, чтобы первый кусок был коротким и звук пошёл почти сразу.
 LOCAL_STREAM_MAX_FRAGMENT = 200
+
+# --- свой пул потоков для локальной службы -----------------------------------
+# Зачем отдельный пул. asyncio.wait_for отменяет future, но НЕ убивает поток в
+# ThreadPoolExecutor: блокирующий urllib продолжает ждать ответ, а служба в это
+# время честно синтезирует (до 45–60 с). В общем пуле такие «зависшие» синтезы
+# вычерпывали потоки у STT (main.py), воспроизведения и player.close — и весь
+# голосовой ход вставал (находка аудита task-124). Свои два потока изолируют
+# сбой локали от остального тракта; при обрыве запроса поток освобождается
+# быстрее (см. LocalVoice.abort).
+LOCAL_VOICE_POOL_WORKERS = 2
+_LOCAL_POOL = None
+_LOCAL_POOL_LOCK = threading.Lock()
+
+
+def _local_pool() -> ThreadPoolExecutor:
+    """Пул для обращений к локальной службе (создаётся один раз)."""
+    global _LOCAL_POOL
+    with _LOCAL_POOL_LOCK:
+        if _LOCAL_POOL is None:
+            _LOCAL_POOL = ThreadPoolExecutor(
+                max_workers=LOCAL_VOICE_POOL_WORKERS,
+                thread_name_prefix="kara-local-voice",
+            )
+        return _LOCAL_POOL
+
+
+def _retry_after_seconds(error) -> float:
+    """Сколько просила подождать служба (заголовок Retry-After у 503 «занято»)."""
+    try:
+        value = float(error.headers.get("Retry-After") or 0)
+    except (TypeError, ValueError, AttributeError):
+        value = 0.0
+    return min(max(value, 0.5), 3.0)
+
+
+def _abort_local(client) -> bool:
+    """Обрывает незавершённый запрос к службе, если клиент это умеет."""
+    abort = getattr(client, "abort", None)
+    if not callable(abort):
+        return False
+    try:
+        return bool(abort())
+    except Exception:  # noqa: BLE001 — обрыв не важнее ответа
+        return False
+
+
+def _discard_task(task) -> None:
+    """Гасит заранее запущенную задачу: отменяет и «съедает» её исключение.
+
+    Иначе отменённый синтез продолжает занимать поток, а asyncio пишет «Task
+    exception was never retrieved» (находка аудита task-124: выброшенный фрагмент
+    досинтезировался на GPU).
+    """
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+        return
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:  # noqa: BLE001 — задача уже мертва
+        pass
+
+
 #: Границы предложений (разделитель остаётся в конце фрагмента).
 _SENTENCE_END_RE = re.compile(r"(?<=[.!?…])[ \t\n]+")
 #: Внутри длинного предложения режем по запятым, точкам с запятой и двоеточиям.
@@ -347,6 +417,28 @@ class LocalVoice:
         env_port = str(os.environ.get("KARA_LOCAL_VOICE_PORT") or "").strip()
         self.port = int(port or env_port or LOCAL_VOICE_PORT)
         self._token = None
+        #: Ответы службы «в полёте»: их закрывает abort() (таймаут фрагмента).
+        self._responses = set()
+        self._abort_lock = threading.Lock()
+
+    def abort(self) -> bool:
+        """Обрывает незавершённые запросы к службе: их ответ уже не нужен.
+
+        Отменить поток пула нельзя, поэтому таймаут фрагмента закрывает сам
+        ответ: urllib выходит сразу, поток освобождается под следующий фрагмент,
+        а не ждёт конца синтеза (находка аудита task-124).
+        """
+        with self._abort_lock:
+            responses = list(self._responses)
+            self._responses.clear()
+        for response in responses:
+            try:
+                response.close()
+            except Exception:  # noqa: BLE001 — ответ мог закрыться сам
+                pass
+        if responses:
+            _log.info("Локальный голос: оборван запрос — ответ больше не нужен")
+        return bool(responses)
 
     def token(self) -> str:
         """Токен службы из token.txt (читается один раз за жизнь объекта)."""
@@ -375,7 +467,12 @@ class LocalVoice:
         return True
 
     def _request(self, path: str, payload=None, timeout=LOCAL_VOICE_PROBE_TIMEOUT):
-        """Один запрос к службе: (код, заголовки, тело). Ошибки — наружу."""
+        """Один запрос к службе: (код, заголовки, тело). Ошибки — наружу.
+
+        На время чтения ответ регистрируется: ``abort()`` может закрыть его из
+        другого потока, и тогда чтение выходит сразу, не дожидаясь конца ответа
+        (нужно таймауту фрагмента — поток пула отменить нельзя).
+        """
         url = "http://%s:%d%s" % (LOCAL_VOICE_HOST, self.port, path)
         headers = {"X-Kara-Token": self.token()}
         data = None
@@ -385,8 +482,18 @@ class LocalVoice:
         request = urllib.request.Request(
             url, data=data, headers=headers, method="POST" if data is not None else "GET"
         )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        response = urllib.request.urlopen(request, timeout=timeout)
+        with self._abort_lock:
+            self._responses.add(response)
+        try:
             return response.status, dict(response.headers), response.read()
+        finally:
+            with self._abort_lock:
+                self._responses.discard(response)
+            try:
+                response.close()
+            except Exception:  # noqa: BLE001 — закрытие не важнее ответа
+                pass
 
     def health(self, timeout=LOCAL_VOICE_PROBE_TIMEOUT) -> dict:
         """Подробности службы; пусто — если недоступна или ответила не 200."""
@@ -405,25 +512,45 @@ class LocalVoice:
 
         Ноль конвертаций: служба отдаёт ровно тот формат, который принимает
         core/audio.py (float32 little-endian, моно, 24 кГц).
+
+        Если служба занята (503 «занято»), коротко ждём столько, сколько она
+        просила в Retry-After, и пробуем ещё раз: переключать голос на встроенный
+        посреди ответа нельзя — владелец услышит два разных голоса (находка
+        аудита task-124).
         """
-        try:
-            status, headers, body = self._request(
-                "/say", {"text": text, "format": "pcm"}, timeout=timeout
-            )
-        except urllib.error.HTTPError as e:
-            _log.info("Локальный голос ответил %s — иду следующей ступенью", e.code)
-            return None
-        except (OSError, http.client.HTTPException, ValueError) as e:
-            # ValueError — в том числе «токен не влез в заголовок»: компонент
-            # необязателен, поэтому это просто следующая ступень, а не падение.
-            _log.info(
-                "Локальный голос не ответил (%s) — иду следующей ступенью",
-                e.__class__.__name__,
-            )
+        payload = {"text": text, "format": "pcm"}
+        for attempt in range(LOCAL_VOICE_BUSY_ATTEMPTS):
+            try:
+                status, headers, body = self._request("/say", payload, timeout=timeout)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 503 and attempt + 1 < LOCAL_VOICE_BUSY_ATTEMPTS:
+                    wait = _retry_after_seconds(e)
+                    _log.info("Локальный голос занят (503) — повтор через %.1f с", wait)
+                    time.sleep(wait)
+                    continue
+                _log.info("Локальный голос ответил %s — иду следующей ступенью", e.code)
+                return None
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                # ValueError — в том числе «токен не влез в заголовок»: компонент
+                # необязателен, поэтому это просто следующая ступень, а не падение.
+                _log.info(
+                    "Локальный голос не ответил (%s) — иду следующей ступенью",
+                    e.__class__.__name__,
+                )
+                return None
+        else:
+            # Все попытки — 503: служба занята дольше, чем мы готовы ждать.
+            _log.info("Локальный голос всё время занят — иду следующей ступенью")
             return None
         if status != 200 or not body:
             _log.info("Локальный голос не дал звука (%s) — иду следующей ступенью", status)
             return None
+        if str(headers.get("X-Truncated") or "").strip() == "1":
+            # Служба честно сказала, что озвучила только начало текста: молчать
+            # об этом нельзя — владелец слышит обрывок без предупреждения
+            # (находка аудита task-124).
+            _log.warning("Локальный голос озвучил только начало текста — служба его обрезала")
         raw = numpy.frombuffer(body, dtype="<f4")
         if raw.size == 0:
             _log.info("Локальный голос вернул пустой звук — иду следующей ступенью")
@@ -889,7 +1016,7 @@ class Tts:
         loop = asyncio.get_running_loop()
         try:
             return bool(
-                await loop.run_in_executor(None, self._local_client().warm)
+                await loop.run_in_executor(_local_pool(), self._local_client().warm)
             )
         except Exception as e:  # noqa: BLE001 — компонент необязателен
             _log.info("Прогрев локального голоса не удался (%s)", e.__class__.__name__)
@@ -1076,7 +1203,7 @@ class Tts:
         loop = asyncio.get_running_loop()
         try:
             health = await asyncio.wait_for(
-                loop.run_in_executor(None, client.health),
+                loop.run_in_executor(_local_pool(), client.health),
                 LOCAL_VOICE_PROBE_TIMEOUT + 1.0,
             )
         except (asyncio.TimeoutError, Exception):  # noqa: BLE001 — необязательный компонент
@@ -1242,7 +1369,9 @@ class Tts:
         """
         limit = float(timeout or LOCAL_VOICE_SAY_TIMEOUT)
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(None, client.say_pcm, fragment)
+        # Свой пул, а не общий: см. комментарий у LOCAL_VOICE_POOL_WORKERS —
+        # «зависший» синтез иначе вычерпывал потоки у STT и воспроизведения.
+        future = loop.run_in_executor(_local_pool(), client.say_pcm, fragment)
 
         async def _explain_wait() -> None:
             await asyncio.sleep(LOCAL_VOICE_SLOW_WARN)
@@ -1255,10 +1384,16 @@ class Tts:
         try:
             return await asyncio.wait_for(future, limit)
         except asyncio.TimeoutError:
-            _log.info(
+            # Поток пула отменить нельзя, поэтому обрываем сам запрос: иначе он
+            # занимает поток до конца ответа службы (до 60 с), а служба
+            # досинтезирует звук, который уже никому не нужен. Говорим об этом
+            # честно — WARNING, а не тихая деградация.
+            aborted = _abort_local(client)
+            _log.warning(
                 "Локальный синтез не ответил за %.0f с (модель так и не загрузилась?) — "
-                "иду следующей ступенью",
+                "иду следующей ступенью%s",
                 limit,
+                ", запрос к службе оборван" if aborted else "",
             )
             raise
         finally:
@@ -1287,55 +1422,71 @@ class Tts:
             return
         client = self._local_client()
         pending = None
-        for index, fragment in enumerate(fragments):
-            # Первый фрагмент может платить за загрузку модели после простоя —
-            # ему щедрый предел; остальным хватает меньшего (модель уже в памяти).
-            limit = LOCAL_VOICE_SAY_TIMEOUT if index == 0 else LOCAL_VOICE_SAY_TIMEOUT_WARM
-            if pending is None:
-                pending = asyncio.ensure_future(
-                    self._synth_local_fragment(client, fragment, limit)
+        try:
+            for index, fragment in enumerate(fragments):
+                # Первый фрагмент может платить за загрузку модели после простоя —
+                # ему щедрый предел; остальным хватает меньшего (модель уже в памяти).
+                limit = (
+                    LOCAL_VOICE_SAY_TIMEOUT if index == 0 else LOCAL_VOICE_SAY_TIMEOUT_WARM
                 )
-            try:
-                result = await pending
-            except asyncio.CancelledError:
-                pending.cancel()
-                raise
-            except Exception as e:  # noqa: BLE001 — компонент необязателен
-                self.last_stream_remainder = " ".join(fragments[index:])
-                self.last_stream_broken = bool(index)
-                _log.info(
-                    "Локальный синтез сорвался на фрагменте %d/%d (%s) — остаток "
-                    "доберу следующей ступенью",
-                    index + 1,
-                    len(fragments),
-                    e.__class__.__name__,
-                )
-                return
-            # Следующий фрагмент — в работу заранее: он поедет, пока играет этот.
-            if index + 1 < len(fragments):
-                pending = asyncio.ensure_future(
-                    self._synth_local_fragment(
-                        client, fragments[index + 1], LOCAL_VOICE_SAY_TIMEOUT_WARM
+                if pending is None:
+                    pending = asyncio.ensure_future(
+                        self._synth_local_fragment(client, fragment, limit)
                     )
+                try:
+                    result = await pending
+                except asyncio.CancelledError:
+                    pending.cancel()
+                    raise
+                except Exception as e:  # noqa: BLE001 — компонент необязателен
+                    self.last_stream_remainder = " ".join(fragments[index:])
+                    self.last_stream_broken = bool(index)
+                    _log.info(
+                        "Локальный синтез сорвался на фрагменте %d/%d (%s) — остаток "
+                        "доберу следующей ступенью",
+                        index + 1,
+                        len(fragments),
+                        e.__class__.__name__,
+                    )
+                    return
+                # Следующий фрагмент — в работу заранее: он поедет, пока играет этот.
+                if index + 1 < len(fragments):
+                    pending = asyncio.ensure_future(
+                        self._synth_local_fragment(
+                            client, fragments[index + 1], LOCAL_VOICE_SAY_TIMEOUT_WARM
+                        )
+                    )
+                else:
+                    pending = None
+                if not result:
+                    self.last_stream_remainder = " ".join(fragments[index:])
+                    _log.info(
+                        "Локальный синтез вернул пустой фрагмент — остаток следующей ступенью"
+                    )
+                    return
+                pcm, rate = result
+                if pcm is None or len(pcm) == 0:
+                    self.last_stream_remainder = " ".join(fragments[index:])
+                    _log.info("Локальный синтез вернул пустой звук — остаток следующей ступенью")
+                    return
+                # Метки слов: локальный движок их не отдаёт, поэтому даём окну
+                # приблизительные (см. approximate_word_marks) — иначе губы двигались
+                # бы случайной «болтовнёй». Смещения копим от НАЧАЛА ОТВЕТА: окно
+                # дописывает порции через append и точку отсчёта не сбрасывает.
+                seconds = len(pcm) / float(rate or LOCAL_VOICE_RATE)
+                self.last_stream_words.extend(
+                    approximate_word_marks(fragment, seconds, self._local_word_offset)
                 )
+                self._local_word_offset += seconds
+                yield pcm, rate
+        finally:
+            # Выход по ошибке, пустому фрагменту или из-за barge-in (потребитель
+            # бросил генератор): заранее запущенный следующий синтез больше не
+            # нужен. Отменяем задачу и обрываем запрос — иначе служба досинтезирует
+            # выброшенный звук (до 45 с на GPU), а поток пула занят (находка
+            # аудита task-124).
+            if pending is not None and not pending.done():
+                _discard_task(pending)
+                _abort_local(client)
             else:
-                pending = None
-            if not result:
-                self.last_stream_remainder = " ".join(fragments[index:])
-                _log.info("Локальный синтез вернул пустой фрагмент — остаток следующей ступенью")
-                return
-            pcm, rate = result
-            if pcm is None or len(pcm) == 0:
-                self.last_stream_remainder = " ".join(fragments[index:])
-                _log.info("Локальный синтез вернул пустой звук — остаток следующей ступенью")
-                return
-            # Метки слов: локальный движок их не отдаёт, поэтому даём окну
-            # приблизительные (см. approximate_word_marks) — иначе губы двигались
-            # бы случайной «болтовнёй». Смещения копим от НАЧАЛА ОТВЕТА: окно
-            # дописывает порции через append и точку отсчёта не сбрасывает.
-            seconds = len(pcm) / float(rate or LOCAL_VOICE_RATE)
-            self.last_stream_words.extend(
-                approximate_word_marks(fragment, seconds, self._local_word_offset)
-            )
-            self._local_word_offset += seconds
-            yield pcm, rate
+                _discard_task(pending)

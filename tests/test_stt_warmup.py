@@ -134,16 +134,20 @@ class SttWarmupTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(calls, [1], "прогрев обязан создать модель")
 
-    async def test_warm_stt_swallows_errors(self):
+    async def test_warm_stt_error_does_not_break_startup(self):
+        calls = []
+
         def ensure():
+            calls.append(1)
             raise RuntimeError("модели нет")
 
         kara = self.stub_kara(ensure)
-        await kara._warm_stt()  # не бросает: запуск важнее прогрева
+        self.assertIsNone(await kara._warm_stt())  # не бросает: запуск важнее прогрева
+        self.assertEqual(calls, [1], "прогрев даже не попытался создать модель")
 
-    async def test_warm_stt_without_ensure_is_harmless(self):
+    async def test_warm_stt_without_ensure_does_not_raise(self):
         kara = main_mod.Kara.__new__(main_mod.Kara)
-        await kara._warm_stt()
+        self.assertIsNone(await kara._warm_stt())
 
     async def test_warmup_is_scheduled_at_start_and_does_not_block(self):
         """Прогрев ставится в очередь рядом с прогревом синтеза, а не ждётся."""

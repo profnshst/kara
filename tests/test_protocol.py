@@ -14,8 +14,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import _kara_testbase  # noqa: F401
-from _kara_testbase import PROJECT_ROOT
+# Модуль обязан запускаться и как `-m unittest tests.test_protocol` (аудит
+# task-136): соседние тесты вставляют каталог tests в путь, здесь этого не было
+# и модуль падал с «No module named '_kara_testbase'».
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _kara_testbase  # noqa: F401,E402  (ставит KARA_DATA_DIR до core.*)
+from _kara_testbase import PROJECT_ROOT  # noqa: E402
 
 CORE_DIR = PROJECT_ROOT / "core"
 PREVIEW = PROJECT_ROOT / "preview" / "preview.gd"
@@ -33,7 +38,10 @@ CORE_TO_GUI = {
     # Сообщение другого клиента моста (агента) показывается в окне как строка.
     "chat_user_echo",
 }
-# Сообщения окна, которые обязано понимать ядро.
+# Сообщения окна, которые обязано понимать ядро. Список — для чтения человеком;
+# проверка ниже собирает отправляемые типы ИЗ ИСХОДНИКА окна, поэтому забытое
+# здесь имя больше не прячет расхождение (аудит task-136: emergency_stop слал
+# окно, ядро его разбирало, а в списке его не было).
 GUI_TO_CORE = {
     "chat_user",
     "get_settings",
@@ -45,7 +53,13 @@ GUI_TO_CORE = {
     # Окно само сменило режим аватара (клавиша M): ядро запоминает его, чтобы
     # галочка в «Настройках…» осталась правдой (жалоба 17.11.2026).
     "avatar_mode",
+    # Двойной Esc — аварийный стоп; ядро разбирает его как kind == "emergency_stop".
+    "emergency_stop",
 }
+#: Ядро умеет и это, но отправителя нет (ветка main.py: kind == "clear_stop").
+#: Держим отдельно и НЕ требуем от окна: либо ядро уберёт ветку, либо появится
+#: кнопка «Снять стоп» — тогда имя переедет в GUI_TO_CORE.
+CORE_ONLY_RESERVED = {"clear_stop"}
 
 
 def _read(path: Path) -> str:
@@ -115,6 +129,29 @@ class ProtocolContractTests(unittest.TestCase):
         missing = GUI_TO_CORE - kinds
         self.assertEqual(missing, set(), "ядро не разбирает сообщения окна: %s" % sorted(missing))
         self.assertRegex(self.bridge, r'payload\.get\("type"\) == "ping"')
+
+    def test_window_sends_only_types_core_understands(self):
+        """Инвариант целиком: собираем типы ИЗ ИСХОДНИКА окна, а не из списка.
+
+        Иначе забытое в GUI_TO_CORE имя прячет расхождение (task-136: так и было
+        с emergency_stop — окно слало, ядро разбирало, а проверка молчала).
+        """
+        sent = set(re.findall(r'"type":\s*"([a-z_]+)"', self.preview))
+        self.assertIn("emergency_stop", sent, "окно больше не шлёт аварийный стоп?")
+        # ping/pong — служебный обмен моста, его разбирает core/bridge.py.
+        handled = set(re.findall(r'kind == "([^"]+)"', self.main)) | {"ping"}
+        missing = sent - handled
+        self.assertEqual(
+            missing, set(), "ядро не разбирает сообщения окна: %s" % sorted(missing)
+        )
+
+    def test_reserved_core_only_types_are_not_in_window_list(self):
+        """clear_stop ядро разбирает, но не шлёт никто: держим это явно, а не молча."""
+        kinds = set(re.findall(r'kind == "([^"]+)"', self.main))
+        self.assertTrue(CORE_ONLY_RESERVED <= kinds, "ядро перестало разбирать зарезервированное")
+        self.assertEqual(
+            GUI_TO_CORE & CORE_ONLY_RESERVED, set(), "зарезервированное попало в список окна"
+        )
 
     def test_window_sends_token_header(self):
         self.assertIn('"X-Kara-Token: " + token', self.preview)

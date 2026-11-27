@@ -169,6 +169,10 @@ VOICE_ENROLL_PHRASES = (
     "И последняя, третья фраза — три-пять секунд, и отпусти %s.",
 )
 VOICE_REFUSAL = "Это не голос хозяина — не выполняю."
+#: Общий предел распознавания в ходе микрофона: страховка от зависшей сборки
+#: модели. Сам предел распознавания живёт в core/stt.py (TRANSCRIBE_TIMEOUT,
+#: 25 с) — здесь чуть больше, чтобы stt.py успел сказать своё «долго думаю».
+STT_TURN_TIMEOUT = 30.0
 
 #: Папка по умолчанию для созданных Карой документов (выбор владельца).
 SAVE_DIR_NAME = "Кара"
@@ -1457,12 +1461,24 @@ class Kara:
 
     @staticmethod
     def _clamp_cursor(driver, x: int, y: int) -> tuple:
-        """Координаты не выходят за экран: курсор нельзя «потерять» за краем."""
+        """Координаты не выходят за экран: курсор нельзя «потерять» за краем.
+
+        Границы берём у ВИРТУАЛЬНОГО рабочего стола: у монитора слева или сверху
+        от основного начало координат отрицательное, и «0..ширина» его отрезает —
+        действие на втором экране прижималось к первому.
+        """
         try:
-            cx, cy = driver.screen_size()
-        except Exception:  # noqa: BLE001 — без размера экрана не клампим
-            return int(x), int(y)
-        return max(0, min(int(x), cx - 1)), max(0, min(int(y), cy - 1))
+            left, top, right, bottom = driver.screen_rect()
+        except Exception:  # noqa: BLE001 — без границ экрана не клампим
+            try:
+                cx, cy = driver.screen_size()
+            except Exception:  # noqa: BLE001
+                return int(x), int(y)
+            left, top, right, bottom = 0, 0, cx, cy
+        return (
+            max(int(left), min(int(x), int(right) - 1)),
+            max(int(top), min(int(y), int(bottom) - 1)),
+        )
 
     def _collect_links(self, raw) -> tuple:
         """Проверяет ссылки от модели: схема, дубли, лимит, известность."""
@@ -1797,6 +1813,14 @@ class Kara:
                 subagents.cancel_all()
             except Exception as e:  # noqa: BLE001
                 _log.warning("Субагенты не остановлены: %s", e.__class__.__name__)
+        # Работающий инструмент надо погасить ДО выхода: иначе длинная команда
+        # переживёт Кару осиротевшим cmd/powershell (находка аудита 27.11.2026).
+        dispatcher = getattr(self, "_dispatcher", None)
+        if dispatcher is not None:
+            try:
+                dispatcher.stop("выход")
+            except Exception as e:  # noqa: BLE001 — выход важнее уборки
+                _log.warning("Инструмент не остановлен: %s", e.__class__.__name__)
         if notify_gui:
             await self._send({"type": "command", "command": "quit"})
         await self.stop()
@@ -1891,7 +1915,13 @@ class Kara:
         def work() -> str:
             return self.ensure_stt().transcribe(path)
 
-        return await loop.run_in_executor(None, work)
+        # Предел самого распознавания живёт в core/stt.py (TRANSCRIBE_TIMEOUT), а
+        # здесь — общий предел хода: страховка на случай зависшей сборки модели,
+        # которую stt.py не покрывает. TimeoutError ловит вызывающий (см. ход
+        # микрофона) и говорит вслух «повтори», а не молчит в окно.
+        return await asyncio.wait_for(
+            loop.run_in_executor(None, work), STT_TURN_TIMEOUT
+        )
 
     async def ask_llm(self, *args, **kwargs) -> str:
         """Запрос к модели с таймаутом; у клиента свой лимит REQUEST_TIMEOUT.
@@ -2237,6 +2267,12 @@ class Kara:
                 return
             try:
                 text = await self.transcribe(path)
+            except TimeoutError:
+                # Распознавание не уложилось в предел (core/stt.py, TRANSCRIBE_TIMEOUT):
+                # владелец ждёт ответа, поэтому говорим вслух, а не молчим в окно.
+                _log.warning("Распознавание не уложилось в предел — прошу повторить")
+                await self.notify_user("Не расслышала — повтори, пожалуйста.")
+                return
             except Exception as e:
                 _log.warning("Ошибка распознавания: %s", e)
                 await self.notify_user("Не смогла распознать запись.", voice=False)
@@ -4838,6 +4874,51 @@ def install_signal_handlers(loop, events) -> None:
             _log.warning("Не удалось перехватить %s", name)
 
 
+def make_key_handler(keys, loop, events, see_state, clip_state):
+    """Обработчик глобального хука клавиатуры (собран в одном месте).
+
+    Вынесен из ``hotkey_mode``, чтобы его можно было проверить: исключение
+    внутри хука убивало обработку ВСЕХ хоткеев до перезапуска Кары (находка
+    аудита 27.11.2026). Теперь тело обёрнуто в try/except BaseException — как
+    давно сделано в core/mousehook.py.
+    """
+
+    def on_any(e) -> None:
+        try:
+            name = (e.name or "").lower()
+            if name == keys["ptt"]:
+                loop.call_soon_threadsafe(
+                    events.put_nowait, "press" if e.event_type == "down" else "release"
+                )
+                return
+            if e.event_type != "down":
+                return
+            now = time.monotonic()
+            if name == keys["see"] or e.scan_code == F_SCANS.get(keys["see"], -1):
+                if now - see_state["t"] < 1.5:
+                    return
+                see_state["t"] = now
+                loop.call_soon_threadsafe(events.put_nowait, "see")
+                return
+            if name == keys["clip"] or e.scan_code == F_SCANS.get(keys["clip"], -1):
+                if now - clip_state["t"] < 1.0:
+                    return
+                clip_state["t"] = now
+                loop.call_soon_threadsafe(events.put_nowait, "clip")
+                return
+            if (
+                name
+                and name not in (keys["ptt"], keys["see"], keys["clip"])
+                and name.startswith("f")
+                and len(name) <= 3
+            ):
+                _log.debug("Клавиша без привязки: %s (scan %s)", name, e.scan_code)
+        except BaseException:  # noqa: BLE001 — хук обязан жить дальше
+            _log.exception("Ошибка в обработчике клавиатуры — хоткеи продолжают работать")
+
+    return on_any
+
+
 async def hotkey_mode() -> None:
     global _kara_ref
     kara = Kara()
@@ -4856,44 +4937,14 @@ async def hotkey_mode() -> None:
         "clip": kara.settings["clip_hotkey"],
     }
     kara._keys = keys
-
-    def on_any(e) -> None:
-        name = (e.name or "").lower()
-        if name == keys["ptt"]:
-            loop.call_soon_threadsafe(
-                events.put_nowait, "press" if e.event_type == "down" else "release"
-            )
-            return
-        if e.event_type != "down":
-            return
-        now = time.monotonic()
-        if name == keys["see"] or e.scan_code == F_SCANS.get(keys["see"], -1):
-            if now - see_state["t"] < 1.5:
-                return
-            see_state["t"] = now
-            loop.call_soon_threadsafe(events.put_nowait, "see")
-            return
-        if name == keys["clip"] or e.scan_code == F_SCANS.get(keys["clip"], -1):
-            if now - clip_state["t"] < 1.0:
-                return
-            clip_state["t"] = now
-            loop.call_soon_threadsafe(events.put_nowait, "clip")
-            return
-        if (
-            name
-            and name not in (keys["ptt"], keys["see"], keys["clip"])
-            and name.startswith("f")
-            and len(name) <= 3
-        ):
-            _log.debug("Клавиша без привязки: %s (scan %s)", name, e.scan_code)
+    see_state = {"t": 0.0}
+    clip_state = {"t": 0.0}
 
     # Глобально вешаем только удержание голоса и скрытие аватара.
     # Клавиша диалога (chat_key) остаётся локальной для окна Кары — иначе
     # глобальная буква перехватывала бы набор текста в любом приложении.
     keyboard.add_hotkey(HIDE_HOTKEY, lambda: loop.call_soon_threadsafe(events.put_nowait, "toggle"))
-    see_state = {"t": 0.0}
-    clip_state = {"t": 0.0}
-    keyboard.hook(on_any)
+    keyboard.hook(make_key_handler(keys, loop, events, see_state, clip_state))
 
     # Микрофон кнопкой мыши (4/5): тот же путь событий, что и у F9 — включая
     # антидребезг, короткое нажатие и перебивание. Кнопка 0 = выключено.

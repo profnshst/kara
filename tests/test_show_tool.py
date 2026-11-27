@@ -100,7 +100,9 @@ class SchemaTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn("set_reminder", names)
 
     def test_tools_are_json_serializable(self):
-        json.dumps(TOOLS, ensure_ascii=False)
+        text = json.dumps(TOOLS, ensure_ascii=False)
+        self.assertTrue(text.startswith("["), "инструменты уходят списком")
+        self.assertIn("web_search", text, "схемы потерялись при сериализации")
 
 
 class DispatchTests(_kara_testbase.KaraTestCase, unittest.TestCase):

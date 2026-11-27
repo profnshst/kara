@@ -7,6 +7,7 @@ ui_* на UI Automation самой Windows, с галочкой в настро�
 """
 
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -585,6 +586,194 @@ class UiaActionsWiringTests(UiaTestCase):
         llm = llm_mod.Llm.__new__(llm_mod.Llm)
         names = {item["function"]["name"] for item in llm._tool_schemas()}
         self.assertIn("ui_click", names)
+
+
+class UiaTimeoutTests(UiaTestCase):
+    """Таймауты UIA: зависшее окно не держит поток (task-135, находки 2 и 3)."""
+
+    def test_watchdog_gives_up_in_bounded_time(self):
+        started = time.monotonic()
+        with self.assertRaises(uia_tree.UiaError) as caught:
+            uia_tree.run_with_timeout(lambda: time.sleep(1.0), timeout=0.15)
+        self.assertLess(time.monotonic() - started, 1.0, "таймаут не сработал вовремя")
+        self.assertIn("не отвечает", str(caught.exception))
+
+    def test_watchdog_works_again_after_timeout(self):
+        # Одно зависшее окно не должно отключать чтение интерфейсов навсегда.
+        with self.assertRaises(uia_tree.UiaError):
+            uia_tree.run_with_timeout(lambda: time.sleep(0.5), timeout=0.1)
+        self.assertEqual(uia_tree.run_with_timeout(lambda: "жив", timeout=2.0), "жив")
+
+    def test_contains_text_has_deadline(self):
+        drv = uia_tree.FakeDriver()
+        root, _dialog, _edit, _button = make_tree()
+        drv.props_delay = 0.3  # «медленное окно»: каждый элемент отвечает 0.3 с
+        with mock.patch.object(uia_tree, "UIA_WALK_BUDGET_S", 0.15):
+            started = time.monotonic()
+            with self.assertRaises(uia_tree.UiaError) as caught:
+                uia_tools._contains_text(drv, root, "нет такого", lambda: False)
+            self.assertLess(time.monotonic() - started, 2.0, "поиск текста не ограничен временем")
+        self.assertIn("медленно", str(caught.exception))
+        self.assertIn("look_screen", str(caught.exception))
+
+    def test_wait_reports_unresponsive_window(self):
+        self.core_with()
+        drv = uia_tree.FakeDriver()
+        root, _dialog, _edit, _button = make_tree()
+        drv.windows = [("Блокнот", root)]
+        drv.props_delay = 0.3
+        uia_tools.set_driver(drv)
+        with mock.patch.object(uia_tree, "UIA_WALK_BUDGET_S", 0.15), \
+                mock.patch.object(uia_tree, "UIA_WAIT_POLL_S", 0.1):
+            started = time.monotonic()
+            answer = uia_tools.ui_wait(
+                {"text": "готово", "window": "блокнот", "timeout": 1}, make_ctx()
+            )
+            self.assertLess(time.monotonic() - started, 5.0, "ожидание зависло")
+        self.assertIn("медленно", answer)
+        self.assertIn("look_screen", answer)
+
+    def test_wait_enumerates_windows_once(self):
+        self.core_with()
+        drv = uia_tree.FakeDriver()
+        root, _dialog, _edit, _button = make_tree()
+        drv.windows = [("Блокнот", root)]
+        uia_tools.set_driver(drv)
+        with mock.patch.object(uia_tree, "UIA_WAIT_POLL_S", 0.2):
+            uia_tools.ui_wait(
+                {"text": "нет такого", "window": "блокнот", "timeout": 1}, make_ctx()
+            )
+        windows = [call for call in drv.calls if call[0] == "top_windows"]
+        probes = [call for call in drv.calls if call[0] == "props"]
+        self.assertEqual(len(windows), 1, "рабочий стол перечислялся на каждом проходе")
+        self.assertGreater(len(probes), 4, "проходов было меньше двух — проверка слабая")
+
+    def test_tree_reports_slow_window_honestly(self):
+        self.core_with()
+        drv = uia_tree.FakeDriver()
+        root, _dialog, _edit, _button = make_tree()
+        drv.windows = [("Блокнот", root)]
+        drv.props_delay = 0.3
+        uia_tools.set_driver(drv)
+        with mock.patch.object(uia_tree, "UIA_WALK_BUDGET_S", 0.15):
+            answer = uia_tools.ui_tree({"window": "блокнот"}, make_ctx())
+        self.assertIn("отвечает медленно", answer)
+        self.assertNotIn("показала первые", answer, "причина обрезки названа неверно")
+
+    def test_unknown_window_is_enumerated_once(self):
+        self.core_with()
+        drv = uia_tree.FakeDriver()
+        root, _dialog, _edit, _button = make_tree()
+        drv.windows = [("Блокнот", root)]
+        uia_tools.set_driver(drv)
+        answer = uia_tools.ui_tree({"window": "терминал"}, make_ctx())
+        self.assertIn("«Блокнот»", answer)
+        self.assertEqual(
+            len([call for call in drv.calls if call[0] == "top_windows"]), 1,
+            "окна перечислялись дважды",
+        )
+
+
+class UiaActionSafetyTests(UiaTestCase):
+    """Стоп/таймаут, видимость элемента и курсорный запасной путь (task-135)."""
+
+    def setUp(self):
+        super().setUp()
+        self.root, self.dialog, self.edit, self.button = make_tree()
+        self.drv = uia_tree.FakeDriver(
+            windows=[("Блокнот — report.txt", self.root)], active=self.root
+        )
+        uia_tools.set_driver(self.drv)
+        self.cursor = FakeCursor()
+        uia_tools.set_cursor(self.cursor)
+        self.core_with("on")
+        self.ctx = make_ctx()
+
+    def test_click_does_not_act_when_tool_was_cancelled(self):
+        # Так диспетчер помечает инструмент, снятый по таймауту (dispatch.py).
+        self.ctx.extra["cancel"] = True
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        self.assertEqual(answer, uia_tools.STOPPED_BEFORE_TEXT)
+        self.assertEqual(self.drv.invoked, [], "нажатие случилось после снятия инструмента")
+        self.assertEqual(self.cursor.calls, [])
+
+    def test_scroll_does_not_act_when_tool_was_cancelled(self):
+        self.ctx.extra["cancel"] = True
+        answer = uia_tools.ui_scroll({"window": "Блокнот", "direction": "down"}, self.ctx)
+        self.assertEqual(answer, uia_tools.STOPPED_BEFORE_TEXT)
+        self.assertEqual(self.drv.scrolled, [])
+        self.assertEqual(self.cursor.calls, [])
+
+    def test_click_stopped_after_action_admits_it(self):
+        # Таймаут пришёл ровно во время нажатия: врать про «остановлена» нельзя.
+        self.drv.on_invoke = lambda _control: self.ctx.extra.update(cancel=True)
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        self.assertIn("проверить отклик не успела", answer)
+        self.assertIn("look_screen", answer)
+
+    def test_offscreen_element_is_refused(self):
+        self.button.invoke_via = ""  # пойдёт курсорный путь
+        self.button.offscreen = True
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        self.assertIn("вне экрана", answer)
+        self.assertEqual(self.cursor.calls, [], "клик по невидимому элементу всё же случился")
+
+    def test_visible_center_is_clipped_to_window(self):
+        # Кнопка вылезла за окно: точку берём по видимой части, а не по центру rect.
+        point = uia_tools._visible_center(self.drv, self.root, (700, 500, 900, 700))
+        self.assertEqual(point, (750, 550))
+
+    def test_visible_center_none_when_fully_outside(self):
+        self.assertIsNone(uia_tools._visible_center(self.drv, self.root, (900, 700, 1000, 800)))
+
+    def test_cursor_click_refuses_without_foreground(self):
+        self.button.invoke_via = ""
+        drv = uia_tree.FakeDriver(
+            windows=[("Блокнот — report.txt", self.root)], active=self.root,
+            foreground="Другое окно", focus_changes_foreground=False,
+        )
+        uia_tools.set_driver(drv)
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        self.assertIn("передний план у «Другое окно»", answer)
+        self.assertEqual(self.cursor.calls, [], "клик ушёл в чужое окно")
+
+    def test_scroll_wheel_points_cursor_at_element(self):
+        self.button.no_scroll = True  # у самой кнопки паттерна прокрутки нет
+        uia_tools.ui_scroll(
+            {"window": "Блокнот", "name": "Сохранить", "direction": "down"}, self.ctx
+        )
+        # Кнопка (10, 40, 90, 64) → центр (50, 52): колесо должно уйти под курсором в ней.
+        self.assertEqual(self.cursor.moves, [(50, 52)])
+        self.assertEqual(self.cursor.scrolls, [-120])
+
+    def test_find_elements_gives_signature_for_free(self):
+        matches, _names, signature, timed_out = uia_tools._find_elements(
+            self.drv, self.root, "Сохранить", "", "", lambda: False
+        )
+        self.assertTrue(matches)
+        self.assertFalse(timed_out)
+        self.assertEqual(signature, uia_tools._signature(self.drv, self.root, lambda: False))
+
+    def test_click_without_change_check_does_one_walk(self):
+        answer = uia_tools.ui_click({"name": "Сохранить", "check_change": False}, self.ctx)
+        self.assertIn("Отклик не проверяла", answer)
+        without_check = len([call for call in self.drv.calls if call[0] == "props"])
+        # С проверкой отклика добавляется ровно ОДИН мелкий обход (корень и его
+        # дети), а не два полных, как было до task-135.
+        self.drv.calls.clear()
+        self.drv.invoked.clear()
+        uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        with_check = len([call for call in self.drv.calls if call[0] == "props"])
+        self.assertEqual(
+            with_check - without_check, 2, "проверка отклика обошла больше, чем нужно"
+        )
+
+    def test_click_with_change_check_still_detects_change(self):
+        self.drv.on_invoke = lambda _control: self.root.children.append(
+            uia_tree.FakeNode("Text", "Готово")
+        )
+        answer = uia_tools.ui_click({"name": "Сохранить"}, self.ctx)
+        self.assertIn("Окно отреагировало", answer)
 
 
 if __name__ == "__main__":

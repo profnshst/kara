@@ -148,5 +148,107 @@ class PathsTests(KaraTestCase, unittest.TestCase):
         self.assertTrue(f.exists())
 
 
+    #: Имена, которые Кара реально создаёт через temp_file (по вызовам в core/).
+    OUR_TEMP_NAMES = (
+        "kara_1a2b3c.mp3",           # tts.py — озвучка
+        "kara_1a2b3c.tmp",           # temp_file по умолчанию
+        "kara_ptt_1a2b3c.wav",       # mic.py — запись с микрофона
+        "kara_sapi_1a2b3c.wav",      # tts.py — SAPI
+        "kara_local_1a2b3c.wav",     # tts.py — локальный голос
+        "kara_paste_1a2b3c.jpg",     # main.py — картинка из буфера
+        "kara_page_1a2b3c.png",      # main.py — кадр для зрения
+        "kara_scan_1a2b3c.png",      # docs.py — страница скана PDF
+        "kara_ocr_1a2b3c.ps1",       # ocr.py — скрипт
+        "kara_ocr_langs_1a2b3c.ps1",  # ocr.py — список языков
+        "kara_ocr_1a2b3c.lst",       # ocr.py — список файлов
+        "kara_ocr_1a2b3c.json",      # ocr.py — вывод OCR
+    )
+
+    def test_cleanup_temp_removes_every_kind_we_create(self):
+        """Все виды наших временных файлов должны убираться (было 4 из 9)."""
+        for name in self.OUR_TEMP_NAMES:
+            (self.tempdir / name).write_bytes(b"x")
+        with mock.patch("tempfile.gettempdir", return_value=str(self.tempdir)):
+            removed = paths.cleanup_temp(max_age_seconds=0)
+        self.assertEqual(removed, len(self.OUR_TEMP_NAMES))
+        self.assertEqual(sorted(p.name for p in self.tempdir.iterdir()), [])
+
+    def test_cleanup_temp_leaves_foreign_files_alone(self):
+        """Чужое имя в том же каталоге не трогаем, даже с «kara_» в начале."""
+        ours = self.tempdir / "kara_page_1a2b3c.png"
+        ours.write_bytes(b"x")
+        foreign = (
+            "report.png",             # обычное чужое имя
+            "screenshot_1a2b3c.png",  # чужое имя с нашим расширением
+            "kara_notes.json",        # «kara_», но не наш вывод (нет kara_ocr_)
+            "kara_video.png",         # «kara_», но не наш кадр
+            "kara_report.docx",       # «kara_», но расширения нет в списке
+            "kara_1a2b3c.txt",
+        )
+        for name in foreign:
+            (self.tempdir / name).write_bytes(b"x")
+        with mock.patch("tempfile.gettempdir", return_value=str(self.tempdir)):
+            removed = paths.cleanup_temp(max_age_seconds=0)
+        self.assertEqual(removed, 1)
+        self.assertFalse(ours.exists())
+        for name in foreign:
+            self.assertTrue((self.tempdir / name).exists(), "%s удалён зря" % name)
+
+    def test_cleanup_temp_does_not_remove_directories(self):
+        folder = self.tempdir / "kara_scan_1a2b3c.png"  # каталог, не файл
+        folder.mkdir()
+        (folder / "inside.txt").write_bytes(b"x")
+        with mock.patch("tempfile.gettempdir", return_value=str(self.tempdir)):
+            paths.cleanup_temp(max_age_seconds=0)
+        self.assertTrue(folder.is_dir(), "каталог не должен удаляться")
+        self.assertTrue((folder / "inside.txt").exists())
+
+    def test_temp_patterns_cover_all_temp_file_calls(self):
+        """Страховка от того же дефекта: новый temp_file должен убираться.
+
+        Читаем исходники core/ и собираем пары prefix/suffix из вызовов
+        temp_file(); каждое получившееся имя обязано подойти под TEMP_PATTERNS.
+        Литеральный prefix обязателен: если его задают переменной, вызов
+        пропускаем (tts.py передаёт свой prefix — для mp3 шаблон общий).
+        """
+        import fnmatch
+        import re
+
+        core = Path(paths.__file__).resolve().parent
+        call_re = re.compile(
+            r'temp_file\(\s*prefix=("([^"]*)"|([A-Za-z_][\w.]*))\s*,\s*suffix="([^"]*)"'
+        )
+        checked = 0
+        for source in sorted(list(core.glob("*.py")) + list(core.glob("tools/*.py"))):
+            text = source.read_text(encoding="utf-8")
+            for match in call_re.finditer(text):
+                literal_prefix, suffix = match.group(2), match.group(4)
+                if literal_prefix is None:
+                    continue  # prefix-переменная: имя проверяем отдельно
+                sample = literal_prefix + "1a2b3c" + suffix
+                self.assertTrue(
+                    any(fnmatch.fnmatch(sample, pat) for pat in paths.TEMP_PATTERNS),
+                    "%s: %s не покрыт TEMP_PATTERNS" % (source.name, sample),
+                )
+                checked += 1
+        self.assertGreaterEqual(checked, 10, "вызовы temp_file не найдены — проверь шаблон поиска")
+
+    def test_our_names_match_and_foreign_do_not(self):
+        import fnmatch
+
+        for name in self.OUR_TEMP_NAMES:
+            with self.subTest(name=name):
+                self.assertTrue(
+                    any(fnmatch.fnmatch(name, pat) for pat in paths.TEMP_PATTERNS),
+                    "%s не подходит ни под один шаблон" % name,
+                )
+        for name in ("report.png", "kara_video.png", "kara_notes.json", "kara_report.docx"):
+            with self.subTest(name=name):
+                self.assertFalse(
+                    any(fnmatch.fnmatch(name, pat) for pat in paths.TEMP_PATTERNS),
+                    "%s попал под шаблон уборки" % name,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -76,7 +76,9 @@ if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirector
 # возвращает управление сразу.
 $watchdog = Join-Path $PSScriptRoot 'watchdog_core.py'
 if (Test-Path -LiteralPath $watchdog) {
-  Start-Process -FilePath $pyw -ArgumentList '-u', $watchdog, '--root', $root, '--port', $bridgePort, '--token', $env:KARA_BRIDGE_TOKEN -WorkingDirectory $root -WindowStyle Hidden
+  # Токен НЕ передаём аргументом: командную строку любого процесса того же
+  # пользователя видно снаружи, а сторож берёт его из окружения (оно наследуется).
+  Start-Process -FilePath $pyw -ArgumentList '-u', $watchdog, '--root', $root, '--port', $bridgePort -WorkingDirectory $root -WindowStyle Hidden
 } else {
   "сторож не найден: $watchdog" | Add-Content -LiteralPath (Join-Path $logDir 'watchdog.err.log') -Encoding UTF8
 }

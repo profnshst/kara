@@ -247,7 +247,8 @@ class KaraBackgroundHelpers(_kara_testbase.KaraTestCase, unittest.TestCase):
 
     def test_notify_without_loop_does_not_raise(self):
         kara = self._kara()
-        kara._background_notify("текст", background.STATE_DONE)  # просто не должно падать
+        # Цикла нет — уведомление не отправляется и не бросает.
+        self.assertIsNone(kara._background_notify("текст", background.STATE_DONE))
 
     def test_context_is_separate_and_carries_cancel(self):
         kara = self._kara()

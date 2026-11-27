@@ -34,14 +34,17 @@ class Mic:
         return self._stream is not None
 
     def start(self) -> None:
-        if self._stream is not None:
-            return
-        self._queue = queue.Queue()
-        # Жизненный цикл потоков PortAudio сериализован общим замком: иначе
-        # открытие микрофона может пересечься с открытием/закрытием потока
-        # воспроизведения в другом потоке (см. core/audio.py — из-за этого
-        # pythonw.exe падал с 0xc0000005).
+        # Проверка и захват — под общим замком звука: два одновременных start()
+        # (кнопка и жест/окно) иначе открыли бы два потока, и один потерялся бы
+        # незакрытым (находка аудита task-124).
         with AUDIO_LOCK:
+            if self._stream is not None:
+                return
+            self._queue = queue.Queue()
+            # Жизненный цикл потоков PortAudio сериализован общим замком: иначе
+            # открытие микрофона может пересечься с открытием/закрытием потока
+            # воспроизведения в другом потоке (см. core/audio.py — из-за этого
+            # pythonw.exe падал с 0xc0000005).
             stream = sd.InputStream(
                 samplerate=self._rate,
                 channels=CHANNELS,
@@ -60,16 +63,18 @@ class Mic:
                 except Exception:
                     pass
                 raise
-        self._stream = stream
+            self._stream = stream
 
     def stop(self) -> tuple:
-        if self._stream is None:
-            raise RuntimeError("запись не была запущена")
-        stream = self._stream
-        # Снимаем признак активности ДО остановки: если stop() упадёт, микрофон
-        # не останется «активным» навсегда, а следующий start() сработает.
-        self._stream = None
+        # Захват потока и его закрытие — под тем же замком: иначе stop() может
+        # закрыть поток, который в этот момент открывает start().
         with AUDIO_LOCK:
+            if self._stream is None:
+                raise RuntimeError("запись не была запущена")
+            stream = self._stream
+            # Снимаем признак активности ДО остановки: если stop() упадёт, микрофон
+            # не останется «активным» навсегда, а следующий start() сработает.
+            self._stream = None
             try:
                 stream.stop()
             finally:

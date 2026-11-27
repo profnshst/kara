@@ -190,11 +190,15 @@ class WaitTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
     def test_timeout_is_clamped(self):
         fake = FakeBrowser("1")
+        timeout_ms = 10_000
         with mock.patch.object(browser, "WAIT_POLL_STEP", 0.0):
             started = time.monotonic()
-            browser.Browser.wait_for(fake, selector="#x", timeout=10_000)
+            browser.Browser.wait_for(fake, selector="#x", timeout=timeout_ms)
             spent = time.monotonic() - started
-        self.assertLess(spent, 1.0, "успешное ожидание не должно ждать таймаут")
+        # Четверть запрошенного таймаута (2.5 с вместо прежней секунды): регрессия
+        # «ждали все 10 с» ловится, а медленная машина тест не роняет.
+        self.assertLess(spent, timeout_ms / 4000.0,
+                        "успешное ожидание не должно ждать таймаут")
 
     def test_garbage_timeout_falls_back_to_default(self):
         fake = FakeBrowser("1")

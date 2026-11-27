@@ -1387,5 +1387,72 @@ class ExcelComTests(DocsTestCase, unittest.TestCase):
         popen.assert_not_called()
 
 
+class PdfScanTempTests(DocsTestCase, unittest.TestCase):
+    """Временный PNG страницы скана не остаётся даже при ошибке.
+
+    Дефект 27.11.2026: путь попадал в список очистки только после image.save,
+    поэтому при исключении пустой kara_scan_*.png оставался в каталоге
+    временных навсегда (уборка это имя не знала).
+    """
+
+    class FakeDocument:
+        def __len__(self):
+            return 1
+
+        def close(self):
+            pass
+
+    def fake_pdfium(self):
+        document = self.FakeDocument()
+
+        class FakePdfium:
+            @staticmethod
+            def PdfDocument(path):
+                return document
+
+        return FakePdfium
+
+    def test_scan_temp_png_removed_when_save_fails(self):
+        from core import ocr, paths
+
+        pdf = self.pdf_file("скан.pdf", pages=b"%PDF-1.4 fake", as_bytes=True)
+
+        class BrokenImage:
+            def save(self, target, fmt):
+                raise OSError("диск полон")
+
+        with mock.patch.object(docs, "_require_module", return_value=self.fake_pdfium()), \
+                mock.patch.object(docs, "_render_page", return_value=BrokenImage()), \
+                mock.patch.object(ocr, "available", return_value=True), \
+                mock.patch.object(ocr, "recognize_many", return_value=["текст"]):
+            with self.assertRaises(OSError):
+                docs.pdf_scan_text(str(pdf))
+        self.assertEqual(
+            list(Path(paths.TEMP_DIR).glob("kara_scan_*.png")), [],
+            "временный PNG остался после ошибки сохранения",
+        )
+
+    def test_scan_temp_png_removed_on_success(self):
+        from core import ocr, paths
+
+        pdf = self.pdf_file("скан2.pdf", pages=b"%PDF-1.4 fake", as_bytes=True)
+        saved = []
+
+        class GoodImage:
+            def save(self, target, fmt):
+                Path(target).write_bytes(b"PNG")
+                saved.append(Path(target))
+
+        with mock.patch.object(docs, "_require_module", return_value=self.fake_pdfium()), \
+                mock.patch.object(docs, "_render_page", return_value=GoodImage()), \
+                mock.patch.object(ocr, "available", return_value=True), \
+                mock.patch.object(ocr, "recognize_many", return_value=["распознанный текст"]):
+            text = docs.pdf_scan_text(str(pdf))
+        self.assertEqual(text, "распознанный текст")
+        self.assertEqual(len(saved), 1)
+        self.assertFalse(saved[0].exists(), "временный PNG остался после успеха")
+        self.assertEqual(list(Path(paths.TEMP_DIR).glob("kara_scan_*.png")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

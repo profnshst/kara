@@ -112,6 +112,31 @@ def _value_is_secretish(value) -> bool:
     return bool(_KEY_RE.search(text)) or (len(text) >= 16 and " " not in text)
 
 
+#: «Голый» длинный токен без метки (например токен моста): 40+ символов
+#: [A-Za-z0-9_-] без пробелов. Маскируем только такую строку целиком; пути,
+#: имена файлов и хеши отсекают проверки ниже — их портить нельзя.
+_BARE_TOKEN_RE = re.compile(r"(?<![\w.\-\\/:])([A-Za-z0-9_\-]{40,})(?![\w.\-\\/:])")
+#: Длины хешей (md5/sha1/sha256/sha512) — это не секреты, их не прячем.
+_HASH_LENGTHS = (32, 40, 64, 128)
+
+
+def _is_hash_like(token: str) -> bool:
+    """Похоже на хеш: только hex-цифры и «круглая» длина."""
+    return len(token) in _HASH_LENGTHS and all(
+        char in "0123456789abcdefABCDEF" for char in token
+    )
+
+
+def _mask_bare_tokens(text: str) -> str:
+    """Прячет длинные случайные токены, у которых нет метки вроде «token=»."""
+
+    def replace(match) -> str:
+        token = match.group(1)
+        return token if _is_hash_like(token) else "***"
+
+    return _BARE_TOKEN_RE.sub(replace, text)
+
+
 def _mask_text(text) -> str:
     """Прячет значения секретов внутри произвольной строки."""
     value = str(text or "")
@@ -120,7 +145,8 @@ def _mask_text(text) -> str:
     value = _KEY_RE.sub("sk-***", value)
     value = _LABELED_RE.sub(lambda m: m.group(1) + m.group(2) + "***", value)
     value = _OPTION_RE.sub(lambda m: m.group(1) + " ***", value)
-    return value
+    # Последним — «голые» токены: подписи у них нет, а длина выдаёт.
+    return _mask_bare_tokens(value)
 
 
 def _mask_value(value):
@@ -159,7 +185,12 @@ def _header(tool, mode, confirmed, ok, seconds) -> str:
     parts = [time.strftime("%d.%m.%Y %H:%M:%S"), _flatten(tool, 80) or "—"]
     parts.append("режим: " + (_flatten(mode, 40) or "—"))
     if confirmed:
-        parts.append("подтвердил: " + _flatten(_mask_text(confirmed), 60))
+        label = _flatten(_mask_text(confirmed), 60)
+        # «Отказ» — это не подтверждение: пишем так, чтобы запись читалась сразу.
+        if label == "отказ":
+            parts.append("подтверждение: отказ человека")
+        else:
+            parts.append("подтвердил: " + label)
     try:
         if float(seconds or 0) > 0:
             parts.append("%.1f с" % float(seconds))

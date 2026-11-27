@@ -87,13 +87,16 @@ class PathGuardTests(unittest.TestCase):
         self.assertIn("запрещена", str(ctx.exception).lower())
 
     def test_read_in_read_mode_is_ok(self):
-        guard.check_path("file.txt", MODE_READ, self.work, write=False)
+        got = guard.check_path("file.txt", MODE_READ, self.work, write=False)
+        self.assertTrue(str(got).endswith("file.txt"), "вернулся путь %r" % got)
 
     def test_write_in_sandbox_is_ok(self):
-        guard.check_path("new.txt", MODE_SANDBOX, self.work, write=True)
+        got = guard.check_path("new.txt", MODE_SANDBOX, self.work, write=True)
+        self.assertTrue(str(got).endswith("new.txt"), "вернулся путь %r" % got)
 
     def test_write_in_workdir_is_ok(self):
-        guard.check_path("new.txt", MODE_WORKDIR, self.work, write=True)
+        got = guard.check_path("new.txt", MODE_WORKDIR, self.work, write=True)
+        self.assertTrue(str(got).endswith("new.txt"), "вернулся путь %r" % got)
 
     def test_write_to_directory_is_denied(self):
         with self.assertRaises(guard.GuardError) as ctx:
@@ -108,7 +111,9 @@ class PathGuardTests(unittest.TestCase):
                          os.path.normcase(os.path.join(self.outside, "x.txt")))
 
     def test_parent_escape_is_allowed_in_read_mode_too(self):
-        guard.check_path("..%soutside%sx.txt" % (BS, BS), MODE_READ, self.work)
+        got = guard.check_path("..%soutside%sx.txt" % (BS, BS), MODE_READ, self.work)
+        self.assertEqual(os.path.normcase(str(got)),
+                         os.path.normcase(os.path.join(self.outside, "x.txt")))
 
     def test_parent_escape_is_allowed_with_user_permission(self):
         got = guard.check_path("..%soutside%sx.txt" % (BS, BS), MODE_WORKDIR,
@@ -203,7 +208,8 @@ class PathGuardTests(unittest.TestCase):
         for name in ("console.txt", "null.txt", "auxiliary.md", "com10.txt",
                      "lpt10.txt", "connection.py"):
             with self.subTest(name=name):
-                guard.check_path(name, MODE_READ, self.work)
+                got = guard.check_path(name, MODE_READ, self.work)
+                self.assertTrue(str(got).endswith(name), "вернулся путь %r" % got)
 
     # --- мусорные аргументы ---------------------------------------------
     def test_empty_path_is_denied(self):
@@ -354,7 +360,10 @@ class CommandPathTests(unittest.TestCase):
         return message
 
     def allowed(self, command):
-        return guard.check_command(command, workdir=self.work)
+        """Команда разрешена: не бросает и возвращает нормализованный текст."""
+        text = guard.check_command(command, workdir=self.work)
+        self.assertTrue(text and text.strip(), "разрешённая команда вернула пусто")
+        return text
 
     def test_root_of_drive_is_allowed_for_reading(self):
         for raw in ("cd / && dir", "cd C:" + BS + " && dir", "dir " + BS,
@@ -398,8 +407,8 @@ class CommandPathTests(unittest.TestCase):
 
     def test_paths_are_not_checked_without_workdir(self):
         # Без рабочей папки сравнивать не с чем — работает только стоп-лист.
-        guard.check_command("dir C:" + BS + "Windows")
-        guard.check_command("type .." + BS + ".." + BS + "secret.txt")
+        self.assertTrue(guard.check_command("dir C:" + BS + "Windows"))
+        self.assertTrue(guard.check_command("type .." + BS + ".." + BS + "secret.txt"))
 
     def test_refusal_names_the_offending_token(self):
         message = self.refused("copy x " + BS + BS + "." + BS + "PhysicalDrive0")

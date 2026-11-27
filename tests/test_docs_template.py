@@ -367,5 +367,71 @@ class TitlePageCacheTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(leftovers, [])
 
 
+class TemplateCachePruneTests(KaraTestCase, unittest.TestCase):
+    """Кэш заполненного титула не растёт бесконечно (находка 27.11.2026).
+
+    Каждый набор полей давал свой gost-<хеш>.docx и оставался в каталоге данных
+    навсегда. Уборка держит последние TEMPLATE_CACHE_KEEP и не смеет трогать
+    gost.docx владельца, gost-empty.docx и gost-no-title.docx.
+    """
+
+    def cache_dir(self) -> Path:
+        folder = Path(self.data) / "templates"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def make_cache_file(self, name, when):
+        path = self.cache_dir() / name
+        path.write_bytes(b"x")
+        os.utime(path, (when, when))
+        return path
+
+    def test_prunes_only_filled_cache_and_keeps_the_newest(self):
+        owner = self.make_cache_file("gost.docx", 1)
+        empty = self.make_cache_file("gost-empty.docx", 1)
+        no_title = self.make_cache_file("gost-no-title.docx", 1)
+        cache = [self.make_cache_file("gost-%010x.docx" % i, 100 + i) for i in range(8)]
+        removed = gost_template.prune_filled_cache(keep=5, protected=cache[-1])
+        self.assertEqual(removed, 3)
+        self.assertEqual(len(gost_template.filled_cache_files()), 5)
+        self.assertTrue(cache[-1].exists(), "только что созданный файл удалён")
+        for kept in (owner, empty, no_title):
+            self.assertTrue(kept.exists(), "%s удалён зря" % kept.name)
+
+    def test_prune_does_not_touch_foreign_names(self):
+        foreign = (
+            self.make_cache_file("gost-guide.docx", 1),       # файл владельца
+            self.make_cache_file("gost-ABCDEF0123.docx", 1),  # не наш хеш
+            self.make_cache_file("gost-0123.docx", 1),        # короткий хеш
+        )
+        self.assertEqual(gost_template.prune_filled_cache(keep=1), 0)
+        for path in foreign:
+            self.assertTrue(path.exists(), "%s удалён зря" % path.name)
+
+    def test_filled_cache_files_recognises_our_names(self):
+        good = self.make_cache_file("gost-0123456789.docx", 1)
+        self.assertIn(good, gost_template.filled_cache_files())
+        empty = self.make_cache_file("gost-empty.docx", 1)
+        self.assertNotIn(empty, gost_template.filled_cache_files())
+
+    def test_prune_keeps_at_least_one(self):
+        for i in range(3):
+            self.make_cache_file("gost-%010x.docx" % i, 100 + i)
+        gost_template.prune_filled_cache(keep=1)
+        self.assertEqual(len(gost_template.filled_cache_files()), 1)
+
+    def test_ensure_template_prunes_after_build(self):
+        for i in range(8):
+            self.make_cache_file("gost-%010x.docx" % i, 100 + i)
+        path = gost_template.ensure_template(
+            title_page="filled",
+            fields={"organization": "ООО Ромашка", "topic": "Отчёт"},
+        )
+        self.assertTrue(path.exists(), "новый шаблон удалён собственной уборкой")
+        self.assertLessEqual(
+            len(gost_template.filled_cache_files()), gost_template.TEMPLATE_CACHE_KEEP
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

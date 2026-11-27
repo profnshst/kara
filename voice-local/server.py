@@ -96,6 +96,14 @@ MODEL_ID = "xtts-v2"
 VERSION = "1.0.0"
 TOKEN_HEADER = "X-Kara-Token"
 MAX_TEXT_CHARS = 2000
+#: Сколько ждём освобождения синтеза, прежде чем честно ответить «занято».
+#: Синтез сериализован (ни XTTS, ни F5 не потокобезопасны), и раньше второй
+#: /say молча ждал первого до таймаута клиента (находка аудита task-124).
+SAY_BUSY_TIMEOUT = 2.0
+#: Прогрев — длинная операция, ему ждать дольше: он и так запускается фоном.
+WARM_BUSY_TIMEOUT = 10.0
+#: Что посоветовать клиенту в Retry-After, секунды.
+RETRY_AFTER_SECONDS = 2
 #: Пробная фраза: её синтез при прогреве даёт честную скорость на этой машине.
 WARM_PROBE_TEXT = "Проверка голоса. Раз, два, три."
 
@@ -123,6 +131,19 @@ def read_token() -> str:
         return TOKEN_FILE.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def cut_text(text: str) -> str:
+    """Обрезает слишком длинный текст и ЧЕСТНО пишет об этом в журнал.
+
+    Молчаливая обрезка означала, что владелец слышит только начало ответа и не
+    знает, что остальное не озвучено (находка аудита task-124). Клиенту об этом
+    сообщает обработчик заголовком X-Truncated.
+    """
+    if len(text) > MAX_TEXT_CHARS:
+        log("Текст обрезан для синтеза: %d знаков вместо %d" % (MAX_TEXT_CHARS, len(text)))
+        return text[:MAX_TEXT_CHARS]
+    return text
 
 
 def save_idle_to_config(seconds: int) -> None:
@@ -299,9 +320,7 @@ class XttsEngine:
         """Синтез. Возвращает (numpy float32 mono, sample_rate)."""
         if not text or not text.strip():
             raise ValueError("пустой текст")
-        text = text.strip()
-        if len(text) > MAX_TEXT_CHARS:
-            text = text[:MAX_TEXT_CHARS]
+        text = cut_text(text.strip())
         with self._lock:
             self.load()
             started = time.perf_counter()
@@ -614,9 +633,7 @@ class F5Engine:
         """Синтез. Возвращает (numpy float32 mono, sample_rate)."""
         if not text or not text.strip():
             raise ValueError("пустой текст")
-        text = text.strip()
-        if len(text) > MAX_TEXT_CHARS:
-            text = text[:MAX_TEXT_CHARS]
+        text = cut_text(text.strip())
         with self._lock:
             self.load()
             import numpy
@@ -826,6 +843,25 @@ class VoiceService:
             self.last_used = time.monotonic()
             return audio, rate
 
+    # --- занятость синтеза ------------------------------------------------
+    def acquire(self, timeout: float = None) -> bool:
+        """Занимает синтез на время запроса. False — занято дольше ``timeout``.
+
+        Замок у службы один (синтез сериализован), но раньше занятость была
+        невидимой: второй запрос молча ждал. Обработчик берёт замок ЗАРАНЕЕ с
+        пределом ожидания и отвечает 503, если не дождался (находка аудита
+        task-124). Замок реентрантный, поэтому say() внутри работает как раньше.
+        """
+        limit = SAY_BUSY_TIMEOUT if timeout is None else float(timeout)
+        return self._lock.acquire(timeout=limit)
+
+    def release(self) -> None:
+        """Освобождает синтез после acquire(). Вызывать в finally."""
+        try:
+            self._lock.release()
+        except RuntimeError:  # noqa: BLE001 — замок уже отпущен
+            pass
+
     def set_speed(self, value) -> float:
         """Темп речи текущего движка (без перезагрузки модели)."""
         if not hasattr(self.engine, "set_speed"):
@@ -968,6 +1004,25 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, code: int, message: str) -> None:
         self._json(code, {"ok": False, "error": message})
 
+    def _busy(self, what: str) -> None:
+        """503 «занято»: синтез занят другим запросом — клиенту есть что сделать.
+
+        Раньше второй /say просто ждал под замком и упирался в таймаут клиента:
+        ни причины, ни совета. Теперь честный код, Retry-After и строка в журнале
+        (находка аудита task-124).
+        """
+        body = json.dumps(
+            {"ok": False, "error": "занято: %s" % what, "retry_after": RETRY_AFTER_SECONDS},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        self.send_response(503)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Retry-After", str(int(RETRY_AFTER_SECONDS)))
+        self.end_headers()
+        self.wfile.write(body)
+        log("Занято (%s) — ответил 503, повтор через %d с" % (what, RETRY_AFTER_SECONDS))
+
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
@@ -1047,16 +1102,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, "unload_after_seconds": int(seconds)})
                 return
             if path == "/warm":
-                SERVICE.load()
-                # Пробный синтез: записываем реальную скорость на этой машине,
-                # чтобы status показывал её сразу, а не после первого ответа.
-                probe_seconds = None
+                if not SERVICE.acquire(WARM_BUSY_TIMEOUT):
+                    self._busy("прогрев")
+                    return
                 try:
-                    audio, rate = SERVICE.say(WARM_PROBE_TEXT)
-                    probe_seconds = SERVICE.last_synth_seconds
-                    del audio, rate
-                except Exception as e:  # noqa: BLE001 — прогрев не важнее службы
-                    log("Пробный синтез не удался: %s" % e)
+                    SERVICE.load()
+                    # Пробный синтез: записываем реальную скорость на этой машине,
+                    # чтобы status показывал её сразу, а не после первого ответа.
+                    probe_seconds = None
+                    try:
+                        audio, rate = SERVICE.say(WARM_PROBE_TEXT)
+                        probe_seconds = SERVICE.last_synth_seconds
+                        del audio, rate
+                    except Exception as e:  # noqa: BLE001 — прогрев не важнее службы
+                        log("Пробный синтез не удался: %s" % e)
+                finally:
+                    SERVICE.release()
                 self._json(200, {"ok": True, "loaded": True,
                                  "load_seconds": SERVICE.last_load_seconds,
                                  "probe_synth_seconds": probe_seconds,
@@ -1074,7 +1135,16 @@ class Handler(BaseHTTPRequestHandler):
             if fmt not in ("wav", "pcm"):
                 self._error(400, "format должен быть wav или pcm")
                 return
-            audio, rate = SERVICE.say(text)
+            left_whole = len(text) <= MAX_TEXT_CHARS
+            # Занимаем синтез ЗАРАНЕЕ и с пределом: если служба занята другим
+            # запросом, честно отвечаем 503, а не ждём молча до таймаута клиента.
+            if not SERVICE.acquire(SAY_BUSY_TIMEOUT):
+                self._busy("синтез")
+                return
+            try:
+                audio, rate = SERVICE.say(text)
+            finally:
+                SERVICE.release()
             if fmt == "wav":
                 body = wav_bytes(audio, rate)
                 content_type = "audio/wav"
@@ -1090,10 +1160,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Audio-Format", "f32le" if fmt == "pcm" else "pcm_s16le")
             self.send_header("X-Audio-Seconds", "%.2f" % (len(audio) / float(rate)))
             self.send_header("X-Synth-Seconds", "%.2f" % (SERVICE.last_synth_seconds or 0))
+            if not left_whole:
+                # Клиент обязан узнать, что услышал только начало текста.
+                self.send_header("X-Truncated", "1")
             self.end_headers()
             self.wfile.write(body)
-            log("Синтез %.2f с (%.2f с речи, %d знаков, %s)"
-                % (SERVICE.last_synth_seconds or 0, len(audio) / float(rate), len(text), fmt))
+            log("Синтез %.2f с (%.2f с речи, %d знаков, %s)%s"
+                % (SERVICE.last_synth_seconds or 0, len(audio) / float(rate), len(text), fmt,
+                   "" if left_whole else "; текст был обрезан"))
         except ValueError as e:
             self._error(400, str(e))
         except Exception as e:  # noqa: BLE001 — служба не должна падать от запроса

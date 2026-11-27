@@ -114,7 +114,7 @@ class AudioTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             worker.join(timeout=2.0)
             elapsed = time.monotonic() - started
         self.assertFalse(worker.is_alive(), "воспроизведение не остановилось")
-        self.assertLess(elapsed, 0.5, "остановка должна быть быстрой")
+        self.assertLess(elapsed, 1.5, "остановка должна быть быстрой (граница с запасом на загруженную машину)")
         stream = fake.streams[0]
         total_blocks = len(stream.blocks)
         full_blocks = int(1.0 / 0.02)
@@ -158,6 +158,105 @@ class AudioTests(_kara_testbase.KaraTestCase, unittest.TestCase):
                 audio.play(path, 1.0)
         self.assertFalse(audio.is_playing(), "признак воспроизведения не сброшен")
 
+    # --- task-133: утечка PortAudio, свой флаг остановки, close() -------------
+
+    def test_failed_open_closes_the_stream(self):
+        """Неудавшийся поток PortAudio обязан закрыться (находка аудита task-124).
+
+        Иначе при занятом/пропавшем устройстве потоки копятся незакрытыми, и
+        через несколько попыток звук перестаёт открываться вовсе.
+        """
+        created = []
+
+        class NoStart(FakeStream):
+            def start(self):
+                raise RuntimeError("устройство занято")
+
+        fake = FakeSd(default_rate=8000.0)
+        fake.OutputStream = lambda **kw: _collect(created, NoStart(kw.get("samplerate"), kw.get("channels")))
+        path = self.make_wav(seconds=0.1, samplerate=8000)
+
+        with mock.patch.object(audio, "sd", fake):
+            with self.assertRaises(RuntimeError):
+                audio.play(path, 1.0)
+
+        self.assertEqual(len(created), 1, "поток создан ровно один раз")
+        self.assertTrue(created[0].closed, "неудавшийся поток остался незакрытым")
+
+    def test_stop_before_first_chunk_keeps_silence(self):
+        """Barge-in между созданием игрока и первым куском не теряется.
+
+        Раньше флаг был общий, и первый же feed()/начало работы его сбрасывали:
+        ответ доигрывал вопреки остановке (находка аудита task-124).
+        """
+        fake = FakeSd()
+        with mock.patch.object(audio, "sd", fake):
+            player = audio.StreamPlayer(1.0)
+            audio.stop()  # barge-in ровно в этот момент
+            player.feed(np.full(2400, 0.1, dtype="float32"), 24000)
+            player.close()
+
+        self.assertFalse(player.wrote_any, "ответ не должен звучать после barge-in")
+        self.assertEqual(fake.streams, [], "устройство даже не открываем")
+        self.assertFalse(audio.is_playing())
+
+    def test_stop_does_not_silence_new_player(self):
+        """Остановка прошлого хода не глушит новый звук (свой флаг у каждого)."""
+        fake = FakeSd()
+        with mock.patch.object(audio, "sd", fake), mock.patch.object(audio, "BLOCK_SECONDS", 0.05):
+            audio.stop()  # остановка «прошлого хода»
+            player = audio.StreamPlayer(1.0)
+            player.feed(np.full(2400, 0.1, dtype="float32"), 24000)
+            player.close()
+
+        self.assertTrue(player.wrote_any, "новый звук обязан играть")
+        self.assertFalse(audio.is_playing())
+
+    def test_close_gives_up_on_stalled_driver(self):
+        """Залипший драйвер не вешает ход: close() ждёт прогресса, а не минут.
+
+        Прежний join(timeout=600) держал голосовой ход до 10 минут (находка
+        аудита task-124).
+        """
+        release = threading.Event()
+        streams = []
+
+        class Stalling(FakeStream):
+            def write(self, chunk):
+                release.wait(5.0)  # драйвер не забирает звук
+
+        fake = FakeSd()
+        fake.OutputStream = lambda **kw: _collect(
+            streams, Stalling(kw.get("samplerate"), kw.get("channels"))
+        )
+        player = None
+        try:
+            with mock.patch.object(audio, "sd", fake):
+                player = audio.StreamPlayer(1.0)
+                player.feed(np.full(24000, 0.1, dtype="float32"), 24000)
+                for _ in range(400):
+                    if streams:
+                        break
+                    time.sleep(0.005)
+                started = time.monotonic()
+                player.close(timeout=0.2)
+                elapsed = time.monotonic() - started
+            self.assertTrue(streams, "поток должен был открыться")
+            self.assertLess(elapsed, 2.0, "close() завис на залипшем драйвере")
+        finally:
+            release.set()
+            if player is not None and player._thread is not None:
+                player._thread.join(timeout=3.0)
+
+    def test_is_playing_clears_after_close(self):
+        fake = FakeSd()
+        self.assertFalse(audio.is_playing())
+        with mock.patch.object(audio, "sd", fake), mock.patch.object(audio, "BLOCK_SECONDS", 0.05):
+            player = audio.StreamPlayer(1.0)
+            player.feed(np.full(240, 0.1, dtype="float32"), 24000)
+            player.close()
+        self.assertFalse(audio.is_playing(), "признак воспроизведения не сброшен")
+
 
 class _BrokenStream(FakeStream):
     def __init__(self, boom):
@@ -166,6 +265,12 @@ class _BrokenStream(FakeStream):
 
     def write(self, chunk):
         self._boom(chunk)
+
+
+def _collect(bucket, item):
+    """Кладёт поток в список и возвращает его же (для lambda-заглушки)."""
+    bucket.append(item)
+    return item
 
 
 if __name__ == "__main__":

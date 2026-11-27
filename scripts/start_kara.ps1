@@ -7,6 +7,11 @@ $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
 $env:PYTHONDONTWRITEBYTECODE = '1'
 
+# Порт — из того же окружения, что читает ядро (KARA_BRIDGE_PORT, историческое
+# BRIDGE_PORT): с жёстким 9876 при нестандартном порте окно поднималось бы
+# раньше ядра и не находило мост.
+$bridgePort = if ($env:KARA_BRIDGE_PORT) { [int]$env:KARA_BRIDGE_PORT } elseif ($env:BRIDGE_PORT) { [int]$env:BRIDGE_PORT } else { 9876 }
+
 # Проверка порта сокетом: Get-NetTCPConnection делает ~0.6 с на вызов, из-за чего
 # ожидания в скрипте растягивались.
 function Test-KaraPort([int]$Port) {
@@ -24,7 +29,7 @@ function Test-KaraPort([int]$Port) {
 
 & (Join-Path $PSScriptRoot 'stop_kara.ps1')
 foreach ($i in 1..20) {
-  if (-not (Test-KaraPort 9876)) { break }
+  if (-not (Test-KaraPort $bridgePort)) { break }
   Start-Sleep -Milliseconds 200
 }
 
@@ -40,7 +45,7 @@ if (-not $godot) { $godot = 'D:\Tools\Godot\godot.exe' }
 Start-Process -FilePath $py -ArgumentList '-u', '-m', 'core.main' -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput (Join-Path $root 'core.log') -RedirectStandardError (Join-Path $root 'core.err.log')
 
 foreach ($i in 1..25) {
-  if (Test-KaraPort 9876) { break }
+  if (Test-KaraPort $bridgePort) { break }
   Start-Sleep -Milliseconds 200
 }
 

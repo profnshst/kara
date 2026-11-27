@@ -6,13 +6,59 @@ from pathlib import Path
 
 from openai import OpenAI
 
-from . import secret
+from . import log, secret
 from .config import ZVENOAI_BASE_URL, ZVENOAI_MODEL
+
+_log = log.get("kara.apikey")
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 KEY_NAME = "ZVENOAI_API_KEY"
 # Подсказка остаётся на месте ключа: сам ключ теперь лежит в DPAPI.
 ENV_HINT = "# Ключ хранится зашифрованным (DPAPI): %LOCALAPPDATA%\\Kara\\key.bin"
+
+#: Надписи в окне ввода ключа: обычная и две объясняющие.
+DIALOG_PROMPT = "Вставь ключ с zveno.ai (начинается с sk-): Ctrl+V или кнопка «Вставить»"
+PROMPT_MISSING = "Ключ не настроен — вставь ключ с zveno.ai (начинается с sk-):"
+PROMPT_BROKEN = "Ключ повреждён — введи ключ заново (zveno.ai, sk-…):"
+#: Объяснения для человека: разные для «ключа нет» и «ключ не расшифровался».
+NO_KEY_HINT = (
+    "Ключ API не настроен — нажмите «API-ключ…» в трее "
+    "(или введите ключ в открывшемся окне)."
+)
+BROKEN_KEY_HINT = (
+    "Файл ключа повреждён — введите ключ заново (трей → «API-ключ…»). "
+    "Ключ сохранялся, но больше не расшифровывается."
+)
+
+
+def _stored_state() -> str:
+    """Состояние файла ключа: ok / missing / broken. Никогда не бросает."""
+    try:
+        return secret.load_key_info()[1]
+    except Exception:  # noqa: BLE001 — состояние не важнее показа окна
+        return secret.STATE_MISSING
+
+
+def key_hint() -> str:
+    """Что сказать человеку про ключ: пусто, если ключ на месте.
+
+    «Файла нет» и «файл не расшифровался» — разные случаи: во втором ключ был,
+    но потерялся (повреждён или его писал другой пользователь Windows).
+    """
+    if read_key():
+        return ""
+    if _stored_state() == secret.STATE_BROKEN:
+        return BROKEN_KEY_HINT
+    return NO_KEY_HINT
+
+
+def dialog_prompt() -> str:
+    """Надпись в окне ввода ключа: обычная, «ключа нет» или «ключ повреждён»."""
+    if read_key():
+        return DIALOG_PROMPT
+    if _stored_state() == secret.STATE_BROKEN:
+        return PROMPT_BROKEN
+    return PROMPT_MISSING
 
 
 def _env_key_line(line: str) -> bool:
@@ -194,20 +240,24 @@ def insert_from_clipboard(entry, widget=None) -> str:
     return "Вставила ключ (%d символов)." % len(key)
 
 
-def _dialog() -> str:
+def _dialog(prompt: str = "") -> str:
     """Ввод ключа. На Windows — только Win32, без Tk.
+
+    Надпись берётся из ``dialog_prompt()``: «ключа нет» и «ключ повреждён» — разные
+    поводы, и человек должен видеть, что именно случилось.
 
     Tcl/Tk не потокобезопасен, а этот диалог зовут из рабочего потока ядра
     (main.py: asyncio.to_thread(prompt_and_apply)). Раньше здесь создавался
     отдельный корень Tk из чужого потока — прямой путь к падению в tcl86t.dll
     (живые аварии 21.11.2026). Win32-диалог живёт в своём потоке и Tcl не трогает.
     """
+    text = prompt or dialog_prompt()
     if sys.platform == "win32":
-        return _dialog_win32()
-    return _dialog_tk()
+        return _dialog_win32(text)
+    return _dialog_tk(text)
 
 
-def _dialog_tk() -> str:
+def _dialog_tk(prompt: str = "") -> str:
     try:
         import tkinter as tk
 
@@ -222,7 +272,8 @@ def _dialog_tk() -> str:
         root.title("Кара — API-ключ ZvenoAI")
         root.geometry("620x230")
         root.attributes("-topmost", True)
-        tk.Label(root, text="Вставь свой ключ с zveno.ai (начинается с sk-):", anchor="w").pack(
+        tk.Label(root, text=prompt or DIALOG_PROMPT, anchor="w", justify="left",
+                 wraplength=580).pack(
             fill="x", padx=14, pady=(14, 6)
         )
         entry = tk.Entry(root)
@@ -288,7 +339,7 @@ _DIALOG_WNDPROC = None
 _DIALOG_STATE = {}
 
 
-def _dialog_win32() -> str:
+def _dialog_win32(prompt: str = "") -> str:
     global _DIALOG_WNDPROC
     import ctypes
     from ctypes import wintypes
@@ -424,7 +475,7 @@ def _dialog_win32() -> str:
 
     make_ctrl(
         "STATIC",
-        "Вставь ключ с zveno.ai (начинается с sk-): Ctrl+V или кнопка «Вставить»",
+        prompt or DIALOG_PROMPT,
         0, 0, 16, 18, client_w - 32, 20, 0,
     )
     edit_h = make_ctrl("EDIT", "", 0x00800000 | 0x00010000 | 0x0080, 0x200, 16, 46, client_w - 32, 24, 200)
@@ -461,8 +512,13 @@ def _alert(text: str) -> None:
 
 
 def prompt_and_apply(kara, loop) -> None:
+    hint = key_hint()
     key = _dialog()
     if not key:
+        # Ключа нет или файл повреждён — окно уже сказало об этом надписью; про
+        # повреждённый файл скажем ещё и явно: он был, и тишина тут пугает.
+        if hint == BROKEN_KEY_HINT:
+            _alert(hint)
         return
     ok, msg = asyncio.run_coroutine_threadsafe(validate_key(loop, key), loop).result(60)
     if not ok:
@@ -471,3 +527,4 @@ def prompt_and_apply(kara, loop) -> None:
     save_key(key)
     kara.llm.set_key(key)
     _alert("Ключ сохранён и проверен — можно говорить с Карой.")
+    _log.info("Ключ сохранён в DPAPI (значение не пишем)")

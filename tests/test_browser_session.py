@@ -533,7 +533,11 @@ class OwnWindowTests(KaraTestCase, unittest.TestCase):
         args = browser._launch_args(r"C:\fake\msedge.exe", 9222, profile, "Default", True)
         self.assertIn("--no-first-run", args)
         self.assertIn("--no-default-browser-check", args)
-        self.assertIn("--remote-allow-origins=*", args)
+        # Разрешающего флага быть НЕ должно: он снимает защиту Edge и пускает к CDP
+        # любую страницу с заголовком Origin (в профиле владельца с его входами).
+        # Наш клиент Origin не отправляет, поэтому флаг не нужен — проверено живьём
+        # 27.11.2026 на headless Edge с временным профилем.
+        self.assertNotIn("--remote-allow-origins=*", args)
         self.assertIn("--remote-debugging-port=9222", args)
         self.assertIn("--user-data-dir=%s" % profile, args)
         self.assertNotIn("--headless=new", args)

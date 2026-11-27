@@ -368,7 +368,7 @@ class VoiceFlowTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
             started = asyncio.get_running_loop().time()
             await kara.voice_turn(self.wav_path())
             spent = asyncio.get_running_loop().time() - started
-        self.assertLess(spent, 0.5, "ожидание проверки голоса ограничено секундой")
+        self.assertLess(spent, main_mod.VOICE_ID_TIMEOUT + 0.5, "ожидание проверки голоса ограничено пределом VOICE_ID_TIMEOUT")
         self.assertEqual(kara.answered, ["привет"], "ответ не должен теряться")
 
     async def test_wav_is_removed_after_refusal(self):

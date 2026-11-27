@@ -24,7 +24,12 @@ param(
   [switch]$RequireVoiceTts,
   # Откуда взять чекпойнт F5, если он не лежит в репозитории (в git его нет).
   # По умолчанию — из установленного компонента на машине сборки.
-  [string]$VoiceTtsModelDir = ''
+  [string]$VoiceTtsModelDir = '',
+  # Базовый Python с tkinter (папка, где лежат Lib\tkinter и tcl). Нужен, если
+  # автопоиск не нашёл: embeddable-сборка идёт без tkinter, а диалоги «Настройка…»
+  # и «API-ключ…» написаны на ��ём. Раньше подсказка звала этот ключ, а параметра
+  # не существовало — теперь он есть.
+  [string]$TkSource = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,7 +110,12 @@ Get-ChildItem (Join-Path $stage 'core') -Recurse -Directory -Filter '__pycache__
   ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
 Get-ChildItem (Join-Path $stage 'core') -Recurse -Include '*.pyc' |
   ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
-Copy-Item (Join-Path $root 'assets') $stage -Recurse -Force
+# В поставку идёт ТОЛЬКО assets\icon: ядру из assets нужна одна иконка трея
+# (core/tray.py: assets/icon/tray_icon.png), а модель аватара (assets\models,
+# 90 МБ) уже внутри PCK preview\Kara.exe — отдельной копией она ехала в {app}
+# мёртвым грузом и раздувала установщик на ~90 МБ.
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'assets') | Out-Null
+Copy-Item (Join-Path $root 'assets\icon') (Join-Path $stage 'assets\icon') -Recurse -Force
 Copy-Item (Join-Path $root 'VERSION') $stage -Force
 Copy-Item (Join-Path $root '.env.example') $stage -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'scripts') | Out-Null
@@ -211,12 +221,33 @@ if (-not $SkipExport) {
   Step "Экспорт Godot в стенд ($Godot)"
   $target = Join-Path $stage 'preview\Kara.exe'
   if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
-  # Start-Process -Wait -PassThru: код возврата берём у процесса, а не из
-  # $LASTEXITCODE (он не выставляется, когда скрипт работает в конвейере).
-  $export = Start-Process -FilePath $Godot -Wait -PassThru -NoNewWindow `
-    -ArgumentList @('--headless', '--path', $root, '--export-release', 'Windows', $target)
-  if ($export.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $target)) {
-    throw "Экспорт Godot не удался (код $($export.ExitCode))"
+  # Версия — в ресурсы Kara.exe: без неё свойства файла пустые, и сборки не
+  # отличить (поддержка, антивирус, скрипты). Источник по-прежнему один — VERSION:
+  # подставляем её в export_presets.cfg и возвращаем исходник в finally, чтобы
+  # прерванная сборка не оставила файл изменённым.
+  $presets = Join-Path $root 'export_presets.cfg'
+  $presetsBackup = Join-Path $env:TEMP ('kara_export_presets_{0}.cfg' -f $PID)
+  Copy-Item -LiteralPath $presets -Destination $presetsBackup -Force
+  $export = $null
+  try {
+    $presetText = Get-Content -LiteralPath $presets -Raw
+    $presetText = $presetText -replace 'application/file_version="[^"]*"', ('application/file_version="{0}"' -f $version)
+    $presetText = $presetText -replace 'application/product_version="[^"]*"', ('application/product_version="{0}"' -f $version)
+    Set-Content -LiteralPath $presets -Value $presetText -NoNewline -Encoding UTF8
+    # Start-Process -Wait -PassThru: код возврата берём у процесса, а не из
+    # $LASTEXITCODE (он не выставляется, когда скрипт работает в конвейере).
+    # Аргументы — одной строкой с кавычками: массив Start-Process склеивает
+    # пробелами и сам кавычек не ставит, а путь с пробелами («C:\Мои документы\Кара»)
+    # иначе разваливается на аргументы.
+    $exportArgs = '--headless --path "{0}" --export-release "Windows" "{1}"' -f $root, $target
+    $export = Start-Process -FilePath $Godot -Wait -PassThru -NoNewWindow -ArgumentList $exportArgs
+  } finally {
+    Copy-Item -LiteralPath $presetsBackup -Destination $presets -Force
+    Remove-Item -LiteralPath $presetsBackup -Force -ErrorAction SilentlyContinue
+  }
+  if ($null -eq $export -or $export.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $target)) {
+    $code = if ($null -eq $export) { 'н/д' } else { $export.ExitCode }
+    throw "Экспорт Godot не удался (код $code)"
   }
   Write-Host ("Kara.exe: {0:N0} МБ" -f ((Get-Item -LiteralPath $target).Length / 1MB))
 }
@@ -270,7 +301,10 @@ Step "Комплектация tkinter"
 $devPy = Join-Path $root '.venv\Scripts\python.exe'
 # Ищем интерпретатор, у которого реально есть Lib\tkinter: у venv sys.prefix
 # указывает на сам venv, а tkinter лежит в базовом Python (sys.base_prefix).
-$basePrefix = (& $devPy -c "import sys, os; cands=[sys.base_prefix, sys.prefix, os.path.dirname(sys.executable), os.path.dirname(os.path.dirname(sys.executable))]; print(next((c for c in cands if c and os.path.isdir(os.path.join(c, 'Lib', 'tkinter'))), ''))").Trim()
+$basePrefix = $TkSource
+if (-not $basePrefix) {
+  $basePrefix = (& $devPy -c "import sys, os; cands=[sys.base_prefix, sys.prefix, os.path.dirname(sys.executable), os.path.dirname(os.path.dirname(sys.executable))]; print(next((c for c in cands if c and os.path.isdir(os.path.join(c, 'Lib', 'tkinter'))), ''))").Trim()
+}
 if (-not $basePrefix -or -not (Test-Path -LiteralPath $basePrefix)) {
   throw "Не найден Python с tkinter (base_prefix='$basePrefix'). Установите tkinter или укажите -TkSource"
 }

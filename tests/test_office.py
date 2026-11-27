@@ -181,6 +181,40 @@ class OperationTests(_kara_testbase.KaraTestCase, unittest.TestCase):
                 patch.stop()
         self.assertIn("движок упал", str(caught.exception))
 
+    def test_existing_target_is_refused_before_starting_the_engine(self):
+        """Результат пишется в НОВЫЙ файл: занятый путь — отказ, не перезапись."""
+        fake, patches = with_engine(FakeResult(self.data / "итог.xlsx"))
+        target = self.data / "уже_есть.xlsx"
+        target.write_bytes("ФАЙЛ ВЛАДЕЛЬЦА".encode("utf-8"))
+        for patch in patches:
+            patch.start()
+        try:
+            with self.assertRaises(office_mod.OfficeError) as caught:
+                office_mod.recalculate("смета.xlsx", str(target))
+        finally:
+            for patch in patches:
+                patch.stop()
+        self.assertIn("уже занят", str(caught.exception))
+        self.assertEqual(
+            target.read_bytes(), "ФАЙЛ ВЛАДЕЛЬЦА".encode("utf-8"), "файл владельца изменён"
+        )
+        self.assertEqual(fake.calls, [], "движок запущен, хотя результат некуда писать")
+
+    def test_existing_output_dir_is_refused(self):
+        fake, patches = with_engine(FakeResult())
+        folder = self.data / "превью-уже-есть"
+        folder.mkdir()
+        for patch in patches:
+            patch.start()
+        try:
+            with self.assertRaises(office_mod.OfficeError) as caught:
+                office_mod.render_images("акт.docx", str(folder))
+        finally:
+            for patch in patches:
+                patch.stop()
+        self.assertIn("уже занят", str(caught.exception))
+        self.assertEqual(fake.calls, [], "движок запущен в занятый каталог")
+
 
 class ToolTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     """Инструмент office: имена, отказы и то, что исходник не перезаписывается."""

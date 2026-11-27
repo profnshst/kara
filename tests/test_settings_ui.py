@@ -1601,27 +1601,27 @@ class TkThreadSafetyTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
 
 class HelperTests(SettingsUiTestCase, unittest.TestCase):
-    def test_note_ignores_missing_bridge_and_loop(self):
-        settings_ui.note(SimpleNamespace(), None, "текст")  # не бросает
+    def test_note_without_bridge_and_loop_is_silent(self):
+        """Заметка без моста и цикла: и не исключение, и ничего не отправлено."""
+        self.assertIsNone(settings_ui.note(SimpleNamespace(), None, "текст"))
 
     def test_message_box_never_raises(self):
         """Ошибка Win32 не должна валить обработчик (и не показывает окно в тестах)."""
-        broken = SimpleNamespace(
-            user32=SimpleNamespace(
-                MessageBoxW=lambda *a: (_ for _ in ()).throw(OSError("нет окна"))
-            )
-        )
-        with mock.patch("ctypes.windll", broken, create=True):
-            settings_ui.message_box("Кара", "текст")  # не бросает
+        user32 = SimpleNamespace(MessageBoxW=mock.Mock(side_effect=OSError("нет окна")))
+        with mock.patch("ctypes.windll", SimpleNamespace(user32=user32), create=True):
+            self.assertIsNone(settings_ui.message_box("Кара", "текст"))  # не бросает
+        user32.MessageBoxW.assert_called_once()
 
     def test_run_guarded_swallows_errors(self):
         def boom():
             raise RuntimeError("сломалось")
 
         with mock.patch("threading.Thread", ImmediateThread), mock.patch.object(
-            settings_ui, "message_box", lambda *a: None
-        ):
+            settings_ui, "message_box"
+        ) as box:
             settings_ui.run_guarded("Проверка", boom)  # не бросает
+        box.assert_called_once()
+        self.assertIn("сломалось", str(box.call_args), "в окне нет причины сбоя")
 
     def test_settings_window_alias_in_tray(self):
         """check_dialogs.ps1 зовёт tray.open_settings — обёртка должна остаться."""

@@ -46,6 +46,21 @@ FALLBACK_TEXT = (
     "снимка look_screen и действуй курсором."
 )
 
+#: Отпечаток дерева: глубина и сколько элементов в него входит. Мелкий обход
+#: идёт и «до», и «после» действия, поэтому он должен быть дешёвым; «до» вообще
+#: собирается на ходу при поиске цели (см. _find_elements).
+SIGNATURE_DEPTH = 2
+SIGNATURE_MAX_ITEMS = 40
+#: Что отвечаем, если инструмент снят (стоп или таймаут) до или после действия.
+STOPPED_BEFORE_TEXT = (
+    "Не успела: инструмент снят (стоп или таймаут) — действие НЕ выполняла. "
+    "Проверь окно снимком look_screen."
+)
+STOPPED_AFTER_TEXT = (
+    "%s, но проверить отклик не успела: время инструмента вышло. "
+    "Посмотри окно снимком look_screen."
+)
+
 
 def set_core(core) -> None:
     """Регистрирует ядро: из его настроек инструменты берут галочку uia_mode."""
@@ -107,6 +122,15 @@ def _int_arg(value, default: int, low: int, high: int) -> int:
     return max(low, min(high, number))
 
 
+def _bool_arg(value, default: bool = True) -> bool:
+    """Галочка из аргументов инструмента: None — по умолчанию."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "нет", "no", "off")
+    return bool(value)
+
+
 def _float_arg(value, default: float, low: float, high: float) -> float:
     try:
         number = float(value)
@@ -122,21 +146,32 @@ def _window_title(drv, control) -> str:
         return ""
 
 
+def _window_rect(drv, control):
+    """Рамка окна (для колеса и для обрезки точки клика); None, если не прочиталась."""
+    try:
+        rect = drv.props(control).get("rect")
+    except Exception:  # noqa: BLE001 — без рамки просто нет точки
+        return None
+    return rect if rect and len(rect) == 4 else None
+
+
 def _find_window(drv, name: str) -> tuple:
     """(контрол, заголовок, подсказка). Пустое имя — активное окно.
 
     Подсказка непуста, когда окно не нашлось: там список открытых окон, чтобы
-    модель поправила название, а не перебирала варианты вслепую.
+    модель поправила название, а не перебирала варианты вслепую. Открытые окна
+    перечисляем ОДИН раз: раньше на неудачный поиск приходилось два полных
+    обхода рабочего стола.
     """
     if not name:
         control = drv.active_window()
         return control, _window_title(drv, control), ""
     wanted = name.casefold()
-    matches = [(title, ctrl) for title, ctrl in drv.top_windows() if wanted in title.casefold()]
-    if matches:
-        title, ctrl = matches[0]
-        return ctrl, title, ""
-    candidates = [title for title, _ in drv.top_windows()]
+    windows = list(drv.top_windows())
+    for title, ctrl in windows:
+        if wanted in title.casefold():
+            return ctrl, title, ""
+    candidates = [title for title, _ in windows]
     hint = ", ".join("«%s»" % title for title in candidates[:8] if title) or "видимых окон нет"
     return None, "", hint
 
@@ -154,17 +189,40 @@ def _node_line(info: dict, level: int) -> str:
     return "%s[%s] %s%s" % (pad, info.get("type") or "?", name, place)
 
 
+def _cancelled(ctx) -> bool:
+    """Инструмент снят: «стоп» пользователя ИЛИ таймаут диспетчера.
+
+    Диспетчер, снимая подвисший инструмент по времени, ставит ctx.extra["cancel"]
+    (core/tools/dispatch.py). Действие после этого выполнять нельзя: владелец уже
+    получил ответ, что работа остановлена.
+    """
+    try:
+        if ctx is not None and ctx.cancelled():
+            return True
+        extra = getattr(ctx, "extra", None)
+        return bool(extra and extra.get("cancel"))
+    except Exception:  # noqa: BLE001 — признак отмены не должен ломать действие
+        return False
+
+
 def _walk(drv, root, depth: int, cancel) -> tuple:
-    """Текстовое дерево: (строки, обрезано). Нечитаемый узел помечаем, идём дальше."""
+    """Текстовое дерево: (строки, причина обрезки, есть ли дети у корня).
+
+    Причина обрезки: "" — показали всё; "limit" — упёрлись в UIA_WALK_MAX_ITEMS;
+    "time" — не уложились в бюджет времени (окно отвечает медленно). Раньше
+    наружу отдавался один флаг «обрезано», и в ответе всегда писалось «первые
+    150» — даже когда дело было во времени.
+    """
     lines = []
-    truncated = False
+    reason = ""
+    has_children = False
     deadline = time.monotonic() + uia_tree.UIA_WALK_BUDGET_S
     stack = [(root, 0)]
     while stack:
         if cancel():
             raise ToolError("Остановлено пользователем — обход дерева прерван.")
         if time.monotonic() > deadline:
-            truncated = True
+            reason = "time"
             break
         node, level = stack.pop()
         try:
@@ -173,21 +231,40 @@ def _walk(drv, root, depth: int, cancel) -> tuple:
             info = {"type": "?", "name": "", "rect": None}
         lines.append(_node_line(info, level))
         if len(lines) >= uia_tree.UIA_WALK_MAX_ITEMS:
-            truncated = True
+            reason = "limit"
             break
         if level < depth - 1:
-            stack.extend((kid, level + 1) for kid in reversed(drv.children(node)))
-    return lines, truncated
+            kids = drv.children(node)
+            if level == 0:
+                has_children = bool(kids)
+            stack.extend((kid, level + 1) for kid in reversed(kids))
+        elif level == 0:
+            # Детей корня всё равно спрашиваем: по ним отличаем «окно не отдаёт
+            # дерево» от «дерево есть, но глубина 1». Это тот же один вызов,
+            # что делал вызывающий, только без второго обращения к драйверу.
+            has_children = bool(drv.children(node))
+    return lines, reason, has_children
 
 
-def _contains_text(drv, root, text: str, cancel) -> bool:
-    """Подстрока ищется в названиях элементов (без регистра)."""
+def _contains_text(drv, root, text: str, cancel, deadline: float = None) -> bool:
+    """Подстрока ищется в названиях элементов (без регистра).
+
+    С дедлайном: раньше ограничение было только по числу элементов, и на окне,
+    которое отвечает по секунде на элемент, поиск текста жил минутами.
+    """
     wanted = text.casefold()
+    limit = (
+        time.monotonic() + uia_tree.UIA_WALK_BUDGET_S
+        if deadline is None
+        else float(deadline)
+    )
     seen = 0
     stack = [root]
     while stack:
         if cancel():
             raise ToolError("Остановлено пользователем — поиск в окне прерван.")
+        if time.monotonic() > limit:
+            raise UiaError(uia_tree.UIA_SLOW_TEXT % uia_tree.UIA_WALK_BUDGET_S)
         node = stack.pop()
         seen += 1
         try:
@@ -200,6 +277,32 @@ def _contains_text(drv, root, text: str, cancel) -> bool:
             break
         stack.extend(reversed(drv.children(node)))
     return False
+
+
+def _signature(drv, root, cancel, limit_items: int = SIGNATURE_MAX_ITEMS) -> tuple:
+    """Мелкий отпечаток дерева: строки первых элементов до глубины SIGNATURE_DEPTH.
+
+    Обход прекращается, как только набрано limit_items — дешёвая проверка
+    «окно отреагировало». Тот же отпечаток собирается на ходу при поиске цели,
+    поэтому отдельный проход «до» действию больше не нужен.
+    """
+    lines = []
+    deadline = time.monotonic() + uia_tree.UIA_WALK_BUDGET_S
+    stack = [(root, 0)]
+    while stack and len(lines) < limit_items:
+        if cancel():
+            raise ToolError("Остановлено пользователем — проверка окна прервана.")
+        if time.monotonic() > deadline:
+            break
+        node, level = stack.pop()
+        try:
+            info = drv.props(node)
+        except Exception:
+            info = {"type": "?", "name": "", "rect": None}
+        lines.append(_node_line(info, level))
+        if level < SIGNATURE_DEPTH - 1:
+            stack.extend((kid, level + 1) for kid in reversed(drv.children(node)))
+    return tuple(lines)
 
 
 def ui_tree(args, ctx) -> str:
@@ -221,16 +324,22 @@ def ui_tree(args, ctx) -> str:
                     hint,
                 )
             return "Активного окна не вижу — открой то, чьё дерево нужно показать."
-        lines, truncated = _walk(drv, control, depth, ctx.cancelled)
+        lines, reason, has_children = _walk(drv, control, depth, ctx.cancelled)
     except UiaError as e:
         _log.info("Дерево окна не удалось: %s", e)
         return "Дерево окна прочитать не вышло: %s. Бери координаты со снимка look_screen." % e
-    if not drv.children(control):
+    if not has_children:
         return "Окно «%s» %s" % (title or window, FALLBACK_TEXT)
     head = "Окно «%s»: элементов %d, глубина %d." % (title or window, len(lines), depth)
     tail = ""
-    if truncated:
+    if reason == "limit":
         tail = "\n… (показала первые %d — уменьши глубину или уточни окно)" % uia_tree.UIA_WALK_MAX_ITEMS
+    elif reason == "time":
+        tail = (
+            "\n… (показала %d элементов за %.0f с — окно отвечает медленно: "
+            "уменьши depth или проверь снимком look_screen)"
+            % (len(lines), uia_tree.UIA_WALK_BUDGET_S)
+        )
     return head + "\n" + "\n".join(lines) + tail
 
 
@@ -258,19 +367,29 @@ def ui_wait(args, ctx) -> str:
     attempts = 0
     last_window = ""
     saw_window = False
+    control = None
+    unresponsive = ""
     while True:
         _check_cancel(ctx)
         attempts += 1
         found_in_pass = False
         try:
-            control, title, _hint = _find_window(drv, window)
+            # Окно ищем ОДИН раз и дальше переиспользуем контрол: раньше каждый
+            # проход заново перечислял весь рабочий стол (COM-вызовы на каждое
+            # окно), а проходов за ожидание были десятки.
+            if control is None:
+                control, title, _hint = _find_window(drv, window)
+                if control is not None:
+                    saw_window = True
+                    last_window = title
             if control is not None:
-                saw_window = True
-                last_window = title
                 found_in_pass = _contains_text(drv, control, text, ctx.cancelled)
+            unresponsive = ""
         except UiaError as e:
             _log.debug("Проход ожидания не удался: %s", e)
             found_in_pass = False
+            unresponsive = str(e)
+            control = None  # контрол мог устареть — в следующий раз перечитаем
         matched = found_in_pass if condition == "exists" else (saw_window and not found_in_pass)
         if matched:
             waited = time.monotonic() - started
@@ -293,6 +412,14 @@ def ui_wait(args, ctx) -> str:
         while time.monotonic() < step_end:
             _check_cancel(ctx)
             time.sleep(min(0.1, max(0.0, step_end - time.monotonic())))
+    if unresponsive:
+        return "Не дождалась «%s» в окне «%s» за %.0f с (попыток: %d): %s." % (
+            text,
+            last_window or window or "—",
+            timeout,
+            attempts,
+            unresponsive,
+        )
     if condition == "gone":
         return (
             "Не дождалась исчезновения «%s» в окне «%s» за %.0f с (попыток: %d)."
@@ -330,9 +457,10 @@ def ui_focus(args, ctx) -> str:
     except UiaError as e:
         return "Слой чтения окон недоступен: %s." % e
     wanted = window.casefold()
-    matches = [(title, ctrl) for title, ctrl in drv.top_windows() if wanted in title.casefold()]
+    windows = list(drv.top_windows())
+    matches = [(title, ctrl) for title, ctrl in windows if wanted in title.casefold()]
     if not matches:
-        names = [title for title, _ in drv.top_windows()]
+        names = [title for title, _ in windows]
         where = ""
         if names:
             where = " Открытые окна: %s." % ", ".join("«%s»" % title for title in names[:8])
@@ -382,22 +510,31 @@ def _element(info: dict, name: str, role: str, automation_id: str) -> bool:
 
 
 def _find_elements(drv, root, name: str, role: str, automation_id: str, cancel) -> tuple:
-    """Ищет элементы в окне: (подходящие [(контрол, инфо)], похожие названия).
+    """Ищет элементы в окне: (подходящие, похожие названия, отпечаток «до», успели ли).
 
     Порядок найденных: сначала точное совпадение названия, потом более короткие
     названия (то есть более конкретные кнопки, а не контейнеры).
+
+    Отпечаток «до» собирается на ЭТОМ ЖЕ обходе (глубина SIGNATURE_DEPTH, до
+    SIGNATURE_MAX_ITEMS строк) — отдельный проход перед действием больше не
+    нужен, а обходов на одно нажатие стало два вместо трёх.
     """
     found = []
     names = []
+    lines = []
     seen = 0
+    timed_out = False
     deadline = time.monotonic() + uia_tree.UIA_WALK_BUDGET_S
-    stack = [root]
+    stack = [(root, 0)]
     while stack:
         if cancel():
             raise ToolError("Остановлено пользователем — поиск элемента прерван.")
-        if time.monotonic() > deadline or seen >= uia_tree.UIA_SCAN_MAX_ITEMS:
+        if time.monotonic() > deadline:
+            timed_out = True
             break
-        node = stack.pop()
+        if seen >= uia_tree.UIA_SCAN_MAX_ITEMS:
+            break
+        node, level = stack.pop()
         seen += 1
         try:
             info = drv.props(node)
@@ -406,10 +543,13 @@ def _find_elements(drv, root, name: str, role: str, automation_id: str, cancel) 
         label = str(info.get("name") or "")
         if label:
             names.append(label)
+        # Отпечаток — тот же порядок и та же глубина, что у _signature().
+        if len(lines) < SIGNATURE_MAX_ITEMS and level < SIGNATURE_DEPTH:
+            lines.append(_node_line(info, level))
         if len(found) < FIND_MAX_ITEMS and _element(info, name, role, automation_id):
             found.append((node, info))
         if len(found) < FIND_MAX_ITEMS:
-            stack.extend(reversed(drv.children(node)))
+            stack.extend((kid, level + 1) for kid in reversed(drv.children(node)))
     wanted = name.casefold()
 
     def order(item):
@@ -418,17 +558,23 @@ def _find_elements(drv, root, name: str, role: str, automation_id: str, cancel) 
         return (0 if wanted and low == wanted else 1, len(label))
 
     found.sort(key=order)
-    return found, names
+    return found, names, tuple(lines), timed_out
 
 
-def _tree_signature(drv, control, cancel) -> tuple:
-    """Отпечаток видимого дерева: (число элементов, первые названия).
+def _change_happened(drv, control, before, cancel):
+    """True/False — отпечаток изменился; None — проверить не удалось."""
+    try:
+        return _signature(drv, control, cancel) != before
+    except UiaError as e:
+        _log.info("Отклик окна проверить не удалось: %s", e)
+        return None
 
-    По нему проверяем, сработало ли действие: если дерево изменилось — окно
-    отреагировало. Отпечаток дешёвый: глубокий обход тут не нужен.
-    """
-    lines, _truncated = _walk(drv, control, 2, cancel)
-    return (len(lines), tuple(lines[:12]))
+
+def _change_suffix(drv, control, before, check_change: bool, cancel, what: str) -> str:
+    """Хвост ответа про отклик окна (или честное «не проверяла»)."""
+    if not check_change:
+        return "Отклик не проверяла: проверка выключена (check_change=false)."
+    return _change_text(_change_happened(drv, control, before, cancel), what)
 
 
 def _action_settle(ctx) -> None:
@@ -439,7 +585,13 @@ def _action_settle(ctx) -> None:
         time.sleep(min(0.05, max(0.0, step_end - time.monotonic())))
 
 
-def _change_text(changed: bool, what: str) -> str:
+def _change_text(changed, what: str) -> str:
+    """Слова про отклик окна. ``changed`` = None — проверить не удалось."""
+    if changed is None:
+        return (
+            "Отклик не подтвердила: проверить не удалось (окно не ответило или "
+            "проверка выключена) — посмотри снимком look_screen."
+        )
     if changed:
         return "Окно отреагировало — дерево изменилось."
     return (
@@ -449,15 +601,49 @@ def _change_text(changed: bool, what: str) -> str:
     )
 
 
-def _cursor_click(center: tuple, double: bool = False) -> str:
-    """Запасной путь: настоящий курсор в центр элемента (координаты экранные)."""
+def _visible_center(drv, control, rect) -> tuple:
+    """Центр видимой части элемента: пересечение с прямоугольником окна.
+
+    Раньше брался просто центр rect: для уехавшего за край окна элемента это
+    клик «в никуда» — по соседнему окну или по пустому месту.
+    """
+    try:
+        window_rect = drv.props(control).get("rect")
+    except Exception:  # noqa: BLE001 — без рамки окна считаем по элементу
+        window_rect = None
+    left, top, right, bottom = (int(v) for v in rect[:4])
+    if window_rect and len(window_rect) == 4:
+        left = max(left, int(window_rect[0]))
+        top = max(top, int(window_rect[1]))
+        right = min(right, int(window_rect[2]))
+        bottom = min(bottom, int(window_rect[3]))
+    if right - left <= 0 or bottom - top <= 0:
+        return None
+    return ((left + right) // 2, (top + bottom) // 2)
+
+
+def _cursor_click(drv, control, title: str, center: tuple, double: bool = False) -> str:
+    """Запасной путь: поднять окно, убедиться в переднем плане и нажать курсором.
+
+    Без подъёма окна клик по экранным координатам уходит в то окно, которое
+    оказалось сверху (например, в окно самой Кары), а модель получает «нажала».
+    """
+    wanted = str(title or "").casefold()
+    if not drv.focus(control):
+        return "курсором нажать не вышло: окно не поднялось, а клик ушёл бы в чужое"
+    foreground = str(drv.foreground_title() or "")
+    if wanted and wanted not in foreground.casefold():
+        return "курсором нажать не вышло: передний план у «%s», а не у «%s»" % (
+            foreground or "неизвестного окна",
+            title,
+        )
     x, y = int(center[0]), int(center[1])
     try:
-        drv = cursor_driver()
-        drv.move(x, y)
-        drv.click("left")
+        cursor = cursor_driver()
+        cursor.move(x, y)
+        cursor.click("left")
         if double:
-            drv.click("left")
+            cursor.click("left")
     except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
         _log.info("Курсорный клик по элементу не удался: %s", e.__class__.__name__)
         return "курсором нажать не вышло (%s)" % e.__class__.__name__
@@ -492,39 +678,50 @@ def ui_click(args, ctx) -> str:
                     hint,
                 )
             return "Активного окна не вижу — открой то, где нужно нажать."
-        matches, names = _find_elements(drv, control, name, role, automation_id, ctx.cancelled)
+        matches, names, before, timed_out = _find_elements(
+            drv, control, name, role, automation_id, ctx.cancelled
+        )
     except UiaError as e:
         _log.info("Нажатие: окно не прочиталось: %s", e)
         return "Окно прочитать не вышло: %s. Посмотри снимок look_screen." % e
     where = title or window or "активное окно"
     if not matches:
         similar = ", ".join("«%s»" % item for item in _similar_names(names, name))
+        slow = " Окно отвечает медленно — обход прерван." if timed_out else ""
         if similar:
             return (
                 "Элемент «%s» в окне «%s» не нашла (нажатия не было). Похожие: %s. "
-                "Уточни name или role, либо посмотри ui_tree."
-                % (name or automation_id, where, similar)
+                "Уточни name или role, либо посмотри ui_tree.%s"
+                % (name or automation_id, where, similar, slow)
             )
         return (
             "Элемент «%s» в окне «%s» не нашла, и похожих названий нет (нажатия не было). "
             "Скорее всего, окно не отдаёт содержимое: тогда действуй по снимку "
-            "look_screen и курсором." % (name or automation_id, where)
+            "look_screen и курсором.%s" % (name or automation_id, where, slow)
         )
     target, info = matches[0]
     label = str(info.get("name") or name or automation_id)
-    before = _tree_signature(drv, control, ctx.cancelled)
+    check_change = _bool_arg(data.get("check_change"), True)
+    if _cancelled(ctx):
+        # Диспетчер уже снял инструмент по таймауту (или пользователь дал «стоп»):
+        # действие не выполняем, иначе клик случится после ответа «остановлено».
+        return STOPPED_BEFORE_TEXT
     try:
         via = str(drv.invoke(target) or "")
     except UiaError as e:
         return "Элемент «%s» нашла, но нажать не вышло: %s." % (label, e)
     if via:
         _action_settle(ctx)
-        changed = _tree_signature(drv, control, ctx.cancelled) != before
-        return "Нажала «%s» в окне «%s» %s. %s" % (
+        done = "Нажала «%s» в окне «%s» %s" % (
             label,
             where,
             VIA_TITLES.get(via, "паттерном UIA"),
-            _change_text(changed, "Нажатие прошло"),
+        )
+        if _cancelled(ctx):
+            return STOPPED_AFTER_TEXT % done
+        return "%s. %s" % (
+            done,
+            _change_suffix(drv, control, before, check_change, ctx.cancelled, "Нажатие прошло"),
         )
     rect = info.get("rect")
     if not rect or len(rect) != 4:
@@ -533,17 +730,30 @@ def ui_click(args, ctx) -> str:
             "и координат у элемента нет — нажать не могу. Посмотри снимок look_screen."
             % (label, where)
         )
-    center = ((int(rect[0]) + int(rect[2])) // 2, (int(rect[1]) + int(rect[3])) // 2)
-    how = _cursor_click(center, double)
+    if info.get("offscreen"):
+        return (
+            "Элемент «%s» в окне «%s» нашла, но он вне экрана (окно свёрнуто или "
+            "элемент прокручен) — нажать не могу. Подними окно (ui_focus) и повтори, "
+            "либо посмотри снимок look_screen." % (label, where)
+        )
+    center = _visible_center(drv, control, rect)
+    if center is None:
+        return (
+            "Элемент «%s» в окне «%s» нашла, но он не виден (за краем окна или "
+            "перекрыт) — нажать не могу. Посмотри снимок look_screen." % (label, where)
+        )
+    if _cancelled(ctx):
+        return STOPPED_BEFORE_TEXT
+    how = _cursor_click(drv, control, title or window, center, double)
     if how.startswith("курсором нажать"):
         return "Элемент «%s» в окне «%s» нашла, но %s." % (label, where, how)
     _action_settle(ctx)
-    changed = _tree_signature(drv, control, ctx.cancelled) != before
-    return "Нажала «%s» в окне «%s» %s. %s" % (
-        label,
-        where,
-        how,
-        _change_text(changed, "Нажатие прошло"),
+    done = "Нажала «%s» в окне «%s» %s" % (label, where, how)
+    if _cancelled(ctx):
+        return STOPPED_AFTER_TEXT % done
+    return "%s. %s" % (
+        done,
+        _change_suffix(drv, control, before, check_change, ctx.cancelled, "Нажатие прошло"),
     )
 
 
@@ -633,20 +843,23 @@ def ui_text(args, ctx) -> str:
         where = title or window or "активное окно"
         target = control
         if name or automation_id:
-            matches, names = _find_elements(
+            matches, names, _before, timed_out = _find_elements(
                 drv, control, name, role, automation_id, ctx.cancelled
             )
             if not matches:
                 similar = ", ".join("«%s»" % item for item in _similar_names(names, name))
+                slow = " Окно отвечает медленно — обход прерван." if timed_out else ""
                 if similar:
-                    return "Элемент «%s» в окне «%s» не нашла. Похожие: %s." % (
+                    return "Элемент «%s» в окне «%s» не нашла. Похожие: %s.%s" % (
                         name or automation_id,
                         where,
                         similar,
+                        slow,
                     )
-                return "Элемент «%s» в окне «%s» не нашла (похожих тоже нет)." % (
+                return "Элемент «%s» в окне «%s» не нашла (похожих тоже нет).%s" % (
                     name or automation_id,
                     where,
+                    slow,
                 )
             target, _info = matches[0]
             where = "%s → «%s»" % (where, _info.get("name") or name)
@@ -678,6 +891,7 @@ def ui_scroll(args, ctx) -> str:
     pages = _int_arg(data.get("pages"), 1, 1, 10)
     window = str(data.get("window") or "").strip()
     name = str(data.get("name") or "").strip()
+    check_change = _bool_arg(data.get("check_change"), True)
     try:
         drv = driver()
         control, title, hint = _find_window(drv, window)
@@ -690,12 +904,20 @@ def ui_scroll(args, ctx) -> str:
             return "Активного окна не вижу — открой то, что нужно прокрутить."
         where = title or window or "активное окно"
         target = control
+        target_rect = None
         if name:
-            matches, names = _find_elements(drv, control, name, "", "", ctx.cancelled)
+            matches, _names, before, _timed_out = _find_elements(
+                drv, control, name, "", "", ctx.cancelled
+            )
             if matches:
-                target, _info = matches[0]
-                where = "%s → «%s»" % (where, _info.get("name") or name)
-        before = _tree_signature(drv, control, ctx.cancelled)
+                target, target_info = matches[0]
+                target_rect = target_info.get("rect")
+                where = "%s → «%s»" % (where, target_info.get("name") or name)
+            else:
+                # Цели нет — отпечаток «до» берём отдельным мелким обходом.
+                before = _signature(drv, control, ctx.cancelled)
+        else:
+            before = _signature(drv, control, ctx.cancelled)
         vertical = 0
         horizontal = 0
         if direction == "down":
@@ -706,37 +928,58 @@ def ui_scroll(args, ctx) -> str:
             horizontal = pages
         else:
             horizontal = -pages
+        if _cancelled(ctx):
+            return STOPPED_BEFORE_TEXT
         scrolled = bool(drv.scroll(target, vertical, horizontal))
     except UiaError as e:
         _log.info("Прокрутка окна не удалась: %s", e)
         return "Прокрутить не вышло: %s." % e
     if scrolled:
         _action_settle(ctx)
-        changed = _tree_signature(drv, control, ctx.cancelled) != before
-        return "Прокрутила окно «%s» %s на %d. %s" % (
+        done = "Прокрутила окно «%s» %s на %d" % (
             where,
             {"down": "вниз", "up": "вверх", "left": "влево", "right": "вправо"}[direction],
             pages,
-            _change_text(changed, "Прокрутка прошла"),
+        )
+        if _cancelled(ctx):
+            return STOPPED_AFTER_TEXT % done
+        return "%s. %s" % (
+            done,
+            _change_suffix(drv, control, before, check_change, ctx.cancelled, "Прокрутка прошла"),
         )
     if direction in ("left", "right"):
         return (
             "Окно «%s» не отдаёт паттерн прокрутки, а колесом вбок я не умею — "
             "прокрутить влево/вправо не могу." % where
         )
+    # Колесо действует там, где стоит курсор: наводим его на элемент (или на
+    # центр окна), иначе прокрутка ушла бы в то окно, которое оказалось сверху.
+    point = _visible_center(drv, control, target_rect) if target_rect else None
+    if point is None:
+        point = _visible_center(drv, control, _window_rect(drv, control))
+    if point is None:
+        return (
+            "Окно «%s» не отдаёт паттерн прокрутки, а координат для колеса нет — "
+            "прокрутить не могу. Посмотри снимок look_screen." % where
+        )
     steps = -120 * pages if direction == "down" else 120 * pages
     try:
         drv_cursor = cursor_driver()
+        drv_cursor.move(point[0], point[1])
         drv_cursor.scroll(steps)
     except Exception as e:  # noqa: BLE001 — модели нужен текст, а не трейсбек
         return "Прокрутить колесом не вышло: %s." % e.__class__.__name__
     _action_settle(ctx)
-    changed = _tree_signature(drv, control, ctx.cancelled) != before
-    return "Прокрутила окно «%s» колесом %s на %d. %s" % (
+    done = "Прокрутила окно «%s» колесом %s на %d" % (
         where,
         {"down": "вниз", "up": "вверх"}[direction],
         pages,
-        _change_text(changed, "Прокрутка прошла"),
+    )
+    if _cancelled(ctx):
+        return STOPPED_AFTER_TEXT % done
+    return "%s. %s" % (
+        done,
+        _change_suffix(drv, control, before, check_change, ctx.cancelled, "Прокрутка прошла"),
     )
 
 
@@ -887,6 +1130,14 @@ def register_uia_actions() -> None:
                         "type": "boolean",
                         "description": "Двойное нажатие (для курсорного пути)",
                     },
+                    "check_change": {
+                        "type": "boolean",
+                        "description": (
+                            "Проверять ли, что дерево окна изменилось после нажатия "
+                            "(по умолчанию да). Выключи, если окно медленное и проверка "
+                            "только тратит время"
+                        ),
+                    },
                 },
                 "required": [],
             },
@@ -965,6 +1216,13 @@ def register_uia_actions() -> None:
                     "name": {
                         "type": "string",
                         "description": "Часть названия элемента, если прокрутить нужно его",
+                    },
+                    "check_change": {
+                        "type": "boolean",
+                        "description": (
+                            "Проверять ли, что дерево окна изменилось после прокрутки "
+                            "(по умолчанию да)"
+                        ),
                     },
                 },
                 "required": [],

@@ -118,7 +118,11 @@ def main(argv=None) -> int:
     parser.add_argument("--root", required=True, help="папка установки Кары")
     parser.add_argument("--port", type=int, default=9876)
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--token", default="")
+    # Токен НЕ передаём аргументом командной строки: её видит любой процесс того
+    # же пользователя (Get-CimInstance Win32_Process.CommandLine), а проект этот
+    # токен в чужие глаза не отдаёт. Ядру он всё равно уходит через окружение —
+    # берём его оттуда же и здесь.
+    parser.add_argument("--token", default=os.environ.get("KARA_BRIDGE_TOKEN", ""))
     parser.add_argument("--interval", type=float, default=INTERVAL)
     parser.add_argument("--max-restarts", type=int, default=MAX_RESTARTS)
     parser.add_argument("--once", action="store_true", help="одна проверка (для тестов)")

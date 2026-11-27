@@ -18,6 +18,7 @@
 
 import asyncio
 import time
+from pathlib import Path
 
 from . import log
 
@@ -163,9 +164,27 @@ def _describe(operation: str, result, seconds: float, output_dir=None) -> str:
 # --- операции, которые видит модель ---------------------------------------
 
 
+def _require_free_target(target, *, what: str = "файл") -> Path:
+    """Проверяет, что результат пишется в НОВЫЙ путь.
+
+    Контракт модуля — «результат в новом файле, исходник не тронут», но раньше
+    путь уходил движку как есть: при существующем пути поведение зависело от
+    версии движка, и файл владельца мог быть перезаписан (находка 27.11.2026).
+    Своя проверка делает отказ одинаковым и до запуска движка.
+    """
+    path = Path(str(target)).expanduser()
+    if path.exists():
+        raise OfficeError(
+            "Путь «%s» уже занят. Офисные операции пишут в НОВЫЙ %s — назови другое "
+            "имя (или убери старый)." % (path.name, what)
+        )
+    return path
+
+
 def recalculate(source: str, target: str, timeout: float = OFFICE_TIMEOUT) -> str:
     """Пересчитывает формулы в таблице. Пишет НОВЫЙ файл, исходник не трогает."""
     office, _ = _modules()
+    _require_free_target(target)
     return _run(
         "recalculate", office.recalculate, str(source), str(target), timeout=timeout
     )
@@ -176,6 +195,7 @@ def convert(
 ) -> str:
     """Переводит документ в формат по расширению нового файла (docx/xlsx → pdf)."""
     office, _ = _modules()
+    _require_free_target(target)
     kwargs = {"sheet": sheet} if sheet else {}
     return _run("convert", office.convert, str(source), str(target), timeout=timeout, **kwargs)
 
@@ -185,6 +205,7 @@ def render_images(
 ) -> str:
     """Рисует страницы документа картинками (PNG) — чтобы показать, как он выглядит."""
     office, _ = _modules()
+    _require_free_target(output_dir, what="каталог")
     return _run(
         "render", office.render_images, str(source), str(output_dir),
         dpi=dpi, timeout=timeout, output_dir=str(output_dir),

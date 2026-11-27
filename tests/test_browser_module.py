@@ -927,8 +927,10 @@ class EdgeDiscoveryTests(unittest.TestCase):
 
     def test_free_port_is_bindable(self):
         port = browser._free_port()
+        self.assertGreater(port, 0, "свободный порт должен быть настоящим номером")
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", port))
+            self.assertEqual(sock.getsockname()[1], port, "порт не привязался")
 
 
 if __name__ == "__main__":

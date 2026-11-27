@@ -5,6 +5,11 @@
 history.json
 settings.json
 .welcomed
+# Данные Кары живут в %LOCALAPPDATA%\Kara, но если кто-то запустит её или тесты
+# с KARA_DATA_DIR внутри проекта, эти файлы не должны попасть в репозиторий:
+# key.bin — зашифрованный DPAPI ключ, bridge.token — токен доступа к мосту.
+key.bin
+bridge.token
 core/_kara_probe.png
 # Документ с ключом API в открытом виде: держим вне проекта.
 API.docx

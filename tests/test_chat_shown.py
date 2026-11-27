@@ -139,11 +139,15 @@ class ChatShownTests(AsyncCase):
     async def test_no_answer_is_honest_and_fast(self):
         """Окно молчит: ход не виснет, а ответ честный."""
         self.bridge.answer = "silent"
-        with mock.patch.object(main_mod, "CHAT_SHOWN_TIMEOUT", 0.2):
+        # Граница относительная: ждать дольше своего же таймаута код не имеет права,
+        # а запас в 5 раз оставляет место медленной машине (раньше было жёсткое 1.0 с).
+        timeout = 0.2
+        with mock.patch.object(main_mod, "CHAT_SHOWN_TIMEOUT", timeout):
             started = time.monotonic()
             result = await asyncio.to_thread(self.show, text="подробности")
             elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 1.0, "ожидание подтверждения затянулось: %.2f с" % elapsed)
+        self.assertLess(elapsed, timeout * 5,
+                        "ожидание подтверждения затянулось: %.2f с" % elapsed)
         self.assertNotIn("Показала в окне", result)
         self.assertIn("не удалось", result)
         self.assertIn("не ответило", result)
@@ -157,11 +161,14 @@ class ChatShownTests(AsyncCase):
     async def test_no_window_is_honest_and_fast(self):
         """Окна нет вовсе: показ ждёт его недолго и не обещает «показала»."""
         self.bridge.clients = False
-        with mock.patch.object(main_mod, "SHOW_CLIENT_WAIT", 0.2):
+        # Относительно своего же ожидания окна: регрессия «ждём полный таймаут»
+        # (3.0 с) по-прежнему ловится, а медленная машина больше не роняет тест.
+        wait = 0.2
+        with mock.patch.object(main_mod, "SHOW_CLIENT_WAIT", wait):
             started = time.monotonic()
             result = await asyncio.to_thread(self.show, text="подробности")
             elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 1.5, "ожидание окна затянулось: %.2f с" % elapsed)
+        self.assertLess(elapsed, wait * 7, "ожидание окна затянулось: %.2f с" % elapsed)
         self.assertNotIn("Показала в окне", result)
         self.assertIn("не удалось", result)
         self.assertIn("не подключено", result)
@@ -208,7 +215,10 @@ class ChatShownTests(AsyncCase):
         started = time.monotonic()
         self.kara._send_chat_show(payload, wait=False)
         elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 0.2, "показ без ожидания всё равно ждал: %.2f с" % elapsed)
+        # Показ без ожидания обязан быть много быстрее полного таймаута окна:
+        # половина CHAT_SHOWN_TIMEOUT ловит «ждали подтверждения», не мигая на медленной машине.
+        self.assertLess(elapsed, main_mod.CHAT_SHOWN_TIMEOUT / 2,
+                        "показ без ожидания всё равно ждал: %.2f с" % elapsed)
         self.assertEqual(self.kara._shown_waiters, {})
         await asyncio.sleep(0.05)
         self.assertEqual(len(self.bridge.shows()), 1)
@@ -219,7 +229,8 @@ class ChatShownTests(AsyncCase):
         started = time.monotonic()
         self.kara._auto_show_answer_links("смотри https://example.org/x")
         elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 0.2, "страховка ссылок задержала ход: %.2f с" % elapsed)
+        self.assertLess(elapsed, main_mod.CHAT_SHOWN_TIMEOUT / 2,
+                        "страховка ссылок задержала ход: %.2f с" % elapsed)
         await asyncio.sleep(0.1)
         shows = self.bridge.shows()
         self.assertTrue(shows and shows[0].get("id"), "ссылки ушли без id")

@@ -15,6 +15,8 @@ URL_RE = re.compile(r"https?://[^\s<>\"'\]]+")
 # Объявлено до первого использования в fetch_text (иначе NameError).
 TAG_STRICT = re.compile(r"<[^>]+>")
 MAX_CHARS = 9000
+#: Сколько байт страницы читаем (было литералом 600_000 внутри fetch_text).
+MAX_BYTES = 600_000
 # Кодировку часто пишут только в <meta>: заголовок «text/html» без charset, а
 # в теле — <meta charset="windows-1251">. Без этого разбора страница
 # декодировалась как UTF-8 и превращалась в мусор.
@@ -100,6 +102,42 @@ def _ascii_url(url: str) -> str:
     ))
 
 
+def _declared_length(resp) -> int:
+    """Content-Length страницы, если сервер его назвал (иначе 0).
+
+    Нужен, чтобы честно сказать «прочитана только часть страницы»: сам read()
+    ограничен, и по нему не видно, остались ли данные за лимитом.
+    """
+    try:
+        value = resp.headers.get("Content-Length")
+    except Exception:  # noqa: BLE001 — заголовков может не быть вовсе
+        return 0
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def _cut_text(text: str, bytes_cut: bool = False) -> str:
+    """Обрезка до MAX_CHARS с ЧЕСТНОЙ пометкой (пометка входит в лимит).
+
+    Раньше текст молча уходил как text[:MAX_CHARS], и модель считала выжимку
+    полной. В браузерном пути пометка «текст страницы обрезан» есть, и промпт
+    прямо учит модель на неё опираться, — держим то же слово здесь.
+    """
+    if len(text) <= MAX_CHARS and not bytes_cut:
+        return text
+    if len(text) > MAX_CHARS:
+        what = "показано начало (лимит %d символов)" % MAX_CHARS
+        if bytes_cut:
+            what += ", прочитаны первые %d КБ страницы" % (MAX_BYTES // 1024)
+    else:
+        what = "прочитаны первые %d КБ страницы" % (MAX_BYTES // 1024)
+    note = "\n\n[текст страницы обрезан: %s]" % what
+    keep = max(0, MAX_CHARS - len(note))
+    return text[:keep] + note
+
+
 def fetch_text(url: str) -> str:
     url = _ascii_url(url)
     req = urllib.request.Request(
@@ -111,11 +149,13 @@ def fetch_text(url: str) -> str:
             ctx = ssl.create_default_context(cafile=certifi.where())
             with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
-                raw = resp.read(600_000)
+                raw = resp.read(MAX_BYTES)
+                bytes_cut = _declared_length(resp) > len(raw)
         else:
             with urllib.request.urlopen(req, timeout=12) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
-                raw = resp.read(600_000)
+                raw = resp.read(MAX_BYTES)
+                bytes_cut = _declared_length(resp) > len(raw)
     except Exception as e:
         return "Не удалось открыть страницу: %s." % e.__class__.__name__
     charset = ""
@@ -126,12 +166,15 @@ def fetch_text(url: str) -> str:
     if "html" in ctype or "<html" in page.lower() or "<body" in page.lower():
         page = re.sub(r"(?is)<(script|style|noscript|svg)\b[^>]*>.*?</\1>", " ", page)
         page = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>|</h[1-6]>|</tr>", "\n", page)
-        text = html.unescape(re.sub(r"[ \t\r\f\v]+", " ", page))
-        text = re.sub(r"\n\s*\n+", "\n", re.sub(r"\n ", "\n", TAG_STRICT.sub(" ", text)))
+        # Сначала СНИМАЕМ теги и только потом раскрываем сущности: иначе
+        # «&lt;div&gt;» становился настоящим тегом и вырезался вместе с ним —
+        # пример кода со страницы исчезал из текста (находка 27.11.2026).
+        text = html.unescape(re.sub(r"[ \t\r\f\v]+", " ", TAG_STRICT.sub(" ", page)))
+        text = re.sub(r"\n\s*\n+", "\n", re.sub(r"\n ", "\n", text))
         text = "\n".join(line.strip() for line in text.splitlines())
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
     else:
         text = page.strip()
     if not text:
         return "Страница пустая или не содержит текста."
-    return text[:MAX_CHARS]
+    return _cut_text(text, bytes_cut)

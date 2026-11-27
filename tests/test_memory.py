@@ -583,5 +583,89 @@ class RememberToolTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(memory.facts(), ["первый факт"])
 
 
+class MemoryDurabilityTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Запись памяти: fsync до replace, копия атомарна и в двух поколениях.
+
+    Находки аудита 27.11.2026: (1) memory.md.tmp заменялся без fsync — после
+    сбоя питания поверх памяти мог встать пустой/обрезанный файл; (2) копия
+    писалась через write_bytes и хранилась в одном поколении — обрезанный .bak
+    выглядел рабочим, а прежнюю копию уже затирало.
+    """
+
+    def memory_path(self):
+        return memory.file_path()
+
+    def write_memory(self, text: str):
+        self.memory_path().write_text(text, encoding="utf-8", newline="\n")
+
+    def read_memory(self) -> str:
+        return self.memory_path().read_text(encoding="utf-8")
+
+    def test_fsync_is_called_before_replace(self):
+        memory.add("Первый факт")
+        with mock.patch.object(os, "fsync") as fsync_mock:
+            memory.add("Второй факт")
+        self.assertTrue(fsync_mock.called, "fsync не вызывается перед os.replace")
+
+    def test_failed_replace_keeps_previous_memory_intact(self):
+        memory.add("Первый факт")
+        before = self.memory_path().read_bytes()
+        with mock.patch.object(os, "replace", side_effect=OSError("диск отвалился")):
+            with self.assertRaises(memory.MemoryError):
+                memory.add("Второй факт")
+        self.assertNotEqual(before, b"", "память была пустой ещё до сбоя")
+        self.assertEqual(self.memory_path().read_bytes(), before, "память испорчена")
+        self.assertEqual(memory.facts(), ["Первый факт"])
+
+    def test_failed_fsync_keeps_previous_memory_intact(self):
+        memory.add("Первый факт")
+        before = self.memory_path().read_bytes()
+        with mock.patch.object(os, "fsync", side_effect=OSError("сбой записи")):
+            with self.assertRaises(memory.MemoryError):
+                memory.add("Второй факт")
+        self.assertEqual(self.memory_path().read_bytes(), before)
+        self.assertEqual(memory.facts(), ["Первый факт"])
+
+    def test_backup_keeps_two_generations(self):
+        self.write_memory("# Память\n\n- ВЕРСИЯ 1\n")
+        first = memory.backup()
+        self.assertTrue(first.endswith("memory.md.bak"), first)
+        self.assertIn("ВЕРСИЯ 1", Path(first).read_text(encoding="utf-8"))
+
+        self.write_memory("# Память\n\n- ВЕРСИЯ 2\n")
+        memory.backup()
+        older = Path(first + ".1")
+        self.assertTrue(older.exists(), "предыдущее поколение копии не сохранено")
+        self.assertIn("ВЕРСИЯ 1", older.read_text(encoding="utf-8"))
+        self.assertIn("ВЕРСИЯ 2", Path(first).read_text(encoding="utf-8"))
+
+        self.write_memory("# Память\n\n- ВЕРСИЯ 3\n")
+        memory.backup()
+        self.assertIn("ВЕРСИЯ 3", Path(first).read_text(encoding="utf-8"))
+        self.assertIn("ВЕРСИЯ 2", older.read_text(encoding="utf-8"))
+        self.assertNotIn("ВЕРСИЯ 1", older.read_text(encoding="utf-8"),
+                         "должны храниться только два поколения")
+
+    def test_backup_failure_leaves_previous_copy_whole(self):
+        self.write_memory("# Память\n\n- ВЕРСИЯ 1\n")
+        good = memory.backup()
+        self.write_memory("# Память\n\n- ВЕРСИЯ 2\n")
+        with mock.patch.object(os, "replace", side_effect=OSError("диск отвалился")):
+            self.assertEqual(memory.backup(), "", "сбой должен вернуть пусто")
+        text = Path(good).read_text(encoding="utf-8")
+        self.assertIn("ВЕРСИЯ 1", text, "прежняя копия испорчена")
+        self.assertNotIn("ВЕРСИЯ 2", text)
+
+    def test_backup_leaves_no_temp_files(self):
+        self.write_memory("# Память\n\n- Факт\n")
+        memory.backup()
+        leftovers = [p.name for p in self.data.glob("*.tmp")]
+        self.assertEqual(leftovers, [], "временный файл копии остался")
+
+    def test_backup_of_empty_memory_returns_empty(self):
+        self.assertFalse(self.memory_path().exists())
+        self.assertEqual(memory.backup(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

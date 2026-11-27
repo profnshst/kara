@@ -14,11 +14,31 @@ ValuePattern) и прокрутка (ScrollPattern). Так Кара работ�
 владельца, где CDP недоступен (Edge 136+ блокирует отладку на основном профиле).
 """
 
+import queue
+import threading
+import time
 import types
 
 from . import log
 
 _log = log.get("kara.uia")
+
+#: Сколько ждём один COM-вызов UI Automation.
+#: Вызовы UIA уходят в чужое приложение и, если оно зависло, могут не вернуться
+#: никогда — тогда ядро висело в инструменте окна и даже двойной Esc не читался
+#: (отмена проверяется между вызовами). Поэтому каждый COM-вызов идёт в
+#: отдельный поток-владелец, а вызывающий ждёт не дольше этого времени.
+UIA_CALL_TIMEOUT_S = 2.5
+#: Текст отказа, когда окно не ответило: модели нужен понятный выход, а не тишина.
+UIA_CALL_TIMEOUT_TEXT = (
+    "окно не отвечает: UI Automation не ответил за %.1f с. "
+    "Проверь его снимком look_screen или попроси владельца вернуть окно в чувство"
+)
+#: Текст отказа, когда окно отвечает, но обход не уложился в бюджет времени.
+UIA_SLOW_TEXT = (
+    "окно отвечает слишком медленно: обход не уложился в %.0f с. "
+    "Уменьши глубину (depth) или проверь окно снимком look_screen"
+)
 
 #: Глубина обхода дерева по умолчанию и потолок (больше — дольше и шумнее).
 UIA_WALK_DEPTH_DEFAULT = 3
@@ -30,7 +50,8 @@ UIA_WALK_BUDGET_S = 10.0
 #: Сколько элементов просматриваем за один проход поиска текста.
 UIA_SCAN_MAX_ITEMS = 250
 #: Ожидание текста в окне: шаг опроса, значение по умолчанию и потолок.
-UIA_WAIT_POLL_S = 0.5
+#: Шаг 1.5 с: каждый проход — это обход элементов COM, чаще незачем.
+UIA_WAIT_POLL_S = 1.5
 UIA_WAIT_DEFAULT_S = 10.0
 UIA_WAIT_MAX_S = 30.0
 #: Пауза после подъёма окна: система успевает переставить передний план.
@@ -58,6 +79,81 @@ class UiaError(RuntimeError):
     """UIA-действие не прошло (нет Windows, библиотеки, окно не отвечает)."""
 
 
+class _CallWorker:
+    """Один поток для COM-вызовов UIA с ожиданием по времени.
+
+    Зачем отдельный поток: прервать COM-вызов к зависшему чужому окну нельзя —
+    ни `join`, ни таймаутом. Зато можно не ждать его самому: вызывающий получает
+    отказ через UIA_CALL_TIMEOUT_S и остаётся живым (и видит «стоп»), а висящий
+    вызов остаётся в потоке-демоне и умрёт вместе с процессом.
+
+    После таймаута поток считается испорченным: следующий вызов поднимает новый
+    (старый может так и не вернуться), иначе одно зависшее окно отключило бы
+    чтение интерфейсов до перезапуска Кары.
+    """
+
+    def __init__(self):
+        self._jobs: "queue.Queue" = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread = None
+        self._poisoned = False
+
+    def call(self, func, args, timeout: float):
+        with self._lock:
+            if self._poisoned or self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._loop, name="kara-uia", daemon=True
+                )
+                self._poisoned = False
+                self._thread.start()
+        box: dict = {}
+        done = threading.Event()
+        self._jobs.put((func, args, box, done))
+        if not done.wait(timeout):
+            with self._lock:
+                self._poisoned = True
+            raise UiaError(UIA_CALL_TIMEOUT_TEXT % timeout)
+        error = box.get("error")
+        if error is not None:
+            raise error
+        return box.get("value")
+
+    def _loop(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            func, args, box, done = job
+            try:
+                box["value"] = func(*args)
+            except BaseException as e:  # noqa: BLE001 — исключение несём вызывающему
+                box["error"] = e
+            finally:
+                done.set()
+
+
+_worker_lock = threading.Lock()
+_worker = _CallWorker()
+
+
+def _uia_worker() -> _CallWorker:
+    global _worker
+    with _worker_lock:
+        if _worker._poisoned:  # noqa: SLF001 — внутренний признак своего же класса
+            _worker = _CallWorker()
+        return _worker
+
+
+def run_with_timeout(func, *args, timeout: float = None):
+    """Выполняет COM-вызов UIA и не ждёт дольше timeout (по умолчанию 2.5 с).
+
+    Любая ошибка внутри вызова (в том числе UiaError) возвращается вызывающему
+    как есть; превышение времени — UiaError с понятным текстом.
+    """
+    limit = UIA_CALL_TIMEOUT_S if timeout is None else float(timeout)
+    return _uia_worker().call(func, args, limit)
+
+
 class Driver:
     """Настоящий драйвер поверх библиотеки uiautomation.
 
@@ -76,6 +172,9 @@ class Driver:
 
     def active_window(self):
         """Корневой контрол окна, которое сейчас на переднем плане."""
+        return run_with_timeout(self._active_window)
+
+    def _active_window(self):
         control = self._auto.GetFocusedControl()
         if control is None:
             raise UiaError("не вижу активного окна")
@@ -86,6 +185,9 @@ class Driver:
 
     def top_windows(self) -> list:
         """Видимые окна верхнего уровня: [(заголовок, контрол)]."""
+        return run_with_timeout(self._top_windows)
+
+    def _top_windows(self) -> list:
         result = []
         try:
             desktop = self._auto.GetRootControl()
@@ -107,13 +209,23 @@ class Driver:
 
     def children(self, control) -> list:
         """Дети элемента; нечитаемый узел — пустой список, обход не падает."""
+        return run_with_timeout(self._children, control)
+
+    def _children(self, control) -> list:
         try:
             return list(control.GetChildren())
         except Exception:
             return []
 
     def props(self, control) -> dict:
-        """Тип, название, автоматический id и рамка элемента; нечитаемое — пусто."""
+        """Тип, название, автоматический id, рамка и видимость элемента.
+
+        ``offscreen`` нужен вызывающему: по нему решается, можно ли вообще
+        жать по координатам (элемент в свёрнутом окне — это клик «в никуда»).
+        """
+        return run_with_timeout(self._props, control)
+
+    def _props(self, control) -> dict:
         try:
             name = str(control.Name or "")
         except Exception:
@@ -132,20 +244,27 @@ class Driver:
             rect = (int(raw.left), int(raw.top), int(raw.right), int(raw.bottom))
         except Exception:
             rect = None
+        try:
+            offscreen = bool(control.IsOffscreen)
+        except Exception:
+            offscreen = False
         return {
             "type": ctype,
             "name": name,
             "rect": rect,
             "automation_id": automation_id,
+            "offscreen": offscreen,
         }
 
     # --- действия (task-88) -------------------------------------------------
 
-    def pattern(self, control, name: str):
+    def _pattern_raw(self, control, name: str):
         """Объект паттерна UIA или None, если он недоступен.
 
         Идём через GetPattern(PatternId.*): типовые геттеры вроде GetInvokePattern
         есть только у отдельных классов контролов, а GetPattern работает у любого.
+        Вызывается ТОЛЬКО из потока UIA (внутри run_with_timeout): COM-объект
+        паттерна нельзя использовать в другом потоке.
         """
         pid_name = PATTERN_IDS.get(name)
         if not pid_name:
@@ -159,11 +278,14 @@ class Driver:
             return None
 
     def invoke(self, control) -> str:
-        """Нажимает элемент паттерном UIA — мышь НЕ двигается.
+        """Нажимает элемент паттерном UIA — мышь НЕ двигается."""
+        return run_with_timeout(self._invoke, control)
 
-        Порядок: Invoke → Toggle → SelectionItem → LegacyIAccessible.DoDefaultAction
-        (последний выручает старые и «самодельные» контролы). Пустая строка — ни один
-        паттерн не сработал: вызывающий решает, жать курсором или честно сказать.
+    def _invoke(self, control) -> str:
+        """Порядок: Invoke → Toggle → SelectionItem → LegacyIAccessible.
+
+        Пустая строка — ни один паттерн не сработал: вызывающий решает, жать
+        курсором или честно сказать.
         """
         for label, method in (
             ("Invoke", "Invoke"),
@@ -171,7 +293,7 @@ class Driver:
             ("SelectionItem", "Select"),
             ("Legacy", "DoDefaultAction"),
         ):
-            pattern = self.pattern(control, label)
+            pattern = self._pattern_raw(control, label)
             if pattern is None:
                 continue
             action = getattr(pattern, method, None)
@@ -189,7 +311,10 @@ class Driver:
 
     def text(self, control) -> str:
         """Текст элемента: TextPattern → ValuePattern → LegacyIAccessible → Name."""
-        pattern = self.pattern(control, "Text")
+        return run_with_timeout(self._text, control)
+
+    def _text(self, control) -> str:
+        pattern = self._pattern_raw(control, "Text")
         if pattern is not None:
             try:
                 text = pattern.DocumentRange.GetText(-1)
@@ -198,7 +323,7 @@ class Driver:
             except Exception as e:
                 _log.debug("TextPattern не отдал текст: %s", e.__class__.__name__)
         for label in ("Value", "Legacy"):
-            pattern = self.pattern(control, label)
+            pattern = self._pattern_raw(control, label)
             if pattern is None:
                 continue
             try:
@@ -214,7 +339,10 @@ class Driver:
 
     def scroll(self, control, vertical: int = 0, horizontal: int = 0) -> bool:
         """Прокрутка через ScrollPattern; False — паттерна нет или он не ответил."""
-        pattern = self.pattern(control, "Scroll")
+        return run_with_timeout(self._scroll, control, vertical, horizontal)
+
+    def _scroll(self, control, vertical: int = 0, horizontal: int = 0) -> bool:
+        pattern = self._pattern_raw(control, "Scroll")
         if pattern is None:
             return False
         amounts = getattr(self._auto, "ScrollAmount", None)
@@ -231,6 +359,9 @@ class Driver:
 
     def focus(self, control) -> bool:
         """Поднимает окно и отдаёт ему фокус; True — если система приняла."""
+        return run_with_timeout(self._focus, control)
+
+    def _focus(self, control) -> bool:
         try:
             control.SetActive()
             control.SetFocus()
@@ -241,6 +372,9 @@ class Driver:
 
     def foreground_title(self) -> str:
         """Заголовок окна на переднем плане; пусто, если не прочиталось."""
+        return run_with_timeout(self._foreground_title)
+
+    def _foreground_title(self) -> str:
         try:
             control = self._auto.GetFocusedControl()
             root = control.GetTopLevelControl() if control is not None else None
@@ -259,7 +393,7 @@ class FakeNode:
 
     def __init__(self, type_="Button", name="", rect=(0, 0, 100, 30), children=None,
                  automation_id="", text="", invoke_via="Invoke", no_scroll=False,
-                 invoke_fails=False):
+                 invoke_fails=False, offscreen=False):
         self.type = type_
         self.name = name
         self.rect = tuple(rect)
@@ -269,18 +403,25 @@ class FakeNode:
         self.invoke_via = invoke_via
         self.no_scroll = no_scroll
         self.invoke_fails = invoke_fails
+        self.offscreen = offscreen
 
 
 class FakeDriver:
-    """Двойник для тестов: дерево задаёт тест, окна системы не трогаются."""
+    """Двойник для тестов: дерево задаёт тест, окна системы не трогаются.
+
+    ``props_delay`` / ``children_delay`` — «медленное окно»: вызов висит столько
+    секунд. Нужно, чтобы проверять бюджет обхода и таймауты без настоящих окон.
+    """
 
     def __init__(self, windows=None, active=None, foreground="", raise_focus=False,
-                 focus_changes_foreground=True):
+                 focus_changes_foreground=True, props_delay=0.0, children_delay=0.0):
         self.windows = list(windows or [])
         self.active = active
         self.foreground = foreground
         self.raise_focus = raise_focus
         self.focus_changes_foreground = focus_changes_foreground
+        self.props_delay = props_delay
+        self.children_delay = children_delay
         self.focused = []
         self.calls = []
         self.invoked = []
@@ -299,14 +440,21 @@ class FakeDriver:
         return list(self.windows)
 
     def children(self, control) -> list:
+        self.calls.append(("children", getattr(control, "name", "")))
+        if self.children_delay:
+            time.sleep(self.children_delay)
         return list(getattr(control, "children", []))
 
     def props(self, control) -> dict:
+        self.calls.append(("props", getattr(control, "name", "")))
+        if self.props_delay:
+            time.sleep(self.props_delay)
         return {
             "type": getattr(control, "type", ""),
             "name": getattr(control, "name", ""),
             "rect": getattr(control, "rect", None),
             "automation_id": getattr(control, "automation_id", ""),
+            "offscreen": getattr(control, "offscreen", False),
         }
 
     def pattern(self, control, name: str):

@@ -35,6 +35,14 @@ MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
 SM_CXSCREEN = 0
 SM_CYSCREEN = 1
+#: Границы ВИРТУАЛЬНОГО рабочего стола (все мониторы вместе).
+#: Раньше брались SM_CXSCREEN/SM_CYSCREEN (только первый экран), и координаты
+#: на втором мониторе зажимались в первый — на нескольких экранах Каре было
+#: не попасть ни на один из них, кроме основного.
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 
 class CursorError(RuntimeError):
@@ -77,10 +85,23 @@ class Driver:
         self.user32 = ctypes.windll.user32
 
     def screen_size(self) -> tuple:
+        """Размер виртуального рабочего стола (все мониторы), а не первого."""
         return (
-            int(self.user32.GetSystemMetrics(SM_CXSCREEN)),
-            int(self.user32.GetSystemMetrics(SM_CYSCREEN)),
+            int(self.user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+            int(self.user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)),
         )
+
+    def screen_rect(self) -> tuple:
+        """Границы виртуального рабочего стола: (left, top, right, bottom).
+
+        Нужны, чтобы правильно зажимать координаты: у монитора слева или сверху
+        от основного начало координат отрицательное, и «0..ширина» его отрезает.
+        """
+        left = int(self.user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        top = int(self.user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        width = int(self.user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        height = int(self.user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        return left, top, left + width, top + height
 
     def position(self) -> tuple:
         pt = ctypes.wintypes.POINT()
@@ -121,13 +142,19 @@ class Driver:
 class FakeDriver:
     """Двойник для тестов: запоминает действия, мышь системы не трогает."""
 
-    def __init__(self, screen=(1920, 1080), pos=(0, 0)):
+    def __init__(self, screen=(1920, 1080), pos=(0, 0), origin=(0, 0)):
         self.screen = screen
+        self.origin = tuple(origin)
         self.pos = pos
         self.calls = []
 
     def screen_size(self) -> tuple:
         return tuple(self.screen)
+
+    def screen_rect(self) -> tuple:
+        """Границы экрана: начало координат + размер (как у виртуального стола)."""
+        left, top = int(self.origin[0]), int(self.origin[1])
+        return left, top, left + int(self.screen[0]), top + int(self.screen[1])
 
     def position(self) -> tuple:
         return tuple(self.pos)

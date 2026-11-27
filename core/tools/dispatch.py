@@ -31,6 +31,12 @@ from .registry import MODE_ORDER, REGISTRY, ToolError, ToolSpec
 
 _log = log.get("kara.tools")
 
+#: Виды действий, для которых просьба человека считается согласием, поэтому
+#: кнопок в окне нет (та же пара, что в ядре: ``Kara.CONSENT_KINDS``). Нужны,
+#: чтобы журнал называл источник подтверждения честно, а не «пользователь»
+#: всегда. Совпадение с ядром проверяет tests/test_journal_confirm.py.
+_CONSENT_KINDS = frozenset({"file_write", "form_submit"})
+
 
 class ToolRefused(ToolError):
     """Отказ диспетчера: режим, лимит, подтверждение, аварийный стоп."""
@@ -395,7 +401,6 @@ class Dispatcher:
     def _confirm(self, spec: ToolSpec, args: dict) -> str:
         if not self._destructive(spec, args):
             return ""
-        who = "пользователь"
         text = _confirm_text(spec, args, self.ctx.extra.get("outside_paths") or [])
         # Запись файла по просьбе самого пользователя подтверждения не требует
         # (владелец: «не спрашивать, если я сам попросил») — тем же правилом
@@ -406,10 +411,25 @@ class Dispatcher:
         else:
             kind = "destructive"
         if not self.ctx.confirm(text, kind):
+            # Отказ тоже видно в журнале: иначе запись выглядит как «ничего не было».
+            self.ctx.confirmed_by = "отказ"
             raise ToolRefused("Пользователь не подтвердил действие — ничего не сделала.")
         # Кто подтвердил — в журнал: без этого записи не отличать друг от друга.
-        self.ctx.confirmed_by = who
-        return who
+        self.ctx.confirmed_by = self._confirmed_by(kind)
+        return self.ctx.confirmed_by
+
+    def _confirmed_by(self, kind: str) -> str:
+        """Фактический источник подтверждения — его и пишем в журнал.
+
+        ``confirm`` возвращает только «да/нет», поэтому источник выводим из правил
+        ядра: для ``file_write`` при ``user_asked`` кнопок не было — согласием была
+        сама просьба человека (``Kara.CONSENT_KINDS``, см. ``_CONSENT_KINDS``).
+        Без этого в журнале стояло «подтвердил: пользователь» даже там, где никто
+        ничего не подтверждал.
+        """
+        if kind in _CONSENT_KINDS and getattr(self.ctx, "user_asked", False):
+            return "по просьбе самого человека без диалога"
+        return "подтвердил человек в окне"
 
     # --- исполнение ----------------------------------------------------------
 
@@ -421,6 +441,12 @@ class Dispatcher:
         # отвечает на вопрос «нас остановили» — иначе аварийный стоп не убивал бы
         # уже запущенную команду (проверено тестом).
         ctx = self.ctx
+        # Флаг «прервать» — на ЭТОТ вызов. Иначе один таймаут блокировал бы
+        # остаток хода: следующая команда отвечала бы «Остановлено пользователем»
+        # (находка аудита 27.11.2026). Истёкший обработчик свой сигнал уже
+        # получил, а его процесс убит — новый вызов должен начинать с чистого
+        # флага.
+        ctx.extra.pop("cancel", None)
         previous = (ctx.register_process, ctx.unregister_process, ctx.cancelled)
         ctx.register_process = self._track_process
         ctx.unregister_process = self._untrack_process
@@ -446,13 +472,18 @@ class Dispatcher:
             self._spent += seconds
             self._turn_spent += seconds
         if thread.is_alive():
-            # Инструмент не уложился: просим его прерваться и отвечаем отказом.
+            # Инструмент не уложился: просим его прерваться (обработчик видит
+            # флаг и/или свой убитый процесс) и отвечаем ЧЕСТНО: остановить
+            # насовсем мы его не можем — он ещё жив, поэтому «не успела», а не
+            # «остановила». Флаг снимется сам при следующем вызове (и в
+            # start_turn), чтобы ход продолжал работать.
             ctx.extra["cancel"] = True
             proc = self._proc
             if proc is not None:
                 _kill_tree(proc)
             raise ToolRefused(
-                "«%s» не успел за %.0f с и был остановлен." % (spec.name, timeout)
+                "«%s» не успела за %.0f с: прервала её, но часть работы могла "
+                "доделаться в фоне — проверь результат." % (spec.name, timeout)
             )
         if "error" in box:
             raise ToolError(box["error"])

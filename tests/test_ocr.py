@@ -47,7 +47,9 @@ class FakeRun:
 class ScriptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_script_is_pure_ascii(self):
         """Кириллица внутри .ps1 ломается на cp1251 — её там быть не должно."""
-        ocr.OCR_SCRIPT.encode("ascii")
+        self.assertTrue(ocr.OCR_SCRIPT.isascii(),
+                        "в OCR-скрипте появилась не-ASCII кириллица")
+        ocr.OCR_SCRIPT.encode("ascii")  # и кодируется без исключения
 
     def test_powershell_path_is_under_system32(self):
         path = ocr.powershell().lower()

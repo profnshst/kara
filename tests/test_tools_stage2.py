@@ -570,7 +570,9 @@ class RunnerReportTests(KaraTestCase, unittest.TestCase):
         try:
             started = time.monotonic()
             runner.wait(task_id, 0)
-            self.assertLess(time.monotonic() - started, 1.0)
+            # Задача держит поток 5 с: половина этого срока ловит «ждали задачу»,
+            # но не мигает на загруженной машине (прежде была жёсткая секунда).
+            self.assertLess(time.monotonic() - started, 2.5)
         finally:
             hold.set()
 

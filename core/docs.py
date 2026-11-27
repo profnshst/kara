@@ -445,8 +445,12 @@ def pdf_scan_text(
                            index + 1, p.name, _short(e))
                 continue
             target = paths.temp_file(prefix="kara_scan_", suffix=".png")
-            image.save(target, "PNG")
+            # Путь попадает в список очистки СРАЗУ: temp_file уже создал файл, и
+            # если save не удастся (диск, права, память), пустой файл всё равно
+            # уберётся в finally. Раньше append шёл после save — при исключении
+            # файл оставался навсегда (уборка имя kara_scan_*.png не знала).
             shots.append(target)
+            image.save(target, "PNG")
         texts = ocr.recognize_many(shots)
     finally:
         try:

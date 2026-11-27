@@ -113,5 +113,55 @@ class ApiKeyTests(KaraTestCase, unittest.TestCase):
         self.assertFalse((self.tmp / ".env.tmp").exists())
 
 
+class KeyHintTests(KaraTestCase, unittest.TestCase):
+    """Разные сообщения для «ключа нет» и «файл ключа повреждён» (task-131)."""
+
+    def setUp(self):
+        super().setUp()
+        self.env_file = self.tmp / "no-key.env"
+        self.env_file.write_text("# ключа нет\n", encoding="utf-8")
+        patch = mock.patch.object(apikey, "ENV_PATH", self.env_file)
+        patch.start()
+        self.addCleanup(patch.stop)
+        clean_env = {k: v for k, v in os.environ.items() if k != apikey.KEY_NAME}
+        env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def test_missing_key_hint(self):
+        self.assertEqual(apikey.read_key(), "")
+        self.assertEqual(apikey.key_hint(), apikey.NO_KEY_HINT)
+        self.assertEqual(apikey.dialog_prompt(), apikey.PROMPT_MISSING)
+
+    def test_broken_key_hint_differs_from_missing(self):
+        secret.key_path().write_bytes(b"not-a-dpapi-blob")
+        self.assertEqual(apikey.read_key(), "")
+        self.assertEqual(apikey.key_hint(), apikey.BROKEN_KEY_HINT)
+        self.assertNotEqual(apikey.key_hint(), apikey.NO_KEY_HINT)
+        self.assertEqual(apikey.dialog_prompt(), apikey.PROMPT_BROKEN)
+
+    def test_key_present_means_no_hint(self):
+        secret.store_key(DPAPI_KEY)
+        self.assertEqual(apikey.read_key(), DPAPI_KEY)
+        self.assertEqual(apikey.key_hint(), "")
+        self.assertEqual(apikey.dialog_prompt(), apikey.DIALOG_PROMPT)
+
+    def test_cancelled_dialog_warns_about_broken_file(self):
+        secret.key_path().write_bytes(b"broken")
+        with mock.patch.object(apikey, "_dialog", return_value=""), mock.patch.object(
+            apikey, "_alert"
+        ) as alert:
+            apikey.prompt_and_apply(mock.Mock(), None)
+        alert.assert_called_once()
+        self.assertIn("повреждён", alert.call_args[0][0])
+
+    def test_cancelled_dialog_is_silent_when_key_was_never_set(self):
+        with mock.patch.object(apikey, "_dialog", return_value=""), mock.patch.object(
+            apikey, "_alert"
+        ) as alert:
+            apikey.prompt_and_apply(mock.Mock(), None)
+        alert.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

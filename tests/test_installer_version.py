@@ -100,8 +100,8 @@ class InstallerVersionTests(unittest.TestCase):
 
 class StopHelperTests(unittest.TestCase):
     def test_only_install_dir_is_killed(self):
-        self.assertIn("$exe.StartsWith($root)", STOP)
-        self.assertIn("($root + '\\scripts\\')", STOP)
+        self.assertIn("$exe.StartsWith($needle)", STOP)
+        self.assertIn("$needle + '\\scripts\\'", STOP)
         self.assertIn("-InstallDir", STOP)
 
     def test_self_and_ancestors_protected(self):
@@ -109,7 +109,7 @@ class StopHelperTests(unittest.TestCase):
         self.assertIn("$guard.ContainsKey", STOP)
 
     def test_empty_or_missing_dir_is_noop(self):
-        self.assertIn("IsNullOrWhiteSpace($InstallDir)", STOP)
+        self.assertIn("IsNullOrWhiteSpace($root)", STOP)
         self.assertIn("Test-Path -LiteralPath $root", STOP)
 
     def test_trailing_backslash_and_quote_normalized(self):
@@ -125,9 +125,49 @@ class StopHelperTests(unittest.TestCase):
         self.assertIn("exit 1", STOP)
         self.assertIn("exit 0", STOP)
 
-    def test_no_user_data_paths(self):
-        self.assertNotIn("$env:LOCALAPPDATA", STOP)
+    def test_does_not_touch_owner_data(self):
+        """Данные владельца помощник не читает и не удаляет.
+
+        Он трогает ровно две вещи: процессы из папки установки и службу
+        локального голоса (её каталог и метку voice.state рядом с данными).
+        Ни память, ни история, ни настройки, ни ключ, ни профили голоса здесь не
+        упоминаются: иначе обновление могло бы унести данные владельца.
+        """
+        for name in ("memory.md", "history.json", "settings.json", "remembrance", "soul.md"):
+            self.assertNotIn(name, STOP)
         self.assertNotIn("key.bin", STOP.lower())
+        self.assertNotIn("Remove-Item -Recurse", STOP)
+        self.assertIn("voice.state", STOP)
+
+    def test_voice_service_is_restarted_after_update(self):
+        """Служба локального голоса гасится перед копированием и поднимается после.
+
+        Без этого обновление заменяло файлы на диске, а работающий процесс жил
+        СТАРЫМ кодом до выхода из системы, и файлы могли быть заняты.
+        """
+        self.assertIn("Stop-All $voiceRoot $true", STOP)
+        self.assertIn("Set-Content -LiteralPath $voiceState", STOP)
+        self.assertIn("RestartVoiceService", ISS)
+        self.assertIn("voice.state", ISS)
+
+
+class StagePayloadTests(unittest.TestCase):
+    def test_avatar_model_is_not_copied_as_files(self):
+        """Модель аватара едет только внутри PCK, а не отдельными файлами.
+
+        Раньше в {app} копировались все assets (90 МБ) — двойной груз: модель уже
+        упакована в preview\Kara.exe. Ядру из assets нужна одна иконка трея.
+        """
+        self.assertIn("'assets\\icon'", BUILD)
+        self.assertNotIn("Copy-Item (Join-Path $root 'assets') $stage", BUILD)
+
+    def test_old_installs_lose_the_duplicate_model(self):
+        """У уже установленных копий лишнюю модель надо убрать явно.
+
+        Установщик копирует поверх и лишнее не удаляет ([UninstallDelete] при
+        обновлении не срабатывает), поэтому 90 МБ остались бы на каждой копии.
+        """
+        self.assertIn('Type: filesandordirs; Name: "{app}\\assets\\models"', ISS)
 
 
 class ModelChoiceTests(unittest.TestCase):

@@ -55,6 +55,25 @@ TOKEN_ENV = "KARA_BRIDGE_TOKEN"
 TOKEN_HEADER = "X-Kara-Token"
 
 
+def _drop_client(clients, client, error) -> None:
+    """Убирает мёртвого клиента из набора и говорит об этом в журнале.
+
+    Раньше ошибки отправки пропадали молча (аудит 27.11.2026): окно могло не
+    получить ответ или состояние, а в журнале не было ни строчки. Содержимое
+    сообщения в лог не пишем — только имя клиента и класс ошибки.
+    """
+    endpoint = getattr(client, "remote_address", None) or client.__class__.__name__
+    try:
+        clients.discard(client)
+    except Exception:  # noqa: BLE001 — уборка не важнее работы
+        pass
+    _log.warning(
+        "Клиент моста отключён после ошибки отправки (%s): %s",
+        endpoint,
+        error.__class__.__name__,
+    )
+
+
 def load_token() -> str:
     """Токен моста: из окружения, иначе новый случайный."""
     env = os.environ.get(TOKEN_ENV, "").strip()
@@ -187,14 +206,18 @@ class Bridge:
                 self._current = None
 
     async def send_to(self, client, payload: dict) -> None:
-        """Отправляет сообщение только одному клиенту."""
+        """Отправляет сообщение только одному клиенту.
+
+        Молча терять ошибку нельзя (аудит 27.11.2026): окно могло не получить
+        ответ, а в журнале об этом ни строчки. Пишем и убираем мёртвого клиента.
+        """
         if client is None:
             return
         payload = _clean_outgoing(payload)
         try:
             await client.send(json.dumps(payload, ensure_ascii=False))
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001 — мёртвый клиент не важнее работы
+            _drop_client(self._clients, client, e)
 
     async def reply(self, payload: dict) -> None:
         """Ответ клиенту, чьё сообщение обрабатывается прямо сейчас."""
@@ -212,15 +235,29 @@ class Bridge:
         skip = self._current
         payload = _clean_outgoing(payload)
         data = json.dumps(payload, ensure_ascii=False)
-        await asyncio.gather(
-            *(c.send(data) for c in list(self._clients) if c is not skip),
-            return_exceptions=True,
+        clients = [c for c in list(self._clients) if c is not skip]
+        results = await asyncio.gather(
+            *(c.send(data) for c in clients), return_exceptions=True
         )
+        self._note_failures(clients, results)
 
     async def send(self, payload: dict) -> None:
         if not self._clients:
             return
         data = json.dumps(_clean_outgoing(payload), ensure_ascii=False)
-        await asyncio.gather(
-            *(c.send(data) for c in list(self._clients)), return_exceptions=True
+        clients = list(self._clients)
+        results = await asyncio.gather(
+            *(c.send(data) for c in clients), return_exceptions=True
         )
+        self._note_failures(clients, results)
+
+    def _note_failures(self, clients, results) -> None:
+        """Разбирает итоги рассылки: мёртвых клиентов убираем, о беде пишем.
+
+        ``CancelledError`` не считаем виной клиента: это отменили саму рассылку.
+        """
+        for client, result in zip(clients, results):
+            if isinstance(result, BaseException) and not isinstance(
+                result, asyncio.CancelledError
+            ):
+                _drop_client(self._clients, client, result)

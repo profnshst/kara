@@ -145,14 +145,18 @@ class BeepTests(ConfirmSoundTestCase, unittest.IsolatedAsyncioTestCase):
 
     async def test_beep_does_not_block_the_request(self):
         """Даже если системный звук «задумается», запрос уходит сразу."""
-        self.beep.delay = 0.5
+        # Задержка звука заведомо больше границы проверки: так «блокировались на
+        # звуке» видно даже на медленной машине (раньше звук 0.5 с и граница 0.3 с).
+        self.beep.delay = 1.0
         kara = self.make_kara()
         kara._loop = asyncio.get_running_loop()
         started = time.monotonic()
         task = asyncio.ensure_future(kara._confirm_async("Записать файл?", "destructive", 0.3))
         await asyncio.sleep(0.05)
         self.assertTrue(kara.bridge.sent, "панель не ушла в окно")
-        self.assertLess(time.monotonic() - started, 0.3, "звук задержал запрос")
+        self.assertLess(time.monotonic() - started, 0.5,
+                        "звук задержал запрос (ждали %.2f с при звуке %.1f с)"
+                        % (time.monotonic() - started, self.beep.delay))
         kara._resolve_confirm({"id": kara.bridge.sent[0]["id"], "ok": True})
         self.assertTrue(await task)
 

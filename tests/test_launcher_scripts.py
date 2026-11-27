@@ -41,6 +41,8 @@ STOP_SCRIPTS = (
 
 WINDOWS = os.name == "nt"
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+#: Живые прогоны (запускают настоящие скрипты и процессы) — только по флагу.
+LIVE = bool(os.environ.get("KARA_LIVE"))
 
 
 def has_bom(path: Path) -> bool:
@@ -110,7 +112,8 @@ class StopScriptSourceTests(unittest.TestCase):
                               "процесс, запускающий этот скрипт, не защищён")
 
 
-@unittest.skipUnless(WINDOWS and POWERSHELL, "нужен Windows и PowerShell")
+@unittest.skipUnless(WINDOWS and POWERSHELL and LIVE,
+                     "живой прогон: запускает скрипты и процессы — нужен Windows, PowerShell и KARA_LIVE=1")
 class StopScriptBehaviourTests(KaraTestCase, unittest.TestCase):
     """Честный прогон на фальшивом стенде: сторож действительно гаснет."""
 

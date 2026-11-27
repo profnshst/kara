@@ -471,26 +471,58 @@ class SourcesPruneCadenceTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
 
 class HistoryLimitTests(unittest.TestCase):
-    """История ограничена и по объёму знаков (аудит 27.11.2026)."""
+    """История: файл хранит разговор, в запрос уходит только свежая часть.
+
+    Аудит 27.11.2026 нашёл, что в модель уходили десятки тысяч знаков истории.
+    Первая версия правки резала и сам файл — и за один ход у владельца исчезло
+    150 сохранённых реплик. Контракт исправлен: ``_trim_history`` режет по числу
+    сообщений (как было до аудита), ``_context_history`` — по знакам, только для
+    запроса к модели.
+    """
 
     def make_llm(self):
         llm = llm_mod.Llm.__new__(llm_mod.Llm)
         llm._history = [{"role": "system", "content": "ты Кара"}]
         return llm
 
-    def test_char_limit_keeps_the_newest(self):
-        llm = self.make_llm()
-        for number in range(160):
+    def fill(self, llm, count=160):
+        for number in range(count):
             llm._history.append(
                 {"role": "assistant", "content": ("ответ%03d " % number) + "я" * 990}
             )
+
+    def test_char_limit_applies_to_request_not_file(self):
+        llm = self.make_llm()
+        self.fill(llm)
         llm._trim_history()
+        # Память и файл: по знакам НЕ режем — история владельца не пропадает.
+        self.assertEqual(len(llm._history), 161,
+                         "по числу сообщений история осталась целиком")
         total = sum(len(str(m.get("content") or "")) for m in llm._history)
-        self.assertLessEqual(total, llm_mod.HISTORY_CHAR_LIMIT + 1000,
-                             "история обязана укладываться в потолок знаков")
-        self.assertEqual(llm._history[0]["role"], "system")
-        self.assertIn("ответ159", llm._history[-1]["content"], "свежий ответ обязан остаться")
-        self.assertLess(len(llm._history), 160)
+        self.assertGreater(total, llm_mod.HISTORY_CHAR_LIMIT,
+                           "история длиннее потолка — это норма, режем только запрос")
+        # Запрос к модели: укладывается в потолок, свежий ответ остаётся.
+        context = llm._context_history()
+        ctx_total = sum(len(str(m.get("content") or "")) for m in context)
+        self.assertLessEqual(ctx_total, llm_mod.HISTORY_CHAR_LIMIT + 1000,
+                             "запрос обязан укладываться в потолок знаков")
+        self.assertEqual(context[0]["role"], "system")
+        self.assertIn("ответ159", context[-1]["content"], "свежий ответ обязан остаться")
+        self.assertLess(len(context), 161, "в запрос уходит только свежая часть")
+
+    def test_saved_file_keeps_all_records(self):
+        """Файл истории хранит разговор целиком — урезается только запрос."""
+        from core import paths as paths_mod
+
+        llm = self.make_llm()
+        self.fill(llm)
+        llm._trim_history()
+        llm._save_history()
+        saved = json.loads(paths_mod.resolve("history.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved), 160,
+                         "в файле должны остаться все реплики, а не урезанная часть")
+        self.assertIn("ответ000", saved[0]["content"], "старые реплики тоже на месте")
+        self.assertIn("ответ159", saved[-1]["content"], "свежая реплика на месте")
 
     def test_number_limit_still_holds(self):
         llm = self.make_llm()
@@ -498,6 +530,12 @@ class HistoryLimitTests(unittest.TestCase):
             llm._history.append({"role": "user", "content": "коротко"})
         llm._trim_history()
         self.assertLessEqual(len(llm._history), llm_mod.MAX_HISTORY + 1)
+
+    def test_ask_builds_request_from_context_view(self):
+        """ask() обязан собирать запрос из _context_history, а не из всей истории."""
+        source = Path(llm_mod.__file__).read_text(encoding="utf-8")
+        self.assertIn("self._context_history()", source)
+        self.assertIn("def _context_history", source)
 
     def test_tool_images_are_cleared_in_finally(self):
         source = Path(llm_mod.__file__).read_text(encoding="utf-8")

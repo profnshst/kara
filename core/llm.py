@@ -941,8 +941,13 @@ class Llm:
         else:
             message = {"role": "user", "content": full_text, "ts": received}
         self._history[0] = {"role": "system", "content": self._system_prompt(full_text)}
-        # В запрос реплики пользователя уходят с меткой времени (только там).
-        draft = [self._request_message(item) for item in self._history[:-1]] + [
+        # В запрос уходит УРЕЗАННАЯ по знакам история (_context_history), а сам
+        # файл истории режется только по числу сообщений: сохранённые реплики
+        # владельца не должны исчезать с диска (находка 27.11.2026).
+        # Последняя реплика подставляется отдельно — полным текстом с картинками:
+        # в истории лежит её усечённая копия (до 2000 знаков).
+        context = self._context_history()
+        draft = [self._request_message(item) for item in context[:-1]] + [
             self._request_message(message)
         ]
         answer = ""
@@ -1018,12 +1023,13 @@ class Llm:
         return answer
 
     def _trim_history(self) -> None:
-        """Держит историю в рамках: по числу сообщений И по объёму знаков.
+        """Режет историю ТОЛЬКО по числу сообщений (``MAX_HISTORY``).
 
-        По числу было и раньше (``MAX_HISTORY``). Потолок по знакам добавлен
-        после аудита 27.11.2026: 160 длинных ответов Кары — это десятки тысяч
-        токенов, которые уходили в модель на каждом ходу. Режем СТАРЫЕ реплики:
-        свежий контекст важнее, системная реплика (индекс 0) остаётся всегда.
+        Так было и до аудита 27.11.2026. Потолок по ЗНАКАМ (``HISTORY_CHAR_LIMIT``)
+        сюда НЕ применяется: он ограничивает только запрос к модели
+        (``_context_history``). Первая версия правки резала и файл — и за один ход
+        у владельца исчезло 150 сохранённых реплик (живая проверка 27.11.2026):
+        история на диске — это память о разговоре, её нельзя терять.
         """
         if not self._history:
             return
@@ -1031,6 +1037,19 @@ class Llm:
         tail = self._history[1:]
         if len(tail) > MAX_HISTORY:
             tail = tail[-MAX_HISTORY:]
+        self._history = [head] + tail
+
+    def _context_history(self) -> list:
+        """История ДЛЯ ЗАПРОСА к модели: укладывается в потолок по знакам.
+
+        Режем СТАРЫЕ реплики: свежий контекст важнее, системная реплика (индекс 0)
+        остаётся всегда. Сам ``_history`` при этом не меняется — файл на диске
+        хранит разговор целиком, а в модель уходит только его свежая часть.
+        """
+        if not self._history:
+            return []
+        head = self._history[0]
+        tail = self._history[1:]
         total = len(str(head.get("content") or ""))
         kept: list = []
         for item in reversed(tail):
@@ -1040,7 +1059,7 @@ class Llm:
             total += size
             kept.append(item)
         kept.reverse()
-        self._history = [head] + kept
+        return [head] + kept
 
     def _system_prompt(self, question: str = "") -> str:
         parts = [SYSTEM_PROMPT]

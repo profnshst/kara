@@ -1919,6 +1919,12 @@ func _poll_bridge(delta: float) -> void:
 					_chat_append("[color=#%s][i]Вложения: %s[/i][/color]" % [_chat_hex("muted"), _chat_esc(", ".join(names))])
 			elif msg is Dictionary and msg.get("type") == "confirm_request":
 				_confirm_show(msg as Dictionary)
+			elif msg is Dictionary and msg.get("type") == "pong":
+				# Ответ ядра на наш heartbeat: core/bridge.py отвечает на ping, минуя
+				# свой обработчик, чтобы соединение не рвалось в простое. Это
+				# транспортный ответ, а не сообщение протокола — делать нечего, но и
+				# «неизвестным типом» он быть не должен (иначе лог шумит каждые 10 с).
+				pass
 			elif msg is Dictionary:
 				# Сообщение ядра с неизвестным типом раньше пропадало молча, и
 				# дрейф протокола было не видно (аудит task-128). Говорим один

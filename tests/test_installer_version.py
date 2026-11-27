@@ -288,5 +288,25 @@ class ModelChoiceTests(unittest.TestCase):
         self.assertIn("Result := False;", setup, "отказ не возвращается наверх")
 
 
+
+class ExportHygieneTests(unittest.TestCase):
+    """Что попадает в экспорт окна: лишнее в PCK не тащим."""
+
+    def _preset(self) -> str:
+        return (PROJECT_ROOT / "export_presets.cfg").read_text(encoding="utf-8")
+
+    def test_voice_samples_are_not_packed(self):
+        """Эталоны голоса лежат в компоненте, а не в PCK окна.
+
+        Godot импортирует *.wav из дерева проекта, и они попадали в PCK
+        (preview/Kara.exe) второй копией: окно их не проигрывает — голос читает
+        компонент из %LOCALAPPDATA%\\Kara\\voice-local. Исключаем папку целиком.
+        """
+        self.assertIn("voice-local/*", self._preset())
+
+    def test_dev_scripts_and_test_scenes_are_not_packed(self):
+        preset = self._preset()
+        for needed in ("scripts/*", "addons/*", "preview/test_*.gd", ".welcomed"):
+            self.assertIn(needed, preset, "в exclude_filter нет %s" % needed)
 if __name__ == "__main__":
     unittest.main()

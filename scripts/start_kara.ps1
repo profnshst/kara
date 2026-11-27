@@ -27,10 +27,15 @@ function Test-KaraPort([int]$Port) {
   }
 }
 
-& (Join-Path $PSScriptRoot 'stop_kara.ps1')
-foreach ($i in 1..20) {
-  if (-not (Test-KaraPort $bridgePort)) { break }
-  Start-Sleep -Milliseconds 200
+# Гасим прежнюю копию только если она жива: stop_kara.ps1 перебирает процессы
+# через WMI и стоит около 2,5 с даже когда гасить нечего (замер 27.11.2026).
+$ours = (Test-KaraPort $bridgePort) -or [bool](Get-Process -Name 'Kara' -ErrorAction SilentlyContinue)
+if ($ours) {
+  & (Join-Path $PSScriptRoot 'stop_kara.ps1')
+  foreach ($i in 1..20) {
+    if (-not (Test-KaraPort $bridgePort)) { break }
+    Start-Sleep -Milliseconds 200
+  }
 }
 
 # Одноразовый токен моста: ядро и окно получают его через окружение.

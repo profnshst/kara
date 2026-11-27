@@ -355,5 +355,30 @@ class NoKeyMessageTests(KaraTestCase, unittest.TestCase):
         self.assertIn('"text": NO_API_KEY_HINT', source)
 
 
+
+class ConditionalStopTests(unittest.TestCase):
+    def test_start_skips_stop_when_nothing_runs(self):
+        """Остановка прежней копии — только когда есть что останавливать.
+
+        stop_kara.ps1 перебирает процессы через WMI и стоит около 2,5 с; на каждом
+        обычном запуске это была почти половина времени старта (замер 27.11.2026:
+        лаунчер → ответ моста 4,78 с, из них остановка 2,49 с). Проверяем, что
+        перед вызовом есть дешёвая проверка «наша копия жива», а сам вызов остался.
+        """
+        stands = (
+            ("поставка", APP_SCRIPTS / "start_kara.ps1"),
+            ("дерево разработки", PROJECT / "scripts" / "start_kara.ps1"),
+        )
+        for label, path in stands:
+            source = path.read_text(encoding="utf-8-sig")
+            with self.subTest(script=label):
+                self.assertIn("Test-KaraPort", source)
+                self.assertIn("Get-Process -Name 'Kara'", source)
+                call = "& (Join-Path $PSScriptRoot 'stop_kara.ps1')"
+                self.assertIn(call, source, "пропал сам вызов остановки")
+                before = source.split(call)[0]
+                self.assertIn("if ($ours)", before,
+                              "остановка вызывается безусловно — старт снова платит 2,5 с")
+
 if __name__ == "__main__":
     unittest.main()

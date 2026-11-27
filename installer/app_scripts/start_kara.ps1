@@ -39,14 +39,24 @@ function Test-KaraPort([int]$Port) {
   }
 }
 
-& (Join-Path $PSScriptRoot 'stop_kara.ps1')
 # Порт берём из окружения: ядро и окно читают KARA_BRIDGE_PORT (и BRIDGE_PORT как
 # историческое имя). При жёстком 9876 с нестандартным портом лаунчер ждал бы
 # впустую и поднимал окно раньше ядра.
 $bridgePort = if ($env:KARA_BRIDGE_PORT) { [int]$env:KARA_BRIDGE_PORT } elseif ($env:BRIDGE_PORT) { [int]$env:BRIDGE_PORT } else { 9876 }
-foreach ($i in 1..20) {
-  if (-not (Test-KaraPort $bridgePort)) { break }
-  Start-Sleep -Milliseconds 200
+
+# Гасим прежнюю копию ТОЛЬКО если она действительно жива. Сторож остановки
+# перебирает процессы через WMI и стоит около 2,5 с — а это почти половина всего
+# времени запуска, даже когда гасить нечего (замер 27.11.2026: лаунчер → ответ
+# моста 4,78 с, из них остановка 2,49 с). Признаки дешёвые: отвечает порт моста
+# или запущено окно Kara.exe. Если жива лишь одна часть (окно без ядра или ядро
+# без окна), условие всё равно срабатывает, и прежний путь остаётся тем же.
+$ours = (Test-KaraPort $bridgePort) -or [bool](Get-Process -Name 'Kara' -ErrorAction SilentlyContinue)
+if ($ours) {
+  & (Join-Path $PSScriptRoot 'stop_kara.ps1')
+  foreach ($i in 1..20) {
+    if (-not (Test-KaraPort $bridgePort)) { break }
+    Start-Sleep -Milliseconds 200
+  }
 }
 
 # Одноразовый токен моста: ядро и окно получают его через окружение.

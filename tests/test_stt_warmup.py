@@ -19,6 +19,10 @@ from _kara_testbase import KaraTestCase
 
 from core import config, main as main_mod, stt
 
+#: core/stt.py импортирует faster_whisper лениво (в __init__),
+#: поэтому подменяем класс у самого модуля.
+import faster_whisper
+
 
 class FakeWhisperModel:
     """Подмена faster_whisper.WhisperModel: без модели и без загрузки."""
@@ -42,7 +46,13 @@ class SttDeviceTests(KaraTestCase, unittest.TestCase):
     def patch_model(self, fail=None):
         FakeWhisperModel.created = []
         FakeWhisperModel.fail = fail or {}
-        patcher = mock.patch.object(stt, "WhisperModel", FakeWhisperModel)
+        # Подмена библиотеки: заодно фиксируем возможность hotwords у заглушки.
+        # Иначе ленивая проверка в core/stt.py посчитает её по FAKE и запомнит
+        # результат — тест на подсказки в другом модуле упал бы от порядка прогона.
+        flag = mock.patch.object(stt, "_SUPPORTS_HOTWORDS", False)
+        flag.start()
+        self.addCleanup(flag.stop)
+        patcher = mock.patch.object(faster_whisper, "WhisperModel", FakeWhisperModel)
         patcher.start()
         self.addCleanup(patcher.stop)
 

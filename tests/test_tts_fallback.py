@@ -19,6 +19,10 @@ import _kara_testbase  # noqa: E402
 
 from core import tts as tts_mod  # noqa: E402
 
+#: edge_tts теперь импортируется в core/tts.py лениво (см. _communicate),
+#: поэтому подменяем класс у самого модуля — код берёт его оттуда.
+import edge_tts  # noqa: E402
+
 
 def _fake_audio(path, size=64):
     Path(path).write_bytes(b"RIFF" + b"\x00" * size)
@@ -160,7 +164,7 @@ class TimeoutPolicyTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
     def test_client_factory_passes_our_timeouts(self):
         engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
-        with mock.patch.object(tts_mod.edge_tts, "Communicate", HungService):
+        with mock.patch.object(edge_tts, "Communicate", HungService):
             engine._communicate("Привет")
 
         self.assertEqual(
@@ -194,7 +198,7 @@ class SingleAttemptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_stream_is_tried_once(self):
         HungService.instances = 0
         engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
-        with mock.patch.object(tts_mod.edge_tts, "Communicate", HungService), \
+        with mock.patch.object(edge_tts, "Communicate", HungService), \
                 mock.patch.object(engine, "_cache_lookup", lambda text: None):
             got = asyncio.run(self._drain(engine))
 
@@ -210,7 +214,7 @@ class SingleAttemptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
 
         start = time.perf_counter()
-        with mock.patch.object(tts_mod.edge_tts, "Communicate", HungService), \
+        with mock.patch.object(edge_tts, "Communicate", HungService), \
                 mock.patch.object(engine, "_cache_lookup", lambda text: None):
             asyncio.run(self._drain(engine))
         elapsed = time.perf_counter() - start
@@ -226,7 +230,7 @@ class SingleAttemptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         HungService.instances = 0
         engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
         with self.assertLogs("kara.tts", level="INFO") as logs:
-            with mock.patch.object(tts_mod.edge_tts, "Communicate", HungService), \
+            with mock.patch.object(edge_tts, "Communicate", HungService), \
                     mock.patch.object(engine, "_cache_lookup", lambda text: None):
                 asyncio.run(self._drain(engine))
 

@@ -14,7 +14,6 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import edge_tts
 import numpy
 
 from . import log, paths
@@ -904,6 +903,11 @@ class Tts:
         тот же предел ожидания. Именно из-за штатного receive_timeout=60 попытка
         без аудио висела до минуты.
         """
+        # edge_tts (и его aiohttp) импортируются ЛЕНИВО: это ~150 мс и десятки
+        # модулей на старте ядра, а нужны только к первому облачному синтезу.
+        # Python кэширует модуль, поэтому дальше вызов ничего не стоит.
+        import edge_tts
+
         return edge_tts.Communicate(
             text,
             self._voice,

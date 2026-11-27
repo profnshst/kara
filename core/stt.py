@@ -5,7 +5,8 @@ import time
 
 import numpy
 
-from faster_whisper import WhisperModel
+#: faster-whisper импортируется ЛЕНИВО (см. Stt.__init__): ctranslate2 и av
+#: тянут ~0,2 с на старте, а модель нужна только к первой фразе.
 
 from . import log
 
@@ -40,7 +41,23 @@ TRANSCRIBE_TIMEOUT = 25.0
 TRANSCRIBE_SLOW_WARN = 8.0
 
 #: Умеет ли установленная версия faster-whisper подсказывать горячие слова.
-_SUPPORTS_HOTWORDS = "hotwords" in inspect.signature(WhisperModel.transcribe).parameters
+#: Считается при ПЕРВОМ обращении: сама библиотека теперь импортируется лениво
+#: (ctranslate2 и av — это ~0,2 с и десятки модулей на старте ядра), а проверка
+#: нужна только к первой фразе. Значение остаётся атрибутом модуля, поэтому
+#: подмена в тестах работает как раньше.
+_SUPPORTS_HOTWORDS = None
+
+
+def supports_hotwords() -> bool:
+    """Кэшированная проверка параметра hotwords в faster-whisper."""
+    global _SUPPORTS_HOTWORDS
+    if _SUPPORTS_HOTWORDS is None:
+        from faster_whisper import WhisperModel
+
+        _SUPPORTS_HOTWORDS = (
+            "hotwords" in inspect.signature(WhisperModel.transcribe).parameters
+        )
+    return bool(_SUPPORTS_HOTWORDS)
 
 
 class TranscriptionTimeout(TimeoutError):
@@ -93,6 +110,10 @@ class Stt:
     timeout = TRANSCRIBE_TIMEOUT
 
     def __init__(self, model_size: str, device: str, compute: str):
+        # faster-whisper (и ctranslate2 с av) импортируются ЛЕНИВО: это ~0,2 с и
+        # десятки модулей на старте ядра, а модель нужна только к первой фразе.
+        from faster_whisper import WhisperModel
+
         candidates = [(device, compute)]
         if (device, compute) != ("cpu", "int8"):
             candidates.append(("cpu", "int8"))
@@ -170,7 +191,7 @@ class Stt:
     def _transcribe_now(self, path: str) -> str:
         """Собственно распознавание: без ограничения по времени (см. transcribe)."""
         kwargs = {"language": "ru", "vad_filter": True, "initial_prompt": NAME_PROMPT}
-        if _SUPPORTS_HOTWORDS:
+        if supports_hotwords():
             kwargs["hotwords"] = HOTWORDS
         segments, _info = self._model.transcribe(path, **kwargs)
         text = " ".join(s.text.strip() for s in segments).strip()

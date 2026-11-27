@@ -4,7 +4,8 @@ import re
 import sys
 from pathlib import Path
 
-from openai import OpenAI
+#: openai импортируется ЛЕНИВО (см. проверку ключа): ~0,7 с и сотни модулей
+#: на старте ядра, а нужен только при проверке ключа.
 
 from . import log, secret
 from .config import ZVENOAI_BASE_URL, ZVENOAI_MODEL
@@ -166,6 +167,10 @@ def migrate_env_key() -> bool:
 
 
 def _validate_sync(key: str) -> tuple[bool, str]:
+    # openai импортируется ЛЕНИВО: пакет тянет сотни модулей и ~0,7 с на старте
+    # ядра, а нужен только здесь — при проверке ключа.
+    from openai import OpenAI
+
     try:
         client = OpenAI(api_key=key, base_url=ZVENOAI_BASE_URL)
         client.chat.completions.create(

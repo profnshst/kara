@@ -29,6 +29,14 @@ from _kara_testbase import KaraTestCase
 
 from core import audio, main, mic, paths, stt, tts
 
+#: edge_tts в core/tts.py импортируется лениво (см. _communicate),
+#: поэтому подменяем класс у самого модуля.
+import edge_tts
+
+#: core/stt.py импортирует faster_whisper лениво (в __init__),
+#: поэтому подменяем класс у самого модуля.
+import faster_whisper
+
 TEMP_PATTERNS = ("kara_*.mp3", "kara_ptt_*.wav")
 
 
@@ -88,7 +96,7 @@ class TtsTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         super().setUp()
         FakeCommunicate.scripts = []
         FakeCommunicate.calls = 0
-        patcher = mock.patch.object(tts.edge_tts, "Communicate", FakeCommunicate)
+        patcher = mock.patch.object(edge_tts, "Communicate", FakeCommunicate)
         patcher.start()
         self.addCleanup(patcher.stop)
         pause = mock.patch.object(tts, "RETRY_PAUSE", 0)
@@ -236,7 +244,13 @@ class SttTests(KaraTestCase, unittest.TestCase):
         FakeWhisperModel.created = []
 
     def patch_model(self, factory):
-        patcher = mock.patch.object(stt, "WhisperModel", factory)
+        # Подмена библиотеки: заодно фиксируем возможность hotwords у заглушки.
+        # Иначе ленивая проверка в core/stt.py посчитает её по FAKE и запомнит
+        # результат — тест на подсказки в другом модуле упал бы от порядка прогона.
+        flag = mock.patch.object(stt, "_SUPPORTS_HOTWORDS", False)
+        flag.start()
+        self.addCleanup(flag.stop)
+        patcher = mock.patch.object(faster_whisper, "WhisperModel", factory)
         patcher.start()
         self.addCleanup(patcher.stop)
 

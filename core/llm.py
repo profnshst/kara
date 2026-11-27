@@ -2,7 +2,8 @@ import json
 import os
 import re
 
-from openai import OpenAI
+#: openai импортируется ЛЕНИВО (см. _make_client): пакет тянет сотни модулей
+#: и ~0,7 с на старте, а нужен только к первому запросу к модели.
 
 from . import clock, log, paths, speech
 from .config import (
@@ -748,6 +749,11 @@ class Llm:
     def _make_client(self):
         if not self._api_key:
             return None
+        # openai импортируется ЛЕНИВО: пакет тянет несколько сотен модулей и около
+        # 0,7 с на старте, а нужен только к первому запросу к модели. Python кэширует
+        # модуль после первого импорта, поэтому дальше вызов ничего не стоит.
+        from openai import OpenAI
+
         return OpenAI(
             api_key=self._api_key,
             base_url=ZVENOAI_BASE_URL,

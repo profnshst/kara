@@ -79,6 +79,28 @@ class UiaError(RuntimeError):
     """UIA-действие не прошло (нет Windows, библиотеки, окно не отвечает)."""
 
 
+def _init_thread_com() -> None:
+    """Готовит COM в ТЕКУЩЕМ потоке — без этого UIA-вызовы падают.
+
+    Библиотека uiautomation — обёртка над COM, а COM инициализируется в каждом
+    потоке отдельно. comtypes делает это при импорте, а импорт uiautomation
+    случается в ГЛАВНОМ потоке (когда создаётся Driver), поэтому рабочий поток
+    UIA оставался без инициализации: каждый вызов падал с «Не был произведён
+    вызов CoInitialize», и все инструменты окон отвечали «UI Automation не
+    отвечает» (находка 27.11.2026 — перезапуск не лечил, потому что дефект в
+    коде, а не в настройке).
+
+    Проверено на живом процессе: без вызова — OSError WinError -2147221008,
+    с вызовом — дерево читается (7 окон).
+    """
+    try:
+        import uiautomation as auto
+
+        auto.InitializeUIAutomationInCurrentThread()
+    except Exception as e:  # noqa: BLE001 — пусть первый вызов упадёт со своей ошибкой
+        _log.warning("COM для потока UIA не поднялся: %s", e.__class__.__name__)
+
+
 class _CallWorker:
     """Один поток для COM-вызовов UIA с ожиданием по времени.
 
@@ -119,6 +141,8 @@ class _CallWorker:
         return box.get("value")
 
     def _loop(self) -> None:
+        # COM — в этом потоке, до первого вызова: см. _init_thread_com.
+        _init_thread_com()
         while True:
             job = self._jobs.get()
             if job is None:

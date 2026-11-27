@@ -73,3 +73,6 @@ voice-local/samples-*/
 # --- ОС ---
 Thumbs.db
 desktop.ini
+
+# Артефакт библиотеки uiautomation: пишет её логгер при ошибке COM.
+@AutomationLog.txt

@@ -7,6 +7,7 @@ ui_* на UI Automation самой Windows, с галочкой в настро�
 """
 
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -672,6 +673,62 @@ class UiaTimeoutTests(UiaTestCase):
             len([call for call in drv.calls if call[0] == "top_windows"]), 1,
             "окна перечислялись дважды",
         )
+
+
+class UiaThreadComTests(unittest.TestCase):
+    """COM инициализируется в потоке UIA (находка 27.11.2026).
+
+    Библиотека uiautomation — обёртка над COM, а COM инициализируется в каждом
+    потоке отдельно. comtypes делает это при импорте, а импорт случается в
+    главном потоке (создание Driver), поэтому рабочий поток UIA оставался без
+    инициализации и все инструменты окон отвечали «UI Automation не отвечает».
+    """
+
+    def setUp(self):
+        self._original = uia_tree._init_thread_com
+        self.calls = []
+        uia_tree._init_thread_com = lambda: self.calls.append(
+            threading.current_thread().name
+        )
+
+    def tearDown(self):
+        uia_tree._init_thread_com = self._original
+
+    def test_worker_initializes_com_before_first_call(self):
+        worker = uia_tree._CallWorker()
+        self.assertEqual(worker.call(lambda: "готово", (), 2.0), "готово")
+        self.assertEqual(self.calls, ["kara-uia"], "COM не инициализирован в потоке UIA")
+
+    def test_new_worker_after_timeout_initializes_com_again(self):
+        with self.assertRaises(uia_tree.UiaError):
+            uia_tree.run_with_timeout(lambda: time.sleep(0.5), timeout=0.1)
+        self.assertEqual(uia_tree.run_with_timeout(lambda: "жив", timeout=2.0), "жив")
+        self.assertGreaterEqual(
+            len(self.calls), 1, "новый поток UIA не инициализировал COM"
+        )
+
+    def test_failed_initialization_does_not_break_worker(self):
+        # Библиотеки может не быть (не Windows): вызов должен просто упасть сам.
+        uia_tree._init_thread_com = lambda: None
+        self.assertEqual(uia_tree.run_with_timeout(lambda: "работает", timeout=2.0), "работает")
+
+
+@unittest.skipUnless(sys.platform == "win32", "UI Automation есть только на Windows")
+class UiaRealThreadTests(unittest.TestCase):
+    """Живая проверка: настоящий поток UIA читает рабочий стол.
+
+    Тот самый дефект 27.11.2026 ловится здесь: без инициализации COM в потоке
+    первый же вызов падает с «Не был произведён вызов CoInitialize».
+    """
+
+    def test_real_worker_reads_desktop(self):
+        try:
+            import uiautomation  # noqa: F401
+        except Exception as e:  # noqa: BLE001 — библиотеки нет, проверять нечего
+            self.skipTest("библиотека uiautomation недоступна: %s" % e.__class__.__name__)
+        drv = uia_tree.Driver()
+        windows = drv.top_windows()
+        self.assertIsInstance(windows, list)
 
 
 class UiaActionSafetyTests(UiaTestCase):

@@ -150,6 +150,41 @@ class StopHelperTests(unittest.TestCase):
         self.assertIn("RestartVoiceService", ISS)
         self.assertIn("voice.state", ISS)
 
+    def test_voice_marker_is_cleared_only_after_the_service_answers(self):
+        """Метку voice.state снимаем ТОЛЬКО когда служба ответила.
+
+        Живой случай 28.11.2026 (жалоба владельца «отвечает голосом от виндовс»):
+        метку стирали сразу после запуска запускалки, а та поднимает службу с
+        задержкой 30 с. Подъём не удался — метки уже нет, и клон молчал до входа
+        в Windows. Теперь установщик спрашивает /health и ждёт ответа.
+        """
+        self.assertIn("VoiceServiceAnswers", ISS)
+        self.assertIn("http://127.0.0.1:8756/health", ISS)
+        self.assertIn("Sleep(3000)", ISS, "ожидание ответа службы пропало")
+        self.assertGreater(
+            ISS.index("DeleteFile(State)"),
+            ISS.index("if Result then"),
+            "метку снимают до проверки, что служба ответила",
+        )
+        self.assertIn("метку ОСТАВЛЯЮ", ISS, "в неудаче метка должна оставаться")
+
+    def test_voice_restart_does_not_wait_30_seconds(self):
+        """При обновлении службу поднимает start.ps1, а не запускалка для входа.
+
+        Запускалка нарочно спит 30 с (чтобы не толкаться с системой при входе) —
+        в установке эта задержка только удлиняет молчание клона.
+        """
+        body = ISS.split("function RestartVoiceService", 1)[1].split(
+            "procedure InitializeWizard", 1
+        )[0]
+        starter = body.split("Starter := ExpandConstant", 1)[1]
+        self.assertIn("start.ps1", starter.split(";", 1)[0])
+        self.assertLess(
+            body.index(r"voice-local\start.ps1"),
+            body.index("voice_launch.vbs"),
+            "start.ps1 должен проверяться раньше запускалки",
+        )
+
 
 class StagePayloadTests(unittest.TestCase):
     def test_avatar_model_is_not_copied_as_files(self):

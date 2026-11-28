@@ -434,28 +434,81 @@ end;
   открытыми и продолжала жить СТАРЫМ кодом до выхода из системы. Перед
   копированием её гасит update_stop.ps1 и, если она была запущена, оставляет
   метку voice.state — здесь поднимаем её снова, уже с новым кодом.
-  Метка удаляется в любом случае: мусор в данных не копим. }
+
+  Метку убираем ТОЛЬКО когда служба действительно ответила. Раньше её стирали
+  сразу после запуска запускалки, а та стартует службу с задержкой 30 с: если
+  подъём не удавался, метки уже не было и клон молчал до входа в Windows —
+  живая жалоба владельца 28.11.2026 («отвечает голосом от виндовс»). }
+function VoiceServiceAnswers(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  ResultCode := 1;  { если процесс не запустился, считаем «не ответила» }
+  { /health у службы открыт (токен не нужен) и отвечает мгновенно. }
+  Result := Exec(
+    'powershell.exe',
+    '-NoProfile -ExecutionPolicy Bypass -Command ' +
+    '"try { $r = Invoke-RestMethod -Uri http://127.0.0.1:8756/health -TimeoutSec 3; ' +
+    'if ($r.ok) { exit 0 } else { exit 1 } } catch { exit 1 }"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
 function RestartVoiceService(): Boolean;
 var
   State: String;
   Launcher: String;
+  Starter: String;
   ResultCode: Integer;
+  Attempt: Integer;
 begin
   Result := False;
   State := ExpandConstant('{localappdata}\Kara\voice.state');
   if not FileExists(State) then
     Exit;
+  Starter := ExpandConstant('{localappdata}\Kara\voice-local\start.ps1');
   Launcher := ExpandConstant('{localappdata}\Kara\voice-local\voice_launch.vbs');
-  if FileExists(Launcher) then
+  if FileExists(Starter) then
   begin
-    Result := Exec('wscript.exe', '//B //Nologo "' + Launcher + '"', '',
+    { start.ps1 поднимает службу сразу и сам ждёт её ответа — задержка в 30 с
+      нужна только при входе в Windows, здесь она ни к чему. }
+    Exec('powershell.exe',
+      '-NoProfile -ExecutionPolicy Bypass -File "' + Starter + '"', '',
       SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Log('Служба локального голоса: перезапуск после обновления, код ' +
+    Log('Служба локального голоса: запуск start.ps1 после обновления, код ' +
+      IntToStr(ResultCode));
+  end
+  else if FileExists(Launcher) then
+  begin
+    Exec('wscript.exe', '//B //Nologo "' + Launcher + '"', '',
+      SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log('Служба локального голоса: запуск запускалки после обновления, код ' +
       IntToStr(ResultCode));
   end
   else
-    Log('Служба локального голоса: нет ' + Launcher + ' — перезапускать нечего');
-  DeleteFile(State);
+  begin
+    Log('Служба локального голоса: нет ни start.ps1, ни запускалки — поднимать нечего');
+    Exit;
+  end;
+
+  { Служба грузит модель (до минуты) — ждём ответа и только тогда снимаем метку. }
+  for Attempt := 1 to 20 do
+  begin
+    if VoiceServiceAnswers() then
+    begin
+      Result := True;
+      Break;
+    end;
+    Sleep(3000);
+  end;
+
+  if Result then
+  begin
+    Log('Служба локального голоса: поднята и отвечает — метку снимаю');
+    DeleteFile(State);
+  end
+  else
+    Log('Служба локального голоса: не ответила за минуту — метку ОСТАВЛЯЮ, ' +
+      'поднимет ядро Кары');
 end;
 
 procedure InitializeWizard();

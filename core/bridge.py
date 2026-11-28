@@ -54,6 +54,16 @@ TOKEN_FILE = "bridge.token"
 TOKEN_ENV = "KARA_BRIDGE_TOKEN"
 TOKEN_HEADER = "X-Kara-Token"
 
+#: Заголовок, которым скрипт (Code Mode) представляется мосту. Окно его не шлёт,
+#: поэтому роль клиента видна уже на подключении, до первого сообщения.
+ROLE_HEADER = "X-Kara-Role"
+ROLE_SCRIPT = "script"
+
+#: Сколько вызовов инструментов разрешено одному скриптовому соединению. Бюджет
+#: ОТДЕЛЬНЫЙ от диалога: сценарий не должен съедать шаги разговора (иначе одна
+#: пакетная задача упрётся в потолок хода и обычная работа встанет).
+TOOL_CALLS_PER_CONNECTION = 40
+
 
 def _drop_client(clients, client, error) -> None:
     """Убирает мёртвого клиента из набора и говорит об этом в журнале.
@@ -72,6 +82,16 @@ def _drop_client(clients, client, error) -> None:
         endpoint,
         error.__class__.__name__,
     )
+
+
+def _role_of(headers) -> str:
+    """Роль клиента из заголовка: ``script`` для сценариев, иначе окно."""
+    if headers is None:
+        return ""
+    try:
+        return str(headers.get(ROLE_HEADER) or "").strip().lower()
+    except Exception:  # noqa: BLE001 — заголовков нет: считаем окном
+        return ""
 
 
 def load_token() -> str:
@@ -105,6 +125,19 @@ class Bridge:
         self._token = load_token()
         save_token(self._token)
         self.on_message = None
+        #: Скриптовые клиенты (Code Mode): они НЕ окна, поэтому живут отдельно.
+        #: Иначе has_clients() врал бы, что окно подключено, и подтверждения
+        #: уходили бы «в пустоту», а рассылка окна шла бы в скрипт.
+        self._tool_clients: set = set()
+        #: Сколько вызовов сделал каждый скриптовый клиент (id(ws) → счётчик).
+        self._tool_calls: dict = {}
+        #: Обработчик вызова инструмента из скрипта: async (name, args) -> (ok, text).
+        self.on_tool_call = None
+
+    @property
+    def token(self) -> str:
+        """Токен доступа: его читает инструмент run_script для дочернего процесса."""
+        return self._token
 
     @property
     def _current(self):
@@ -164,14 +197,20 @@ class Bridge:
             return None
 
     async def _handler(self, ws) -> None:
-        if not self._authorized(self._headers_of(ws)):
+        headers = self._headers_of(ws)
+        if not self._authorized(headers):
             _log.info("Клиент моста отклонён: нет верного токена доступа")
             try:
                 await ws.close(1008, "нет доступа")
             except Exception:
                 pass
             return
-        self._clients.add(ws)
+        role = _role_of(headers)
+        if role == ROLE_SCRIPT:
+            self._tool_clients.add(ws)
+            _log.debug("Скриптовый клиент моста подключён")
+        else:
+            self._clients.add(ws)
         try:
             async for raw in ws:
                 try:
@@ -184,6 +223,11 @@ class Bridge:
                     # Служебный heartbeat окна: отвечаем сразу, минуя on_message,
                     # иначе в простое Godot рвёт и пересоздаёт соединение.
                     await self.send_to(ws, {"type": "pong", "ts": time.time()})
+                    continue
+                if payload.get("type") == "tool_call":
+                    # Вызов инструмента из скрипта (Code Mode): отвечаем только
+                    # этому клиенту, окно не трогаем.
+                    await self._handle_tool_call(ws, payload)
                     continue
                 if self.on_message is None:
                     # Обработчик ещё не назначен: сообщение не теряем «с
@@ -201,9 +245,64 @@ class Bridge:
             # Обычный обрыв Godot — не ошибка, трейсбек в лог не нужен.
             _log.debug("Клиент моста отключился")
         finally:
-            self._clients.discard(ws)
+            self._forget_client(ws)
             if self._current is ws:
                 self._current = None
+
+    async def _handle_tool_call(self, ws, payload: dict) -> None:
+        """Вызов инструмента из скрипта: спрашиваем ядро и отвечаем этому клиенту.
+
+        Скрипт живёт отдельным процессом, поэтому не может звать диспетчер
+        напрямую. Мост — единственный путь: значит, права, подтверждения и
+        лимиты остаются в ядре, а не «расширяются» сценарию.
+        """
+        request_id = str(payload.get("id") or "")
+        name = str(payload.get("name") or "")
+        args = payload.get("args")
+        if not isinstance(args, dict):
+            args = {}
+        key = id(ws)
+        count = self._tool_calls.get(key, 0) + 1
+        self._tool_calls[key] = count
+        if count > TOOL_CALLS_PER_CONNECTION:
+            await self.send_to(
+                ws,
+                {
+                    "type": "tool_result",
+                    "id": request_id,
+                    "ok": False,
+                    "text": "Сценарий сделал больше %d вызовов — это потолок. "
+                    "Сократи сценарий или разбей на части." % TOOL_CALLS_PER_CONNECTION,
+                },
+            )
+            return
+        handler = self.on_tool_call
+        if handler is None:
+            await self.send_to(
+                ws,
+                {
+                    "type": "tool_result",
+                    "id": request_id,
+                    "ok": False,
+                    "text": "Вызов инструментов из сценария сейчас недоступен.",
+                },
+            )
+            return
+        try:
+            ok, text = await handler(name, args)
+        except Exception as e:  # noqa: BLE001 — скрипту нужен текст, а не трейсбек
+            _log.warning("Вызов инструмента из сценария упал: %s", e.__class__.__name__)
+            ok, text = False, "Вызов инструмента не сработал: %s." % e.__class__.__name__
+        await self.send_to(
+            ws,
+            {"type": "tool_result", "id": request_id, "ok": bool(ok), "text": str(text or "")},
+        )
+
+    def _forget_client(self, ws) -> None:
+        """Убирает клиента из всех наборов: окно и скрипт живут в разных."""
+        self._clients.discard(ws)
+        self._tool_clients.discard(ws)
+        self._tool_calls.pop(id(ws), None)
 
     async def send_to(self, client, payload: dict) -> None:
         """Отправляет сообщение только одному клиенту.
@@ -218,6 +317,7 @@ class Bridge:
             await client.send(json.dumps(payload, ensure_ascii=False))
         except Exception as e:  # noqa: BLE001 — мёртвый клиент не важнее работы
             _drop_client(self._clients, client, e)
+            self._forget_client(client)
 
     async def reply(self, payload: dict) -> None:
         """Ответ клиенту, чьё сообщение обрабатывается прямо сейчас."""

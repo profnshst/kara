@@ -707,6 +707,10 @@ class ChatQueue:
 class Kara:
     def __init__(self):
         self.bridge = Bridge(BRIDGE_HOST, BRIDGE_PORT)
+        # Скрипты (Code Mode): сценарий живёт отдельным процессом и зовёт
+        # инструменты через мост. Вызов принимает ядро — права и запреты остаются
+        # на месте, сценарий не получает больше, чем сама Кара.
+        self.bridge.on_tool_call = self.handle_tool_call
         self.tts = Tts(TTS_VOICE)
         self.llm = Llm()
         self.llm.reminder_tool = self.reminder_tool
@@ -817,6 +821,12 @@ class Kara:
 
             sources_tools.set_core(self)
             sources_tools.register_sources()
+            # Скрипты (Code Mode): один сценарий вместо десятка вызовов модели.
+            # Мост уже создан — передаём ему адрес и токен для дочернего процесса.
+            from .tools import script as script_tools
+
+            script_tools.configure(BRIDGE_PORT, self.bridge.token)
+            script_tools.register_script()
         except Exception as e:  # noqa: BLE001 — без реестра Кара всё равно работает
             _log.warning("Реестр инструментов не поднялся: %s", e.__class__.__name__)
         self._setup_background()
@@ -2391,6 +2401,55 @@ class Kara:
                 _log.warning("Настройки не сохранены: %s", errors)
             else:
                 _log.info("Настройки сохранены")
+
+    #: Что сценарию (Code Mode) можно звать через мост: только чтение.
+    #: Имя инструмента → разрешённые действия (пустое множество — все действия).
+    #: Список нарочно короткий: сценарий в цикле успевает натворить дел быстрее,
+    #: чем человек заметит. Пишущие действия остаются за обычным путём с
+    #: подтверждением — там человек видит каждый шаг.
+    SCRIPT_TOOL_ACTIONS = {
+        "browser": frozenset({"open", "text", "list", "wait", "json", "tabs", "search"}),
+    }
+
+    async def handle_tool_call(self, name: str, args: dict):
+        """Вызов инструмента из сценария (Code Mode) — через мост.
+
+        Сценарий живёт отдельным процессом, поэтому дотянуться до диспетчера
+        напрямую не может. Вызов приходит сюда, в ядро: значит, права, запреты и
+        журнал остаются ровно там, где были, а сценарий не получает больше прав,
+        чем сама Кара.
+
+        Возвращает ``(ok, text)``: мост отдаёт это скрипту как результат вызова.
+        """
+        name = str(name or "").strip()
+        args = dict(args or {})
+        if name == "_list_tools":
+            import json
+
+            return True, json.dumps(
+                {key: sorted(value) for key, value in self.SCRIPT_TOOL_ACTIONS.items()},
+                ensure_ascii=False,
+            )
+        allowed = self.SCRIPT_TOOL_ACTIONS.get(name)
+        if allowed is None:
+            return False, "Из сценария можно вызывать только: %s." % ", ".join(
+                sorted(self.SCRIPT_TOOL_ACTIONS)
+            )
+        action = str(args.get("action") or "").strip().lower()
+        if allowed and action not in allowed:
+            return False, "Действие «%s» из сценария недоступно: у «%s» можно только %s." % (
+                action or "без действия",
+                name,
+                ", ".join(sorted(allowed)),
+            )
+        # run_tool зовёт подтверждения, которые ждут ответа окна через цикл
+        # событий: запускать его прямо в цикле нельзя — он бы сам себя запер.
+        try:
+            text = await asyncio.to_thread(self.run_tool, name, args)
+        except Exception as e:  # noqa: BLE001 — сценарию нужен текст, а не трейсбек
+            _log.warning("Вызов из сценария упал: %s", e.__class__.__name__)
+            return False, "Инструмент не сработал: %s." % e.__class__.__name__
+        return True, str(text)
 
     def _apply_visibility(self, state: str) -> None:
         """Окно сказало, видно ли его: shown / hidden / minimized.

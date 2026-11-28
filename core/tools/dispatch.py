@@ -535,6 +535,18 @@ def _confirm_text(spec: ToolSpec, args: dict, outside: list = None) -> str:
         )
     if spec.name == "write_file":
         return "Записать файл «%s»?%s" % (Path(str(args.get("path") or "")).name, note)
+    if spec.name == "run_script":
+        # Человек должен видеть, ЧТО именно выполняется: это чужая программа под
+        # правами Кары, и «да» без текста было бы доверием наугад.
+        code = str(args.get("script") or "")
+        lines = [line for line in code.splitlines() if line.strip()]
+        head = "\n".join(lines[:12])
+        if len(lines) > 12:
+            head += "\n… ещё %d строк" % (len(lines) - 12)
+        return (
+            "Выполнить сценарий? Он работает отдельной программой под правами Кары "
+            "и сам вызывает инструменты.\n\n%s%s" % (head[:800], note)
+        )
     return "Разрешить действие «%s»?%s" % (spec.name, note)
 
 

@@ -61,6 +61,13 @@ GUI_TO_CORE = {
 #: кнопка «Снять стоп» — тогда имя переедет в GUI_TO_CORE.
 CORE_ONLY_RESERVED = {"clear_stop"}
 
+#: Сообщения моста для СКРИПТОВ (Code Mode), а не для окна. Сценарий живёт
+#: отдельным процессом и зовёт инструменты через мост: он шлёт ``tool_call``,
+#: мост отвечает ``tool_result``. Окну эти имена не нужны, поэтому держим их
+#: отдельным набором — иначе проверка «окно разбирает всё» ложно краснела бы
+#: на сообщениях, которых окно не должно видеть вовсе.
+BRIDGE_TO_SCRIPT = {"tool_call", "tool_result"}
+
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
@@ -96,7 +103,7 @@ class ProtocolContractTests(unittest.TestCase):
             "heading", "paragraph", "list", "table",
             "page_break", "image", "toc",
         }
-        allowed = CORE_TO_GUI | {"pong", "save_settings"} | doc_blocks
+        allowed = CORE_TO_GUI | {"pong", "save_settings"} | doc_blocks | BRIDGE_TO_SCRIPT
         self.assertEqual(sent - allowed, set())
         # save_settings по мосту не ходит: это внутренний вызов окна настроек
         # (раньше жил в трее) — принимаем обе локации, инвариант тот же.

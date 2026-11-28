@@ -118,5 +118,46 @@ class InstallerEncodingTests(unittest.TestCase):
         self.assertTrue(project_iss(), "не нашла ни одного .iss в поставке")
 
 
+class BrokenTextTests(unittest.TestCase):
+    """В поставляемых текстах нет потерянных символов и двойного BOM.
+
+    Живой случай 28.11.2026 (нашёл аудит): в `installer/kara.iss` на странице
+    ввода ключа стояло «Введите ключ ??ручную» — два байта не пережили
+    пересохранение файла; рядом в `build.ps1` в комментарии — «написаны на ??ём».
+    Это U+FFFD, а не опечатка: знак потерян, и человек видит вопросительные ромбы
+    в мастере установки.
+    """
+
+    def _texts(self) -> list:
+        return sorted(set(project_ps1()) | set(project_iss()))
+
+    def test_no_replacement_characters(self):
+        broken = []
+        for path in self._texts():
+            text = path.read_bytes().decode("utf-8", errors="replace")
+            if "\ufffd" not in text:
+                continue
+            line = next(
+                (num for num, value in enumerate(text.splitlines(), 1) if "\ufffd" in value),
+                0,
+            )
+            broken.append("%s:%d" % (path.name, line))
+        self.assertEqual(broken, [], "битые символы (U+FFFD) в текстах: %s" % broken)
+
+    def test_no_double_bom(self):
+        """Второй BOM ломает разбор: PowerShell 5.1 падает на build.ps1.
+
+        Проверка появилась после починки 28.11.2026: скрипт правки текста дописал
+        BOM файлу, у которого он уже был, и PowerShell 5.1 перестал разбирать
+        `build.ps1` («The assignment expression is not valid»).
+        """
+        broken = [
+            path.name
+            for path in self._texts()
+            if path.read_bytes().startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
+        ]
+        self.assertEqual(broken, [], "файлы с двойным BOM: %s" % broken)
+
+
 if __name__ == "__main__":
     unittest.main()

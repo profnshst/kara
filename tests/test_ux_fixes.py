@@ -937,6 +937,59 @@ class MarkupGuardTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         llm.tool_images = []
         return llm
 
+    def _llm_recording(self, contents):
+        """Тот же двойник, но запоминает параметры каждого запроса к модели."""
+        from core import llm as llm_mod
+
+        llm = llm_mod.Llm.__new__(llm_mod.Llm)
+        queue = list(contents)
+        seen = []
+
+        class FakeMessage:
+            def __init__(self, text):
+                self.content = text
+                self.tool_calls = None
+
+        class FakeClient:
+            class chat:  # noqa: N801
+                class completions:  # noqa: N801
+                    @staticmethod
+                    def create(**kwargs):
+                        seen.append(kwargs)
+                        text = queue.pop(0) if queue else "пусто"
+                        return types.SimpleNamespace(
+                            choices=[types.SimpleNamespace(message=FakeMessage(text))]
+                        )
+
+        llm._client = FakeClient()
+        llm._history = [{"role": "system", "content": "промпт"}]
+        llm.memory_provider = None
+        llm.tool_handler = None
+        llm.tool_images = []
+        return llm, seen
+
+    def test_reask_goes_without_tool_schemas(self):
+        """Переспрос идёт БЕЗ схем инструментов.
+
+        Живой случай 28.11.2026: владелец говорил Каре «Кара» и слышал только
+        «Готово. Подробности в окне.» — модель дважды отвечала разметкой вызова
+        текстом, а переспрос снова шёл со схемами, и она повторяла разметку.
+        """
+        llm, seen = self._llm_recording([self.MARKUP, "Слышу тебя."])
+        answer = llm.ask("Кара")
+        self.assertEqual(answer, "Слышу тебя.")
+        self.assertIn("tools", seen[0], "первый запрос идёт со схемами инструментов")
+        self.assertNotIn("tools", seen[1], "переспрос должен идти без инструментов")
+
+    def test_reask_text_asks_for_words_not_for_a_tool(self):
+        """Просьба при переспросе не противоречит запросу без схем."""
+        llm, seen = self._llm_recording([self.MARKUP, "Слышу тебя."])
+        llm.ask("Кара")
+        request = seen[1]["messages"]
+        asked = " ".join(str(item.get("content") or "") for item in request)
+        self.assertIn("обычным текстом", asked)
+        self.assertNotIn("вызови инструмент штатно", asked)
+
     def test_loop_asks_again_and_falls_back(self):
         """Модель дважды отдала разметку — пользователь увидит осмысленный ответ."""
         llm = self._llm_with_answers([self.MARKUP, self.MARKUP])

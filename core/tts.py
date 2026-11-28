@@ -174,6 +174,12 @@ LOCAL_VOICE_HEALTH_INTERVAL = 5.0
 #: Сколько раз пробовать /say, если служба ответила 503 «занято»: второй раз
 #: после короткого ожидания. Больше нельзя — это уже задержка ответа.
 LOCAL_VOICE_BUSY_ATTEMPTS = 2
+#: Как часто ядру разрешено ПОДНИМАТЬ упавшую службу клона. Живой случай
+#: 28.11.2026: обновление штатно гасит службу и поднимает обратно, но если
+#: подъём не удался, клон молчал до перезагрузки — Кара отвечала встроенным
+#: голосом Windows. Теперь ядро замечает «служба не отвечает» и поднимает её
+#: само, но не чаще раза в пять минут: молотить процессами нельзя.
+LOCAL_VOICE_START_COOLDOWN = 300.0
 #: Предел фрагмента локального синтеза, знаков: длинное предложение режем по
 #: запятым, чтобы первый кусок был коротким и звук пошёл почти сразу.
 LOCAL_STREAM_MAX_FRAGMENT = 200
@@ -749,6 +755,8 @@ class Tts:
         self._local_checked_at = 0.0
         #: Идёт ли фоновый прогрев прямо сейчас (второй не запускаем).
         self._local_warming = False
+        #: Когда последний раз ПОДНИМАЛИ упавшую службу клона (монотонные секунды).
+        self._local_start_at = 0.0
 
     def apply_local_voice(self, mode, directory: str = "", port=None) -> None:
         """Применяет настройки голоса на ходу (без перезапуска Кары)."""
@@ -804,11 +812,58 @@ class Tts:
         ).start()
         return True
 
+    def _start_local_service(self) -> bool:
+        """Поднимает службу клона, если её погасили (обновление, сбой, перезапуск).
+
+        Живой случай 28.11.2026: установка обновления штатно гасит службу, чтобы
+        заменить её файлы, и поднимает обратно по метке. Если подъём не удался,
+        клон молчал до следующего входа в Windows, а Кара честно уходила на
+        встроенный голос. Теперь ядро само замечает «служба не отвечает» и
+        поднимает её — не чаще раза в LOCAL_VOICE_START_COOLDOWN секунд.
+
+        Запуск фоновый: модель грузится 4–16 с, ждать её в голосовом ходу
+        нельзя. Текущий ответ уйдёт следующей ступенью, а следующий — клоном.
+        """
+        now = time.monotonic()
+        if now - self._local_start_at < LOCAL_VOICE_START_COOLDOWN:
+            return False
+        script = self._local_client().directory / "start.ps1"
+        if not script.is_file():
+            _log.debug("Служба клона не отвечает, а start.ps1 нет — поднимать нечем")
+            return False
+        self._local_start_at = now
+        try:
+            subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as e:  # noqa: BLE001 — подъём не важнее ответа
+            _log.warning("Службу клона поднять не удалось: %s", e.__class__.__name__)
+            return False
+        _log.info("Служба локального голоса не отвечала — поднимаю её сама (фон)")
+        return True
+
     def _warm_local_if_needed(self) -> None:
-        """Тело фонового прогрева: /health → при выгруженной модели /warm."""
+        """Тело фонового прогрева: /health → подъём службы → /warm."""
         try:
             client = self._local_client()
             health = client.health()
+            if not health:
+                # Служба не ответила вовсе. Раньше это молча игнорировалось
+                # (пустой ответ не False) — и клон не работал до перезагрузки.
+                self._start_local_service()
+                return
             if health.get("loaded") is not False:
                 # Модель уже в памяти (или компонент не сообщает состояние) —
                 # грузить 1,8 ГБ заново не нужно.

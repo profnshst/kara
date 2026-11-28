@@ -732,6 +732,55 @@ class LocalWarmupTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertTrue(engine.kick_local_warmup())
         time.sleep(0.2)
         self.assertFalse(FakeLocalVoice.instances[0].warmed)
+
+    # --- упавшую службу ядро поднимает само (живой случай 28.11.2026) --------
+
+    def test_dead_service_is_started_by_core(self):
+        """Службу погасило обновление и не подняло — ядро обязано заметить это
+        и поднять её само, а не молчать встроенным голосом до перезагрузки."""
+        FakeLocalVoice.health_payload = {}
+        engine = self._engine()
+        started = []
+        engine._start_local_service = lambda: (started.append(True), True)[1]
+        self.assertTrue(engine.kick_local_warmup())
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not started:
+            time.sleep(0.02)
+        self.assertTrue(started, "ядро не попыталось поднять упавшую службу")
+        self.assertFalse(
+            FakeLocalVoice.instances[0].warmed, "греть нечего: службы нет"
+        )
+
+    def test_start_runs_start_script_and_keeps_cooldown(self):
+        import shutil
+        import tempfile
+
+        folder = Path(tempfile.mkdtemp(prefix="kara_voice_start_"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        (folder / "start.ps1").write_text("# запуск службы", encoding="utf-8")
+        engine = self._engine()
+        engine._local = mock.Mock(directory=folder)
+
+        with mock.patch.object(tts_mod.subprocess, "Popen") as popen:
+            self.assertTrue(engine._start_local_service())
+            self.assertFalse(
+                engine._start_local_service(), "второй подъём — только после паузы"
+            )
+        self.assertEqual(popen.call_count, 1, "служба поднимается один раз за паузу")
+        argv = " ".join(str(part) for part in popen.call_args[0][0])
+        self.assertIn("start.ps1", argv)
+
+    def test_without_start_script_there_is_nothing_to_start(self):
+        import shutil
+        import tempfile
+
+        folder = Path(tempfile.mkdtemp(prefix="kara_voice_nostart_"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        engine = self._engine()
+        engine._local = mock.Mock(directory=folder)
+        with mock.patch.object(tts_mod.subprocess, "Popen") as popen:
+            self.assertFalse(engine._start_local_service())
+        popen.assert_not_called()
         self.assertFalse(engine._local_warming)
 
     def test_health_is_checked_no_more_than_once_per_interval(self):

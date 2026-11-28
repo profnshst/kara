@@ -587,13 +587,64 @@ class ScriptPolicyTests(KaraTestCase, unittest.TestCase):
         self.assertIn("browser", text)
         self.assertEqual(self.calls, [])
 
+    # --- чтение файлов и памяти (просьба владельца 28.11.2026) --------------
+
+    def test_file_read_is_allowed(self):
+        """Читающие файловые инструменты сценарию можно."""
+        for name, args in (
+            ("read_file", {"path": "заметки.txt"}),
+            ("list_dir", {"path": "."}),
+            ("find_files", {"name": "*.pdf"}),
+        ):
+            with self.subTest(name=name):
+                kara = self._kara()
+                ok, text = self._call(kara, name, args)
+                self.assertTrue(ok, text)
+                self.assertEqual(self.calls, [(name, args)])
+
+    def test_file_write_is_refused(self):
+        """А запись файла — нельзя: сценарий только читает."""
+        kara = self._kara()
+        ok, text = self._call(kara, "write_file", {"path": "x.txt", "content": "нет"})
+        self.assertFalse(ok)
+        self.assertIn("read_file", text)
+        self.assertEqual(self.calls, [], "запись не должна вызываться")
+
+    def test_memory_recall_is_allowed(self):
+        kara = self._kara()
+        ok, text = self._call(kara, "remember", {"action": "recall", "text": "танки"})
+        self.assertTrue(ok, text)
+        self.assertEqual(self.calls, [("remember", {"action": "recall", "text": "танки"})])
+
+    def test_memory_write_is_refused(self):
+        for action in ("add", "replace", "forget"):
+            with self.subTest(action=action):
+                kara = self._kara()
+                ok, text = self._call(kara, "remember", {"action": action, "text": "факт"})
+                self.assertFalse(ok)
+                self.assertIn(action, text)
+                self.assertEqual(self.calls, [], "память нельзя менять из сценария")
+
+    def test_list_tools_names_files_and_memory(self):
+        ok, text = self._call(self._kara(), "_list_tools")
+        allowed = json.loads(text)
+        self.assertEqual(sorted(allowed["remember"]), ["list", "recall"])
+        for name in ("read_file", "list_dir", "find_files"):
+            self.assertIn(name, allowed)
+            self.assertEqual(allowed[name], [], "у читающих инструментов действий нет")
+
     def test_actions_policy_has_no_destructive_entries(self):
         """Политика не должна незаметно расшириться до пишущих действий."""
+        forbidden = {
+            "submit", "click", "click_text", "screenshot",
+            "type",  # ввод текста в поле — тоже запись
+            "add", "replace", "forget",  # запись и удаление в памяти
+        }
         for name, actions in main_mod.Kara.SCRIPT_TOOL_ACTIONS.items():
             for action in actions:
                 self.assertNotIn(
                     action,
-                    {"submit", "click", "click_text", "screenshot"},
+                    forbidden,
                     "%s:%s — пишущее действие в политике сценариев" % (name, action),
                 )
 

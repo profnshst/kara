@@ -305,5 +305,37 @@ class ToolOutputToWindow(unittest.TestCase):
         self.assertEqual(posted, [])
 
 
+class CommandEnvironment(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """`python` в командах обязан находиться (просьба владельца 28.11.2026).
+
+    Живая жалоба Кары: «команда python в системе вообще не находится» — каталога
+    своего интерпретатора в PATH не было, и `python script.py` падал.
+    """
+
+    def test_own_python_dir_goes_first_in_path(self):
+        env = builtin.command_env()
+        folder = str(Path(sys.executable).parent)
+        self.assertTrue(env["PATH"].lower().startswith(folder.lower()), env["PATH"][:200])
+        self.assertEqual(env["KARA_PYTHON"], sys.executable)
+
+    def test_old_path_is_kept(self):
+        """Свой каталог ставим ПЕРВЫМ, чужой PATH не выбрасываем."""
+        with mock.patch.dict(builtin.os.environ, {"PATH": r"C:\Windows\System32"}):
+            env = builtin.command_env()
+        self.assertIn(r"C:\Windows\System32", env["PATH"])
+
+    def test_path_is_not_duplicated(self):
+        env = builtin.command_env()
+        again = builtin.command_env()
+        self.assertEqual(env["PATH"].lower().count(str(Path(sys.executable).parent).lower()), 1)
+        self.assertEqual(again["PATH"], env["PATH"])
+
+    def test_python_really_runs_in_a_command(self):
+        """Настоящая проверка: команда `python` доходит до интерпретатора."""
+        ctx = ToolContext(workdir=self.tmp, mode=MODE_SANDBOX)
+        out = builtin.run_command({"command": 'python -c "print(6*7)"'}, ctx)
+        self.assertIn("42", out, "python не нашёлся в PATH команды: %r" % out)
+
+
 if __name__ == "__main__":
     unittest.main()

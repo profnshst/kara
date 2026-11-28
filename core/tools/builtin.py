@@ -14,6 +14,7 @@ import re
 import shutil
 import string
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -197,6 +198,35 @@ def check_pwsh_features(command: str) -> str:
     return ""
 
 
+def command_env() -> dict:
+    """Окружение для команд: чтобы ``python`` в них находился.
+
+    Живая просьба владельца 28.11.2026 (через Кару): «команда python в системе
+    вообще не находится». Кара живёт на своём Python, но его каталога нет в PATH,
+    поэтому ``python script.py`` падал с «команда не найдена».
+
+    Здесь каталог СВОЕГО интерпретатора ставится в начало PATH, а сам путь
+    отдаётся переменной ``KARA_PYTHON``. Чужой Python в PATH не отбираем: свой
+    ставим первым, остальное остаётся как было.
+
+    Оговорка, которую надо знать: этот Python ИЗОЛИРОВАННЫЙ (рядом с ним
+    ``python312._pth``) — сторонних пакетов он не видит, и ``import kara_tools``
+    из обычной команды не сработает: клиента подключает только инструмент
+    ``run_script``. Для кода, который зовёт инструменты Кары, нужен он.
+    """
+    env = dict(os.environ)
+    try:
+        exe = Path(sys.executable)
+    except Exception:  # noqa: BLE001 — без своего пути живём как раньше
+        return env
+    folder = str(exe.parent)
+    path = env.get("PATH") or ""
+    if folder.lower() not in path.lower():
+        env["PATH"] = folder + os.pathsep + path if path else folder
+    env["KARA_PYTHON"] = str(exe)
+    return env
+
+
 def _launch_command(command: str, workdir: str):
     """Запускает команду, не портя её аргументы.
 
@@ -211,11 +241,13 @@ def _launch_command(command: str, workdir: str):
     Во всех случаях команда выполняется в рабочей папке (`cwd`).
     """
     exe = _powershell_exe()
+    env = command_env()
     head = command.lstrip().lower()
     if head.startswith(("powershell", "pwsh")):
         return subprocess.Popen(
             _rewrite_powershell_head(command, exe),
             cwd=workdir,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -224,6 +256,7 @@ def _launch_command(command: str, workdir: str):
         return subprocess.Popen(
             [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
             cwd=workdir,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -231,6 +264,7 @@ def _launch_command(command: str, workdir: str):
     return subprocess.Popen(
         command,
         cwd=workdir,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         shell=True,
@@ -749,7 +783,10 @@ def register_builtin() -> None:
                 "PowerShell: если в команде есть «$» или командлеты, она запускается "
                 "в PowerShell и переменные доходят целыми. Работает в пределах "
                 "выданного пользователем доступа; разрушительные команды выполняются "
-                "только после подтверждения. Возвращает stdout, stderr и код возврата."
+                "только после подтверждения. Возвращает stdout, stderr и код возврата. "
+                "Команда python — это Python самой Кары (её каталог добавлен в PATH, "
+                "путь лежит в KARA_PYTHON): он ИЗОЛИРОВАННЫЙ, сторонних пакетов не "
+                "видит, а чтобы сценарий звал инструменты Кары, нужен run_script."
             ),
             parameters={
                 "type": "object",

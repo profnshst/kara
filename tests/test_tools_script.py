@@ -409,6 +409,43 @@ class RunScriptExecutionTests(KaraTestCase, unittest.TestCase):
         result = self._run("print('итог: 3 ссылки')")
         self.assertIn("итог: 3 ссылки", result)
 
+    def test_script_runs_as_main(self):
+        """Сценарий выполняется как главный модуль: так его и писал человек."""
+        result = self._run("print('имя:', __name__)")
+        self.assertIn("__main__", result)
+
+    def test_client_importable_when_python_ignores_pythonpath(self):
+        """Живой случай 28.11.2026 (нашла Кара): у поставленного Python рядом
+        лежит ``._pth``, интерпретатор идёт в изолированном режиме и PYTHONPATH
+        ИГНОРИРУЕТ — сценарий падал с «модуль kara_tools не найден», хотя файл
+        был скопирован рядом. Проверяем ровно это: запуск с ``-I`` (полная
+        изоляция) обязан найти клиента. Метка латинская: в ``-I`` игнорируются и
+        переменные кодировки, а суть проверки — импорт, не кодировка.
+        """
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        folder = Path(tempfile.mkdtemp(prefix="kara_script_import_"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        wrapper = script_mod._prepare(
+            folder, "import kara_tools\nprint('client-ok', kara_tools.ROLE_SCRIPT)"
+        )
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, "-I", str(wrapper)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("client-ok script", proc.stdout)
+
     def test_empty_script_is_refused(self):
         from core.tools.registry import ToolError
 

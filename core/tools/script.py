@@ -38,6 +38,24 @@ _BRIDGE = {"port": 0, "token": ""}
 #: Имя клиента рядом со сценарием: сценарий пишет ``import kara_tools``.
 CLIENT_NAME = "kara_tools.py"
 
+#: Обёртка запуска. Нужна из-за ИЗОЛИРОВАННОГО режима поставленного Python:
+#: рядом с ``python.exe`` лежит ``python312._pth``, и такой интерпретатор
+#: игнорирует ``PYTHONPATH`` (``sys.flags.isolated == 1``) — на этом живой
+#: сценарий Кары 28.11.2026 падал с «модуль kara_tools не найден», хотя файл был
+#: скопирован рядом. Обёртка добавляет каталог сценария в ``sys.path`` явно и
+#: выполняет ``script.py`` как главный модуль: работает и в изолированном режиме,
+#: и в обычном.
+WRAPPER_NAME = "_kara_run_script.py"
+WRAPPER_SOURCE = '''import os
+import runpy
+import sys
+
+folder = os.path.dirname(os.path.abspath(__file__))
+if folder not in sys.path:
+    sys.path.insert(0, folder)
+runpy.run_path(os.path.join(folder, "script.py"), run_name="__main__")
+'''
+
 
 def configure(port: int = 0, token: str = "") -> None:
     """Запоминает, куда сценарию подключаться. Зовёт ядро после создания моста."""
@@ -50,6 +68,15 @@ def _client_source() -> str:
     return Path(__file__).with_name(CLIENT_NAME).read_text(encoding="utf-8")
 
 
+def _prepare(folder: Path, script: str) -> Path:
+    """Раскладывает в каталоге сценарий, клиента и обёртку; отдаёт путь обёртки."""
+    (folder / "script.py").write_text(script, encoding="utf-8")
+    (folder / CLIENT_NAME).write_text(_client_source(), encoding="utf-8")
+    wrapper = folder / WRAPPER_NAME
+    wrapper.write_text(WRAPPER_SOURCE, encoding="utf-8")
+    return wrapper
+
+
 def _run(script: str, ctx, timeout: float) -> str:
     """Запускает сценарий отдельным процессом и возвращает его вывод."""
     if ctx.cancelled():
@@ -57,15 +84,17 @@ def _run(script: str, ctx, timeout: float) -> str:
     workdir = Path(ctx.workdir)
     folder = Path(tempfile.mkdtemp(prefix="kara_script_"))
     try:
-        target = folder / "script.py"
-        target.write_text(script, encoding="utf-8")
-        (folder / CLIENT_NAME).write_text(_client_source(), encoding="utf-8")
+        target = _prepare(folder, script)
         env = dict(os.environ)
         env["PYTHONPATH"] = str(folder) + (
             os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
         )
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        #: Каталог клиента отдельной переменной: сценарий может дописать его в
+        #: sys.path сам, если запускает ещё один Python (в изолированном режиме
+        #: одного PYTHONPATH мало — см. пояснение к WRAPPER_NAME).
+        env["KARA_TOOLS_DIR"] = str(folder)
         if _BRIDGE["port"]:
             env["KARA_BRIDGE_PORT"] = str(_BRIDGE["port"])
         if _BRIDGE["token"]:
@@ -173,6 +202,8 @@ def register_script() -> None:
                 "search. "
                 "Всё, что нужно вернуть, печатай через print() — модели уходит только вывод. "
                 "Пишущие действия (submit, click, type) из сценария запрещены. "
+                "Python в системе искать НЕ нужно: сценарий запускает сам инструмент, "
+                "и модуль kara_tools уже подключён — просто напиши import kara_tools. "
                 "Требует подтверждения человека."
             ),
             parameters={
@@ -183,7 +214,7 @@ def register_script() -> None:
                         "description": (
                             "Код на Python. Инструменты зовутся так: "
                             "import kara_tools; kara_tools.call('browser', action='list', tab=0). "
-                            "Печатай итог через print()."
+                            "Печатай итог через print(). Ничего доустанавливать не надо."
                         ),
                     },
                     "timeout": {

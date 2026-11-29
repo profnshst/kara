@@ -449,7 +449,14 @@ class StartAndCloseTests(BrowserTestBase, unittest.TestCase):
                 quiet.start()
         self.assertIn("restart=True", str(caught.exception))
         self.assertEqual(self.subprocess.popen_calls, [])
-        self.assertEqual(self.subprocess.run_calls, [], "postоронние процессы не убиваем")
+        # Опрос процессов (Get-CimInstance) — только ЧТЕНИЕ: он ищет порт нашего
+        # окна по каталогу профиля. Запрещено другое — убивать чужие окна.
+        kills = [
+            call
+            for call in self.subprocess.run_calls
+            if "taskkill" in " ".join(str(part) for part in call)
+        ]
+        self.assertEqual(kills, [], "посторонние процессы не убиваем")
 
     def test_start_attaches_to_running_cdp_without_killing(self):
         with mock.patch.object(browser, "edge_running", lambda: True):

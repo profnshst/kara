@@ -75,6 +75,9 @@ SELECT_MAX_BYTES = 12_000
 #: Сколько свежих фактов добавляем, даже если они не совпали с вопросом:
 #: страховка от «спросил другими словами — Кара ничего не вспомнила».
 SELECT_FLOOR_FACTS = 5
+#: Сколько фактов добавляет семантический поиск (по смыслу, а не по словам).
+#: Немного: это догадка, и она не должна вытеснять точные совпадения.
+SEMANTIC_HITS = 4
 #: Слова короче этого в вопросе не считаем значимыми.
 SELECT_MIN_WORD = 4
 #: С какого совпадения слов факт считается «почти тем же самым». 0.8 — нарочно
@@ -328,6 +331,14 @@ def select(question: str = "") -> str:
             if fact in seen:
                 continue
             if words and _word_hits(words, fact):
+                chosen.append(fact)
+                seen.add(fact)
+    # По смыслу: то, что слова не поймали («планы на выходные» → «в субботу
+    # рыбалка»). Только текущая память: архивные факты в промпт не тащим, иначе
+    # «забытое» возвращалось бы само. Нет индекса или модели — путь прежний.
+    if words:
+        for _score, fact in _semantic_hits(question, SEMANTIC_HITS):
+            if fact not in seen:
                 chosen.append(fact)
                 seen.add(fact)
     if len(chosen) < SELECT_FLOOR_FACTS:
@@ -732,6 +743,22 @@ def archive_stats() -> str:
     )
 
 
+def _semantic_hits(query: str, limit: int, kind: str = "memory") -> list:
+    """Похожие по смыслу фрагменты: [(похожесть, текст)].
+
+    Модуль индекса подключаем лениво: без модели и без индекса память обязана
+    работать как раньше, по словам. Любая его ошибка — не повод терять память.
+    ``kind`` — «memory» (текущие факты, для промпта) или «archive» (прошлые копии).
+    """
+    try:
+        from . import memory_index
+
+        return memory_index.search(query, limit=limit, kind=kind)
+    except Exception as e:  # noqa: BLE001 — семантика не важнее памяти
+        _log.debug("Семантический поиск не сработал: %s", e.__class__.__name__)
+        return []
+
+
 def _recall_hits(words: set, facts_list: list, limit: int) -> list:
     """Факты, в которых есть слова запроса. Сортировка — по числу совпадений."""
     scored = []
@@ -775,6 +802,7 @@ def recall(query: str = "", deep: bool = False) -> str:
 
     Ничего не меняет. Текущая память ищется ВСЕГДА (в промпт попадает лишь
     выборка), архив — по запросу или если в текущей памяти ничего не нашлось.
+    Кроме слов работает и смысл: «планы на выходные» находит «в субботу рыбалка».
     """
     words = _question_words(str(query or ""))
     if not words:
@@ -784,6 +812,14 @@ def recall(query: str = "", deep: bool = False) -> str:
     if hits:
         parts.append("В текущей памяти:")
         parts.extend("- " + fact for fact in hits)
+    semantic = [
+        fact for _score, fact in _semantic_hits(query, SEMANTIC_HITS) if fact not in hits
+    ]
+    if semantic:
+        # Отдельным разделом: человек видит, что это догадка по смыслу, а не
+        # точное совпадение слов.
+        parts.append("Похоже по смыслу:")
+        parts.extend("- " + fact for fact in semantic)
     if deep or not hits:
         archived = _archive_recall(words, RECALL_MAX_HITS)
         if archived and hits:
@@ -795,6 +831,16 @@ def recall(query: str = "", deep: bool = False) -> str:
                 for date, fact in archived
                 if _normalize(fact).casefold() not in known
             ]
+        if not archived and deep:
+            # Словами в архиве не нашлось — пробуем по смыслу: месяцы истории
+            # пересказываются иначе, чем записаны.
+            guessed = [
+                fact
+                for _score, fact in _semantic_hits(query, SEMANTIC_HITS, kind="archive")
+            ]
+            if guessed:
+                parts.append("Похоже по смыслу в прошлых копиях:")
+                parts.extend("- " + fact for fact in guessed)
         if archived:
             parts.append("В прошлых копиях памяти:")
             parts.extend("- [%s] %s" % (date, fact) for date, fact in archived)

@@ -543,5 +543,132 @@ class OwnWindowTests(KaraTestCase, unittest.TestCase):
         self.assertNotIn("--headless=new", args)
 
 
+class OwnWindowPortTests(BrowserTestBase, unittest.TestCase):
+    """Своё окно Edge переживает смерть Кары — порт обязан находиться.
+
+    Живая находка 29.11.2026: Кару убили (обновление, снятие процесса), её окно
+    Edge осталось открытым. Edge НЕ пишет DevToolsActivePort, когда порт задан
+    явно, поэтому новый запуск порт не находил, поднимал второе окно (оно
+    передавало команду старому и выходило с кодом 0) и трижды падал — браузер не
+    работал до закрытия окна руками.
+    """
+
+    def test_marker_round_trip(self):
+        folder = str(self.profile_root)
+        browser._write_port_marker(folder, 45678)
+        self.assertEqual(browser._read_port_marker(folder), 45678)
+        browser._drop_port_marker(folder)
+        self.assertIsNone(browser._read_port_marker(folder), "метка должна сниматься")
+
+    def test_broken_marker_is_ignored(self):
+        self.profile_root.mkdir(parents=True, exist_ok=True)
+        (self.profile_root / browser.EDGE_PORT_FILE).write_text("мусор\n", encoding="utf-8")
+        self.assertIsNone(browser._read_port_marker(str(self.profile_root)))
+
+    def test_marker_port_is_a_candidate(self):
+        browser._write_port_marker(str(self.profile_root), 45678)
+        self.assertIn(45678, self.browser._candidate_ports())
+
+    def test_launch_writes_the_marker(self):
+        self.browser.start()
+        self.assertEqual(
+            browser._read_port_marker(str(self.profile_root)),
+            self.fake.port,
+            "после удачного запуска порт должен быть записан",
+        )
+
+    def test_close_drops_the_marker_of_our_window(self):
+        self.browser.start()
+        self.assertIsNotNone(browser._read_port_marker(str(self.profile_root)))
+        self.browser.close()
+        self.assertIsNone(
+            browser._read_port_marker(str(self.profile_root)),
+            "своё окно закрыто — метка больше не наша",
+        )
+
+    def test_attach_by_marker_does_not_launch_a_second_window(self):
+        browser._write_port_marker(str(self.profile_root), self.fake.port)
+        fresh = browser.Browser(port=0, timeout=self.timeout)
+        self.addCleanup(fresh.close)
+        with mock.patch.object(browser, "edge_running", lambda: True), mock.patch.object(
+            browser.Browser, "_launch"
+        ) as launch:
+            fresh.start()
+        launch.assert_not_called()
+        self.assertEqual(fresh.port, self.fake.port)
+        self.assertFalse(fresh._started_by_us, "подключились к чужому запуску")
+
+    def test_attach_falls_back_to_process_scan(self):
+        """Окно подняла ПРЕДЫДУЩАЯ версия Кары: метки нет, порт ищем у Windows."""
+        asked = []
+
+        def scan(folder):
+            asked.append(folder)
+            return [self.fake.port]
+
+        fresh = browser.Browser(port=0, timeout=self.timeout)
+        self.addCleanup(fresh.close)
+        with mock.patch.object(browser, "_ports_from_running_edge", scan):
+            self.assertTrue(fresh._attach_running())
+        self.assertTrue(asked, "опрос процессов не состоялся")
+        self.assertEqual(fresh.port, self.fake.port)
+
+    def test_attach_returns_to_the_same_tab(self):
+        """После перезапуска Кары возвращаемся в ТУ САМУЮ вкладку, а не в любую."""
+        self.fake._targets["T-mine"] = {"title": "Example", "url": "https://example.com/"}
+        browser._write_port_marker(str(self.profile_root), self.fake.port, "T-mine")
+        fresh = browser.Browser(port=0, timeout=self.timeout)
+        self.addCleanup(fresh.close)
+        with mock.patch.dict(
+            "os.environ", {"KARA_EDGE_USER_DATA_DIR": str(self.profile_root)}
+        ):
+            self.assertTrue(fresh._attach_running())
+        self.assertEqual(fresh._target_id, "T-mine")
+        self.assertIn("T-mine", fresh._owned)
+
+    def test_attach_does_not_grab_a_random_tab(self):
+        """Вкладка не записана — не хватаем первую попавшуюся: прочитаем не то.
+
+        Живая проверка 29.11.2026: подхватилась старая выдача поиска из окна Кары.
+        """
+        self.fake._targets["T-other"] = {"title": "Старая выдача", "url": "https://search.example/"}
+        browser._write_port_marker(str(self.profile_root), self.fake.port)
+        fresh = browser.Browser(port=0, timeout=self.timeout)
+        self.addCleanup(fresh.close)
+        with mock.patch.dict(
+            "os.environ", {"KARA_EDGE_USER_DATA_DIR": str(self.profile_root)}
+        ):
+            self.assertTrue(fresh._attach_running())
+        self.assertIsNone(fresh._target_id)
+        self.assertEqual(fresh._owned, set())
+
+    def test_remember_target_records_the_tab(self):
+        """Вкладку запоминаем при действии — иначе возвращаться некуда."""
+        self.browser.start()
+        self.browser._remember_target("T-42")
+        self.assertEqual(browser._read_marker_target(str(self.profile_root)), "T-42")
+        self.assertEqual(browser._read_port_marker(str(self.profile_root)), self.fake.port)
+
+    def test_new_port_keeps_the_remembered_tab(self):
+        browser._write_port_marker(str(self.profile_root), 1111, "T-7")
+        browser._write_port_marker(str(self.profile_root), 2222)
+        self.assertEqual(browser._read_port_marker(str(self.profile_root)), 2222)
+        self.assertEqual(browser._read_marker_target(str(self.profile_root)), "T-7")
+
+    def test_parse_edge_ports_takes_only_our_profile(self):
+        profile = str(self.profile_root)
+        lines = [
+            '"C:\\fake\\msedge.exe" --remote-debugging-port=49989 --user-data-dir=%s --profile-directory=Default' % profile,
+            '"C:\\fake\\msedge.exe" --remote-debugging-port=1234 --user-data-dir=C:\\Other\\profile',
+            '"C:\\fake\\msedge.exe" --user-data-dir=%s' % profile,
+            "C:\\fake\\msedge.exe --type=gpu-process --user-data-dir=%s" % profile,
+        ]
+        self.assertEqual(browser._parse_edge_ports(lines, profile), [49989])
+
+    def test_parse_edge_ports_ignores_empty_input(self):
+        self.assertEqual(browser._parse_edge_ports([], str(self.profile_root)), [])
+        self.assertEqual(browser._parse_edge_ports([""], str(self.profile_root)), [])
+
+
 if __name__ == "__main__":
     unittest.main()

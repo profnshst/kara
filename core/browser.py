@@ -80,6 +80,12 @@ DEFAULT_TIMEOUT = 20.0
 MAX_HTML_CHARS = 200_000
 PORT_WAIT_STEP = 0.15
 ACTIVE_PORT_FILE = "DevToolsActivePort"
+#: Своя метка с портом НАШЕГО окна Edge. Edge пишет DevToolsActivePort только
+#: когда порт выбирает сам; при явном `--remote-debugging-port` файла нет. Из-за
+#: этого после перезапуска (или обновления) Кары о порте знал только живой
+#: процесс: новое окно Edge получало команду, передавало её старому и выходило с
+#: кодом 0, а браузер «не открывался» до закрытия окна руками (находка 29.11.2026).
+EDGE_PORT_FILE = "kara-edge-port"
 EDGE_EXE = "msedge.exe"
 #: Процессы, которые НЕ Edge, хотя имя начинается с «msedge». WebView2 живёт на
 #: машине постоянно (виджеты Windows, Teams, Office) и к Edge отношения не имеет;
@@ -650,6 +656,120 @@ def _read_active_port(folder: str):
         return None
 
 
+def _write_port_marker(folder: str, port: int, target_id: str = None) -> bool:
+    """Запоминает порт (и вкладку) нашего окна Edge рядом с профилем.
+
+    Формат — две строки: порт и идентификатор вкладки, которой Кара пользовалась.
+    Вкладка нужна, чтобы после перезапуска вернуться ИМЕННО в неё, а не открыть
+    случайную из десятка (см. _remember_target). ``target_id=None`` — сохранить
+    уже записанную вкладку.
+    """
+    if not folder:
+        return False
+    if target_id is None:
+        target_id = _read_marker_target(folder) or ""
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, EDGE_PORT_FILE), "w", encoding="utf-8") as handle:
+            handle.write("%d\n%s\n" % (int(port), str(target_id)))
+    except OSError as e:  # noqa: BLE001 — метка не важнее работы
+        _log.debug("Метку порта Edge записать не удалось: %s", e.__class__.__name__)
+        return False
+    return True
+
+
+def _read_port_marker(folder: str):
+    """Порт из нашей метки; None — если метки нет или она испорчена."""
+    if not folder:
+        return None
+    try:
+        with open(
+            os.path.join(folder, EDGE_PORT_FILE), "r", encoding="utf-8", errors="replace"
+        ) as handle:
+            first = handle.readline().strip()
+        return int(first) if first else None
+    except (OSError, ValueError):
+        return None
+
+
+def _read_marker_target(folder: str) -> str:
+    """Идентификатор вкладки из метки: куда Кара вернётся после перезапуска."""
+    if not folder:
+        return ""
+    try:
+        with open(
+            os.path.join(folder, EDGE_PORT_FILE), "r", encoding="utf-8", errors="replace"
+        ) as handle:
+            handle.readline()
+            return handle.readline().strip()
+    except OSError:
+        return ""
+
+
+def _drop_port_marker(folder: str) -> None:
+    """Убирает метку: наше окно закрыто, порт больше не наш."""
+    if not folder:
+        return
+    try:
+        os.remove(os.path.join(folder, EDGE_PORT_FILE))
+    except OSError:
+        pass
+
+
+def _parse_edge_ports(lines, data_dir: str) -> list:
+    """Порты Edge из командных строк процессов — только с НАШИМ каталогом профиля.
+
+    Отдельная чистая функция (без опроса Windows), чтобы её можно было проверить
+    тестом: строки приходят как есть, включая кавычки и разный регистр.
+    """
+    needle = os.path.normcase(os.path.abspath(data_dir)).replace("/", "\\")
+    ports: list = []
+    for line in lines:
+        low = os.path.normcase(str(line)).replace("/", "\\")
+        if needle not in low:
+            continue
+        match = re.search(r"--remote-debugging-port=(\d+)", low)
+        if not match:
+            continue
+        port = int(match.group(1))
+        if port not in ports:
+            ports.append(port)
+    return ports
+
+
+def _ports_from_running_edge(data_dir: str) -> list:
+    """Спрашивает у Windows, с каким портом запущено НАШЕ окно Edge.
+
+    Дороже чтения файлов (запуск PowerShell), поэтому зовётся только когда
+    дешёвые источники не помогли: окно живо, а порт неизвестен — например, его
+    запустила ПРЕДЫДУЩАЯ версия Кары, которая метку ещё не писала.
+    """
+    if os.name != "nt" or not data_dir:
+        return []
+    script = (
+        "Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
+        "Where-Object { $_.CommandLine } | ForEach-Object { $_.CommandLine }" % EDGE_EXE
+    )
+    try:
+        done = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as e:  # noqa: BLE001
+        _log.debug("Опрос процессов Edge не удался: %s", e.__class__.__name__)
+        return []
+    # getattr — на случай подменённого subprocess в тестах и старых сборок:
+    # отсутствие вывода не должно ронять старт браузера.
+    ports = _parse_edge_ports(str(getattr(done, "stdout", "") or "").splitlines(), data_dir)
+    if ports:
+        _log.info("Порт живого окна Edge найден по процессу: %d", ports[0])
+    return ports
+
+
 def _short(error) -> str:
     """Короткое описание исключения без простыней трейсбека."""
     text = " ".join(str(error).split())
@@ -1086,6 +1206,8 @@ class Browser:
         self._enabled = set()
         self._started_by_us = False
         self._data_dir = None
+        #: Вкладка, уже записанная в метку порта (чтобы не писать файл зря).
+        self._marker_target = ""
         #: Перехваченные JSON-ответы сервера (метаданные; тела — по требованию).
         self._net_seen = []
         #: Ответы, которые сервер уже дослал целиком (тело точно есть).
@@ -1150,7 +1272,9 @@ class Browser:
             raise BrowserError(
                 "Edge уже запущен, но его CDP-порт недоступен. "
                 "Чтобы Кара управляла Edge с вашим профилем, нужен перезапуск "
-                "Edge (restart=True) — это закрывает текущие окна."
+                "Edge (restart=True) — это закрывает текущие окна. "
+                "Если открыто ОКНО КАРЫ (её собственный Edge), закрой его: "
+                "после этого Кара поднимет своё окно заново."
             )
         if running and restart:
             _log.warning("Закрываю работающий Edge по restart=True")
@@ -1183,6 +1307,9 @@ class Browser:
                 except BrowserError:
                     pass
                 self._wait_process_exit()
+                # Своё окно закрыто — метка порта больше не наша. Если окно чужое
+                # (мы лишь закрыли свои вкладки), метку не трогаем: оно живо.
+                _drop_port_marker(self._data_dir or user_data_dir())
             else:
                 for target_id in list(self._owned):
                     try:
@@ -1774,6 +1901,12 @@ class Browser:
             port = _read_active_port(folder)
             if port and port not in ports:
                 ports.append(port)
+        # Своя метка: при явном порте Edge файла DevToolsActivePort не пишет,
+        # поэтому после перезапуска Кары только она и помнит, где слушает окно.
+        for folder in (self._data_dir, user_data_dir()):
+            port = _read_port_marker(folder)
+            if port and port not in ports:
+                ports.append(port)
         return ports
 
     def _http_json(self, path: str, timeout: float = None):
@@ -1801,15 +1934,57 @@ class Browser:
         return True
 
     def _attach_running(self) -> bool:
-        """Пробует подключиться к уже запущенному Edge, ничего не ломая."""
+        """Пробует подключиться к уже запущенному Edge, ничего не ломая.
+
+        Сначала дешёвые источники (свой порт, DevToolsActivePort, наша метка), и
+        только если они не помогли — опрос процессов Windows. Так первый же
+        заход после обновления подхватывает окно, которое подняла ПРЕДЫДУЩАЯ
+        версия Кары: она метку ещё не писала, и без опроса порт неизвестен.
+        """
         for port in self._candidate_ports():
             if self._probe(port):
-                self.port = int(port)
-                _log.info("Подключаюсь к уже запущенному Edge (порт %d)", self.port)
-                self._connect()
-                self._started_by_us = False
+                self._adopt(port)
+                return True
+        for port in _ports_from_running_edge(self._data_dir or user_data_dir()):
+            if self._probe(port):
+                self._adopt(port)
                 return True
         return False
+
+    def _adopt(self, port: int) -> None:
+        """Подключается к найденному окну и запоминает порт для следующего раза."""
+        self.port = int(port)
+        _log.info("Подключаюсь к уже запущенному Edge (порт %d)", self.port)
+        self._connect()
+        self._started_by_us = False
+        # Своё окно: вкладки в нём наши, поэтому после перезапуска Кары логично
+        # вернуться на открытую страницу, а не начинать с пустой.
+        if self._explicit_user_dir():
+            self._adopt_current_page()
+        _write_port_marker(self._data_dir or user_data_dir(), self.port)
+
+    def _adopt_current_page(self) -> bool:
+        """Возвращается во вкладку, которой Кара пользовалась до перезапуска.
+
+        Именно СВОЮ вкладку (её идентификатор лежит в метке), а не первую
+        попавшуюся: в окне Кары их может быть много, и «какая-нибудь» означала бы
+        чтение не той страницы. Чужой браузер (владельца) не трогаем вовсе.
+        """
+        saved = _read_marker_target(self._data_dir or user_data_dir())
+        if not saved:
+            return False
+        try:
+            alive = {str(page.get("targetId") or "") for page in self._pages()}
+        except BrowserError as e:
+            _log.debug("Список вкладок не получен: %s", e.__class__.__name__)
+            return False
+        if saved not in alive:
+            return False
+        self._target_id = saved
+        self._owned.add(saved)
+        self._marker_target = saved
+        _log.info("Вернулась во вкладку своего окна Edge")
+        return True
 
     def _launch(self, path: str, data_dir: str = None) -> None:
         if not self.port:
@@ -1841,6 +2016,9 @@ class Browser:
                 raise BrowserError("Не удалось запустить Edge: %s" % _short(e))
             if self._wait_port():
                 self._started_by_us = True
+                # Метка для следующего запуска Кары: окно переживёт её смерть, и
+                # порт нужно будет найти без опроса процессов.
+                _write_port_marker(data_dir, self.port)
                 return
             last = "Edge не открыл CDP-порт %d за %.0f с" % (self.port, self.timeout)
             _log.warning("Попытка %d/%d: %s", attempt, LAUNCH_ATTEMPTS, last)
@@ -2167,7 +2345,23 @@ class Browser:
         if target_id is None:
             self._owned.discard(self._target_id)
             target_id = self._create_page()
+        self._remember_target(target_id)
         return self._attach(target_id)
+
+    def _remember_target(self, target_id: str) -> None:
+        """Запоминает вкладку, которой пользуемся: после перезапуска Кары вернёмся в неё.
+
+        Без этого пришлось бы брать «какую-нибудь» открытую вкладку — а в окне
+        Кары их может быть много, и она прочитала бы не ту страницу (проверено
+        живьём 29.11.2026: подхватилась старая выдача поиска).
+        """
+        if not target_id or target_id == self._marker_target:
+            return
+        folder = self._data_dir or user_data_dir()
+        if not self.port or not folder:
+            return
+        if _write_port_marker(folder, self.port, target_id):
+            self._marker_target = target_id
 
     def _enable(self, session_id: str) -> None:
         if session_id in self._enabled:
@@ -2472,3 +2666,4 @@ class Browser:
         self._started_by_us = False
         self._proc = None
         self._data_dir = None
+        self._marker_target = ""

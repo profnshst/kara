@@ -17,6 +17,11 @@ const CHEST_BONES: Array[String] = ["Bip01 Spine2", "Spine2", "mixamorig:Spine2"
 const HINT := "\nG — андроид-стиль · -/= — бледность · [/] — яркость · M — режим · H — скрыть · %s — диалог (когда окно активно) · Ctrl+Alt+тащи — переместить · Ctrl+Alt+колесо — зум · B — подложка · Esc ×2 — выход · %s — экран · %s — буфер"
 const ANDROID_SHADER := preload("res://preview/android_skin.gdshader")
 const ANDROID_ALPHA_SHADER := preload("res://preview/android_skin_alpha.gdshader")
+#: Буква на бейдже — как в ярлыке программы: «К» внутри кольца индикации
+#: (просьба владельца 29.11.2026). Цвет буквы берётся у кольца — того же цвета
+#: состояния (просьба владельца: «букву сделай того же цвета, что и кольцо»).
+const BADGE_LETTER := "К"
+const BADGE_LETTER_OUTLINE := Color(0.05, 0.08, 0.14, 1.0)
 const BRIDGE_HOST_DEFAULT := "127.0.0.1"
 const BRIDGE_PORT_DEFAULT := "9876"
 # Дефолты настроек — только чтение: в экспортированной сборке res:// недоступен для записи.
@@ -137,6 +142,8 @@ var light_scale := 0.36
 var surface_cache: Array = []
 var led_ring: MeshInstance3D
 var led_mat: StandardMaterial3D
+#: Буква «К» внутри кольца: бейдж вместо голого кольца (как в ярлыке программы).
+var led_label: Label3D
 var face_mesh: MeshInstance3D
 var blink_shape := -1
 var blink_shape2 := -1
@@ -582,6 +589,7 @@ func _load_model(index: int) -> void:
 	avatar = null
 	led_ring = null
 	led_mat = null
+	led_label = null
 	face_mesh = null
 	blink_shape = -1
 	blink_shape2 = -1
@@ -637,6 +645,7 @@ func _model_error(text: String) -> void:
 	face_mesh = null
 	led_ring = null
 	led_mat = null
+	led_label = null
 	win_visible = true
 	win_alpha = 1.0
 	_apply_window_alpha()
@@ -1724,6 +1733,20 @@ func _attach_led(root_node: Node3D) -> void:
 	led_ring.material_override = led_mat
 	led_ring.visible = android_mode
 	att.add_child(led_ring)
+	# Буква «К» внутри кольца — бейдж как в ярлыке программы (просьба владельца
+	# 29.11.2026). Label3D разворачивается к камере сам: читается с любого
+	# ракурса, тогда как кольцо остаётся объёмным и держит цвет состояния.
+	led_label = Label3D.new()
+	led_label.text = BADGE_LETTER
+	led_label.font_size = 128
+	led_label.pixel_size = 0.00016
+	# Цвет проставит _animate_led — тем же, что у кольца. Здесь только стартовый.
+	led_label.modulate = Color.WHITE
+	led_label.outline_size = 18
+	led_label.outline_modulate = BADGE_LETTER_OUTLINE
+	led_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	led_label.double_sided = true
+	led_ring.add_child(led_label)
 	if on_chest:
 		var bone_global: Transform3D = sk.global_transform * sk.get_bone_global_pose(bone_idx)
 		var target: Transform3D = Transform3D(Basis(Vector3(1, 0, 0), -PI / 2), bone_global.origin + Vector3(0.07, 0.06, 0.1))
@@ -2094,6 +2117,10 @@ func _animate_led() -> void:
 	c.a = win_alpha
 	led_mat.albedo_color = c
 	led_mat.emission = c
+	# Буква бейджа — ТОГО ЖЕ цвета, что кольцо (просьба владельца 29.11.2026):
+	# бейдж читается как одно целое и повторяет цвет состояния.
+	if led_label != null:
+		led_label.modulate = c
 
 func _update_hint() -> void:
 	if not model_error.is_empty():

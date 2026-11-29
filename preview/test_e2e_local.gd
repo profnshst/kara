@@ -124,6 +124,9 @@ func _s_model(_delta: float) -> int:
 	_check("face_mesh found", preview.get("face_mesh") != null)
 	_check("skeleton found", preview.get("face_sk") != null)
 	_check("led ring created", preview.get("led_ring") != null)
+	var badge = preview.get("led_label")
+	_check("badge letter created", badge != null and badge.text == "К")
+	_check("badge faces camera", badge != null and badge.billboard == BaseMaterial3D.BILLBOARD_ENABLED)
 	var vs: Array = preview.get("viseme_shapes")
 	var filled := 0
 	for v in vs:

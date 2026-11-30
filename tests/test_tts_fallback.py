@@ -1378,5 +1378,87 @@ class LocalTuningTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         )
 
 
+class CloudRetryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Обрыв службы лечится повтором внутри edge-tts, а не отказом Кары.
+
+    Живая жалоба владельца 30.11.2026: «часто облачный голос отваливается».
+    Замер: с нашими параметрами 1 отказ из 6, ошибка «No audio was received».
+    Причина — до 7.4 edge-tts НЕ повторяла оборванное соединение вовсе, а обрывы
+    у службы идут окнами; каждый обрыв становился отказом и щёлкал предохранителем.
+    """
+
+    def test_client_gets_retry_parameters(self):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        seen = {}
+
+        class FakeCommunicate:
+            def __init__(self, text, voice, **kwargs):
+                seen.update(kwargs)
+
+        import types
+
+        with mock.patch.dict(
+            "sys.modules", {"edge_tts": types.SimpleNamespace(Communicate=FakeCommunicate)}
+        ):
+            engine._communicate("привет")
+        self.assertEqual(seen.get("max_retries"), tts_mod.CLOUD_RETRIES)
+        self.assertEqual(seen.get("retry_delay"), tts_mod.CLOUD_RETRY_DELAY)
+        self.assertEqual(seen.get("receive_timeout"), tts_mod.STREAM_RECEIVE_TIMEOUT)
+
+    def test_old_library_without_retries_still_speaks(self):
+        """Старая edge-tts повторов не знает — облако обязано работать без них."""
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        seen = {}
+
+        class OldCommunicate:
+            def __init__(self, text, voice, boundary=None, connect_timeout=None,
+                         receive_timeout=None):
+                seen["called"] = True
+
+        import types
+
+        with mock.patch.dict(
+            "sys.modules", {"edge_tts": types.SimpleNamespace(Communicate=OldCommunicate)}
+        ):
+            engine._communicate("привет")
+        self.assertTrue(seen.get("called"), "старая версия должна получить вызов")
+
+    def test_outage_classification(self):
+        class NoAudioReceived(Exception):
+            pass
+
+        class Dropped(Exception):
+            close_code = 1006
+
+        self.assertTrue(tts_mod._is_service_outage(None), "пустой ответ — считаем сбоем")
+        self.assertFalse(
+            tts_mod._is_service_outage(NoAudioReceived()),
+            "«голосу нечего сказать» — не сбой службы",
+        )
+        self.assertTrue(tts_mod._is_service_outage(Dropped()), "обрыв соединения — сбой")
+        self.assertTrue(tts_mod._is_service_outage(RuntimeError("сеть")), "сеть — сбой")
+
+    def test_one_bad_phrase_does_not_disable_cloud_for_everyone(self):
+        class NoAudioReceived(Exception):
+            pass
+
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        engine._note_cloud_failure(NoAudioReceived())
+        engine._note_cloud_failure(NoAudioReceived())
+        self.assertFalse(
+            engine.cloud_blocked(),
+            "неудачная фраза не повод выключать облако на минуту для всех",
+        )
+
+    def test_service_outage_still_trips_the_breaker(self):
+        class Dropped(Exception):
+            close_code = 1006
+
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        engine._note_cloud_failure(Dropped())
+        engine._note_cloud_failure(Dropped())
+        self.assertTrue(engine.cloud_blocked(), "сбой службы обязан щёлкать предохранителем")
+
+
 if __name__ == "__main__":
     unittest.main()

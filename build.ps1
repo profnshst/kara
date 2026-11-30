@@ -1,4 +1,4 @@
-﻿# Сборка Kara: стенд установщика + Godot-экспорт + Inno Setup.
+# Сборка Kara: стенд установщика + Godot-экспорт + Inno Setup.
 #
 #   pwsh -File build.ps1                     # полная сборка
 #   pwsh -File build.ps1 -SkipInstaller      # только стенд и экспорт
@@ -270,6 +270,24 @@ if ($RefreshPython) {
     & $devPy -m pip install --no-warn-script-location --upgrade --no-compile `
       --target (Join-Path $stage 'python\Lib\site-packages') nvidia-cublas-cu12 nvidia-cudnn-cu12
     if ($LASTEXITCODE -ne 0) { throw 'pip install CUDA-библиотек не удался' }
+  }
+  # pip с --target старую версию НЕ удаляет: её метаданные остаются рядом, и
+  # `importlib.metadata` показывает СТАРУЮ версию при уже новом коде (проверено
+  # 30.11.2026: edge-tts — код 7.4.1, метаданные 7.3.1; таких пакетов было 14).
+  # Это и мусор в поставке, и враньё в диагностике, поэтому осиротевшие
+  # метаданные убираем: на каждое имя остаётся самая свежая запись.
+  $site = Join-Path $stage 'python\Lib\site-packages'
+  $orphans = @()
+  Get-ChildItem -LiteralPath $site -Directory -Filter '*.dist-info' |
+    Group-Object { $_.Name -replace '-\d.*$', '' } |
+    Where-Object { $_.Count -gt 1 } |
+    ForEach-Object {
+      $keep = $_.Group | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+      $orphans += ($_.Group | Where-Object { $_.FullName -ne $keep.FullName })
+    }
+  if ($orphans.Count -gt 0) {
+    Write-Host ("Осиротевшие метаданные: убираю {0}" -f $orphans.Count)
+    $orphans | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
   }
 }
 & $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice, docx, openpyxl, pypdf, pypdfium2, onnxruntime, numpy, soundfile, uiautomation, deepseek_harness; print('зависимости ок')"

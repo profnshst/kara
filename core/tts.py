@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import http.client
+import inspect
 import json
 import os
 import re
@@ -39,6 +40,30 @@ BREAKER_WINDOW = 30.0   # за какое окно считаем отказы �
 BREAKER_THRESHOLD = 2   # столько отказов в окне открывает предохранитель
 BREAKER_HOLD = 60.0     # сколько не трогаем облако, секунды
 
+
+def _is_service_outage(error) -> bool:
+    """Сбой СЛУЖБЫ (повтор и предохранитель уместны) или «голосу нечего сказать»?
+
+    edge-tts 7.4 различает два вида ``NoAudioReceived`` и кладёт в исключение
+    ``close_code`` (оборванное соединение — служба бросила нас) либо ничего (служба
+    ответила штатно, но аудио нет: тексту или голосу нечего сказать). Первое —
+    транзиентный сбой, второе повтором не лечится и не должно выключать облако
+    для всех остальных фраз.
+
+    ``None`` (пустой ответ без исключения) считаем сбоем: причина неизвестна, а
+    предохранитель защищает от лавины.
+    """
+    if error is None:
+        return True
+    if getattr(error, "close_code", None) is not None:
+        return True
+    name = error.__class__.__name__
+    if name == "ConnectionClosedBeforeAudio":
+        return True
+    if name == "NoAudioReceived":
+        return False
+    return True  # сеть, таймаут, обрыв websocket — сбой службы
+
 # --- обрывы потока: СВОИ таймауты вместо штатных секунд-минут ----------------
 # Причина задержек, найденная 20.11.2026: у edge_tts.Communicate по умолчанию
 # connect_timeout=10 и receive_timeout=60, а Кара эти параметры не задавала.
@@ -49,6 +74,14 @@ BREAKER_HOLD = 60.0     # сколько не трогаем облако, се�
 # Значит свои пределы — секунды: подключение 5 с, чтение 6 с.
 STREAM_CONNECT_TIMEOUT = 5
 STREAM_RECEIVE_TIMEOUT = 6
+#: Сколько раз edge-tts САМ повторяет оборванное соединение и с какой паузой.
+#: До 7.4 библиотека повторов не умела вовсе: каждый обрыв службы (а они идут
+#: окнами — так и написано в её TROUBLESHOOTING) становился отказом Кары, и
+#: предохранитель щёлкал постоянно. Живая жалоба владельца 30.11.2026: «часто
+#: облачный голос отваливается». Повтор внутри библиотеки — самый дешёвый способ:
+#: он не тратит наш виток и не выключает облако.
+CLOUD_RETRIES = 2
+CLOUD_RETRY_DELAY = 0.8
 
 # --- кэш коротких фраз ------------------------------------------------------
 #: Кэшируем ТОЛЬКО короткие реплики. Смысл: служебные и повторяющиеся фразы
@@ -963,13 +996,26 @@ class Tts:
         # Python кэширует модуль, поэтому дальше вызов ничего не стоит.
         import edge_tts
 
-        return edge_tts.Communicate(
-            text,
-            self._voice,
+        options = dict(
             boundary="WordBoundary",
             connect_timeout=STREAM_CONNECT_TIMEOUT,
             receive_timeout=STREAM_RECEIVE_TIMEOUT,
+            max_retries=CLOUD_RETRIES,
+            retry_delay=CLOUD_RETRY_DELAY,
         )
+        # edge-tts до 7.4 повторов не знает. Убираем неподдерживаемые параметры
+        # ЗАРАНЕЕ, по подписи: клиент обязан создаваться ровно в одном месте
+        # (на это есть отдельный тест — иначе таймауты снова разъедутся).
+        try:
+            parameters = inspect.signature(edge_tts.Communicate.__init__).parameters
+            free = any(
+                item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+            )
+            if not free:  # при **kwargs отдаём всё: лишнее отбросит сама библиотека
+                options = {key: value for key, value in options.items() if key in parameters}
+        except (TypeError, ValueError):  # подпись недоступна — отдаём как есть
+            pass
+        return edge_tts.Communicate(text, self._voice, **options)
 
     # --- кэш коротких фраз --------------------------------------------------
 
@@ -1110,8 +1156,23 @@ class Tts:
         self._fail_times = []
         self._blocked_until = 0.0
 
-    def _note_cloud_failure(self) -> None:
-        """Считает отказ облака: два отказа в окне — предохранитель на минуту."""
+    def _note_cloud_failure(self, error=None) -> None:
+        """Считает отказ облака: два отказа в окне — предохранитель на минуту.
+
+        Считаем только СБОИ СЛУЖБЫ. У edge-tts 7.4 два разных вида
+        ``NoAudioReceived``: оборванное соединение (служба бросила нас —
+        транзиентный сбой, повтор помогает) и «служба ответила без аудио» (тексту
+        или голосу нечего сказать — повтор бесполезен). Из-за второго выключать
+        облако на минуту для ВСЕХ фраз нельзя: это не сбой, а одна неудачная
+        фраза. Пустой ответ без исключения по-прежнему считаем отказом: там
+        причина неизвестна, а предохранитель — защита от лавины.
+        """
+        if not _is_service_outage(error):
+            _log.info(
+                "Облако не озвучило фразу (%s) — это не сбой службы, предохранитель не трогаю",
+                error.__class__.__name__,
+            )
+            return
         now = time.monotonic()
         self._fail_times = [t for t in self._fail_times if now - t <= BREAKER_WINDOW]
         self._fail_times.append(now)
@@ -1189,7 +1250,7 @@ class Tts:
                     raise
                 except Exception as e:
                     last = e
-                    self._note_cloud_failure()
+                    self._note_cloud_failure(e)
                 else:
                     if out.stat().st_size > 0:
                         self._note_cloud_success()
@@ -1399,7 +1460,7 @@ class Tts:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 — облако шумит: идём файловым путём
-            self._note_cloud_failure()
+            self._note_cloud_failure(e)
             _log.info(
                 "Поток синтеза не удался (%s) — играю файловым путём",
                 e.__class__.__name__,

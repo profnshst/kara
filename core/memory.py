@@ -488,7 +488,21 @@ def archive_dir() -> Path:
     return target
 
 
+#: Перенос прежней папки архива — единственная ЗАПИСЬ в архив, и зовут её откуда
+#: угодно через archive_dir(), в том числе из фонового сборщика индекса памяти
+#: (core/memory_index.py). Без замка два одновременных переноса теряли копию:
+#: живой прогон 30.11.2026 (test_memory_archive.test_legacy_copy_is_recalled) —
+#: фоновый сборщик читал архив ровно тогда, когда recall переносил старые копии.
+_ARCHIVE_MIGRATE_LOCK = threading.Lock()
+
+
 def _migrate_legacy_archive(target: Path) -> None:
+    """Перенос под замком: вложенная логика — в _migrate_legacy_archive_locked."""
+    with _ARCHIVE_MIGRATE_LOCK:
+        _migrate_legacy_archive_locked(target)
+
+
+def _migrate_legacy_archive_locked(target: Path) -> None:
     """Переносит копии из прежней папки memory-archive в remembrance.
 
     Папку переименовали 22.11.2026 по просьбе владельца. Обновление не должно

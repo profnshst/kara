@@ -126,20 +126,22 @@ class TtsTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(FakeCommunicate.last_kwargs["boundary"], "WordBoundary")
         self.assertEqual(FakeCommunicate.last_kwargs["voice"], "ru-RU-SvetlanaNeural")
 
-    async def test_synth_retries_transient_failure_and_truncates_file(self):
+    async def test_synth_stops_after_first_failure_and_cleans_truncated_file(self):
         # Первая попытка успела записать мусор и оборвалась — как реальный
-        # NoAudioReceived/обрыв сети. Вторая должна дать чистый файл.
+        # NoAudioReceived/обрыв сети. Порог предохранителя теперь ОДИН отказ
+        # (30.11.2026: не ждём повторов, сразу уходим на локальный голос),
+        # поэтому второй попытки не будет, а мусор обязан быть убран.
         FakeCommunicate.scripts = [
             [audio_chunk(b"A" * 400), RuntimeError("обрыв сети")],
             [audio_chunk(b"B" * 200), word_chunk("Да", 0, 2_000_000)],
         ]
         with self.assertLogs("kara.tts", level="WARNING") as logs:
-            path, words = await self.engine.synth_cued("Да")
+            with mock.patch.object(tts, "sapi_available", lambda: False):
+                with self.assertRaises(RuntimeError):
+                    await self.engine.synth_cued("Да")
 
-        self.assertEqual(FakeCommunicate.calls, 2)
-        self.assertEqual(Path(path).read_bytes(), b"B" * 200)
-        self.assertEqual(len(words), 1)
-        self.assertEqual(len(leftovers(self.tempdir)), 1)
+        self.assertEqual(FakeCommunicate.calls, 1, "второй попытки быть не должно")
+        self.assertEqual(leftovers(self.tempdir), [], "обрывок файла обязан быть убран")
         self.assertIn("попытка 1/%d" % tts.ATTEMPTS, "\n".join(logs.output))
 
     async def test_synth_gives_up_and_cleans_up(self):
@@ -151,7 +153,9 @@ class TtsTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(RuntimeError):
                     await self.engine.synth_cued("Проверка")
 
-        self.assertEqual(FakeCommunicate.calls, tts.ATTEMPTS)
+        self.assertEqual(
+            FakeCommunicate.calls, 1, "один отказ открывает предохранитель — повторов нет"
+        )
         self.assertEqual(leftovers(self.tempdir), [])
 
     async def test_synth_treats_empty_audio_as_failure(self):

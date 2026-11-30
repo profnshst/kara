@@ -235,7 +235,7 @@ class SingleAttemptTests(_kara_testbase.KaraTestCase, unittest.TestCase):
                 asyncio.run(self._drain(engine))
 
         text = "\n".join(logs.output)
-        self.assertIn("файловым путём", text)
+        self.assertIn("локальным клоном по фрагментам", text)
         self.assertNotIn("WARNING", text)
 
 
@@ -266,9 +266,15 @@ class BreakerTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
         return boom
 
-    def test_two_attempts_not_three(self):
-        """Файловый путь: две попытки, пауза 0,5–0,7 с (за 0,2 сервис не очнётся)."""
-        self.assertEqual(tts_mod.ATTEMPTS, 2, "попыток должно быть ровно две")
+    def test_one_failed_attempt_then_local_voice(self):
+        """Первый отказ облака сразу уводит на локальный голос.
+
+        Раньше внутри одной фразы было две попытки, и лишь вторая открывала
+        предохранитель: первая неудачная фраза стоила лишних секунд ожидания
+        (живой замер 30.11.2026). Теперь порог — один отказ.
+        """
+        self.assertEqual(tts_mod.ATTEMPTS, 2, "запасной предел попыток остаётся")
+        self.assertEqual(tts_mod.BREAKER_THRESHOLD, 1, "порог предохранителя — один отказ")
         self.assertTrue(
             0.5 <= tts_mod.RETRY_PAUSE <= 0.7,
             "пауза повторa должна быть 0,5–0,7 с: %.2f" % tts_mod.RETRY_PAUSE,
@@ -278,10 +284,13 @@ class BreakerTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         avail, wav = self._sapi()
         with avail, wav:
             asyncio.run(self.engine.synth_cued("проверка"))
-        self.assertEqual(counter["calls"], 2, "облако спросили %d раз вместо 2" % counter["calls"])
+        self.assertEqual(
+            counter["calls"], 1, "облако спросили %d раз вместо 1" % counter["calls"]
+        )
+        self.assertTrue(self.engine.cloud_blocked(), "один отказ обязан открыть предохранитель")
 
-    def test_two_failures_open_breaker_and_next_utterance_skips_cloud(self):
-        """Два отказа в окне → облако не зовём, сразу встроенный голос."""
+    def test_breaker_opens_on_first_failure_and_next_utterance_skips_cloud(self):
+        """Первый отказ → облако не зовём, сразу локальный голос."""
         counter = {"calls": 0}
         self.engine._synth_once = self._cloud_boom(counter)
         avail, wav = self._sapi()
@@ -295,7 +304,7 @@ class BreakerTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
         self.assertEqual(path[-4:], ".wav", "вторая фраза должна звучать встроенным голосом")
         self.assertEqual(counter["calls"], first_calls, "облако всё-таки спросили при открытом предохранителе")
-        self.assertEqual(first_calls, 2)
+        self.assertEqual(first_calls, 1)
         self.assertIn("отключён на 60 с", text)
         Path(path).unlink()
 
@@ -329,27 +338,27 @@ class BreakerTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         Path(path).unlink()
 
     def test_success_resets_failure_counter(self):
-        """Один отказ — не повод: следующий синтез снова идёт в облако."""
-        state = {"calls": 0, "fail_once": True}
+        """Успех облака сбрасывает счётчик отказов и закрывает предохранитель."""
+        state = {"calls": 0}
 
-        async def flaky(text, out):
+        async def ok(text, out):
             state["calls"] += 1
-            if state["fail_once"]:
-                state["fail_once"] = False
-                raise RuntimeError("No audio was received")
             Path(out).write_bytes(b"ID3" + b"\x00" * 16)
             return []
 
-        self.engine._synth_once = flaky
-        with mock.patch.object(tts_mod, "RETRY_PAUSE", 0):
-            path, words = asyncio.run(self.engine.synth_cued("первая"))
-            self.assertFalse(self.engine.cloud_blocked(), "одного отказа мало для предохранителя")
-            self.assertEqual(self.engine._fail_times, [], "успех должен сбросить счётчик")
-            path2, _ = asyncio.run(self.engine.synth_cued("вторая"))
-        self.assertEqual(state["calls"], 3, "вторая фраза должна снова идти в облако")
-        self.assertTrue(path.endswith(".mp3") and path2.endswith(".mp3"))
+        self.engine._synth_once = ok
+        # Один отказ уже был — предохранитель открыт (порог 1).
+        self.engine._note_cloud_failure(RuntimeError("сеть"))
+        self.assertTrue(self.engine.cloud_blocked(), "один отказ обязан открыть предохранитель")
+        self.assertEqual(len(self.engine._fail_times), 1)
+        # Окно истекло: облако снова спрашиваем, и успех всё чистит.
+        self.engine._blocked_until = 0.0
+        path, words = asyncio.run(self.engine.synth_cued("первая"))
+        self.assertFalse(self.engine.cloud_blocked(), "успех обязан закрыть предохранитель")
+        self.assertEqual(self.engine._fail_times, [], "успех должен сбросить счётчик")
+        self.assertEqual(state["calls"], 1, "после окна облако обязано быть спрошено")
+        self.assertTrue(path.endswith(".mp3"))
         Path(path).unlink()
-        Path(path2).unlink()
 
     def test_stream_is_skipped_when_breaker_open(self):
         """Поток тоже не трогает облако при открытом предохранителе."""
@@ -1458,6 +1467,86 @@ class CloudRetryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         engine._note_cloud_failure(Dropped())
         engine._note_cloud_failure(Dropped())
         self.assertTrue(engine.cloud_blocked(), "сбой службы обязан щёлкать предохранителем")
+
+
+class StreamFallbackTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Обрыв облака в потоке → локальный клон ПО ФРАГМЕНТАМ, а не файлом.
+
+    Живой замер 30.11.2026: облако срывалось, ответ уходил в файловый путь, а там
+    клон синтезирует текст целиком — «85,3 с звука» за 81,6 с, то есть 40–90 с
+    тишины до первого звука. Фрагментами первый кусок играется сразу.
+    """
+
+    def _engine(self):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        engine.cache_enabled = False
+        return engine
+
+    def test_cloud_failure_goes_to_local_fragments(self):
+        engine = self._engine()
+        asked = []
+
+        async def boom(text):
+            raise RuntimeError("ConnectionClosedBeforeAudio")
+            yield  # pragma: no cover — это генератор
+
+        async def local(text):
+            asked.append(text)
+            yield "pcm", 24000
+
+        engine._stream_once = boom
+        engine._local_stream = local
+        got = []
+
+        async def drain():
+            async for chunk in engine.synth_stream("Привет, это проверка"):
+                got.append(chunk)
+
+        with mock.patch.object(engine, "cloud_allowed", lambda: True):
+            asyncio.run(drain())
+        self.assertEqual(got, [("pcm", 24000)], "локальный клон не отдал звук")
+        self.assertEqual(asked, ["Привет, это проверка"], "в клон должен уйти весь текст")
+        self.assertFalse(
+            engine.last_stream_broken, "файловый путь не нужен: клон уже отдал звук"
+        )
+
+    def test_broken_mid_stream_still_asks_file_path(self):
+        """Часть уже сыграна — остаток добирает файловый путь, как раньше."""
+        engine = self._engine()
+
+        async def half(text):
+            yield "pcm", 24000
+            raise RuntimeError("ConnectionClosedBeforeAudio")
+
+        engine._stream_once = half
+        got = []
+
+        async def drain():
+            async for chunk in engine.synth_stream("Привет"):
+                got.append(chunk)
+
+        with mock.patch.object(engine, "cloud_allowed", lambda: True):
+            asyncio.run(drain())
+        self.assertEqual(got, [("pcm", 24000)])
+        self.assertTrue(engine.last_stream_broken, "обрыв после звука помечается для остатка")
+
+    def test_stream_path_has_no_library_retries(self):
+        """Поток — быстрая проба: повторов внутри библиотеки у него нет."""
+        self.assertEqual(tts_mod.STREAM_RETRIES, 0)
+        engine = self._engine()
+        seen = {}
+
+        class FakeCommunicate:
+            def __init__(self, text, voice, **kwargs):
+                seen.update(kwargs)
+
+        import types
+
+        with mock.patch.dict(
+            "sys.modules", {"edge_tts": types.SimpleNamespace(Communicate=FakeCommunicate)}
+        ):
+            engine._communicate("привет", retries=tts_mod.STREAM_RETRIES)
+        self.assertEqual(seen.get("max_retries"), 0, "поток обязан падать быстро")
 
 
 if __name__ == "__main__":

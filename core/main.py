@@ -2416,6 +2416,18 @@ class Kara:
         "read_file": frozenset(),
         "list_dir": frozenset(),
         "find_files": frozenset(),
+        # Документы и таблицы (просьба владельца 30.11.2026): сценарий собирает
+        # отчёт за один виток вместо десяти. Чтение — свободно; запись остаётся
+        # с подтверждением ВНУТРИ самого инструмента (create/edit/format и
+        # excel write спрашивают человека сами, как и в обычном пути).
+        "read_document": frozenset(),
+        "create_document": frozenset(),
+        "edit_document": frozenset(),
+        "format_document": frozenset(),
+        "excel": frozenset({"read", "write"}),
+        # Офисный движок: считает формулы и рисует страницы. «download» НЕ
+        # разрешаем: сценарий не должен тянуть 300 МБ втихую.
+        "office": frozenset({"recalculate", "to_pdf", "preview"}),
     }
 
     async def handle_tool_call(self, name: str, args: dict):

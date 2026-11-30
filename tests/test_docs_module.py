@@ -743,13 +743,48 @@ class XlsxTests(DocsTestCase, unittest.TestCase):
             docs.xlsx_read(path, "Нет")
         self.assertIn("Есть", str(ctx.exception))
 
+    def test_big_sheet_is_summarised_not_dumped(self):
+        """Лист на 500 строк отдаётся СВОДКОЙ, а не простынёй.
+
+        Живая жалоба владельца 30.11.2026: «Кара тупит в Excel». До правки в
+        контекст уезжало до 60 000 знаков таблицы, и модель в них тонула.
+        """
+        path = self.tmp / "большая.xlsx"
+        cells = {"A1": "Товар", "B1": "Цена"}
+        for row in range(2, 502):
+            cells["A%d" % row] = "позиция %d" % row
+            cells["B%d" % row] = row * 10
+        docs.xlsx_write(str(path), "Лист", cells)
+        text = docs.xlsx_read(path)
+        self.assertIn("Размер:", text, "нужна строка с размерами листа")
+        self.assertIn("Шапка:", text, "нужна шапка с буквами колонок")
+        self.assertIn("позиция 2", text, "первые строки должны быть видны")
+        self.assertIn("ещё", text, "должна быть пометка, что строк больше")
+        self.assertNotIn("позиция 500", text, "хвост листа в сводку не попадает")
+        self.assertLessEqual(len(text), docs.XLSX_SUMMARY_CHARS + 1, "сводка обязана быть короткой")
+
+    def test_explicit_range_gives_the_rows_asked(self):
+        path = self.tmp / "диапазон2.xlsx"
+        cells = {"A1": "шапка"}
+        for row in range(2, 100):
+            cells["A%d" % row] = "строка %d" % row
+        docs.xlsx_write(str(path), "Лист", cells)
+        text = docs.xlsx_read(path, "Лист", "A50:A52")
+        lines = [line.strip() for line in text.splitlines()]
+        self.assertIn("строка 50", lines)
+        self.assertIn("строка 52", lines)
+        self.assertNotIn("строка 2", lines, "сводка не должна подмешиваться к диапазону")
+
     def test_cell_range(self):
         path = self.tmp / "диапазон.xlsx"
         docs.xlsx_write(str(path), "Лист", {"A1": "a", "B1": "b", "A2": "c", "B2": "d"})
         text = docs.xlsx_read(path, "Лист", "A1:A1")
-        self.assertIn("a", text)
-        self.assertNotIn("b", text)
-        self.assertNotIn("c", text)
+        # Сравниваем СТРОКИ, а не подстроки: в подсказке внизу есть слово
+        # «cell_range», и проверка «нет буквы c» ловила бы её, а не ячейку C.
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        self.assertIn("a", lines, "значение A1 должно быть отдельной строкой")
+        self.assertNotIn("c", lines, "соседняя строка не должна попадать в диапазон")
+        self.assertNotIn("b", lines, "соседняя колонка не должна попадать в диапазон")
 
     def test_multi_cell_range(self):
         path = self.tmp / "диапазон.xlsx"

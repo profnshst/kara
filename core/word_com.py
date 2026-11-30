@@ -356,7 +356,30 @@ def _word_pids_fast() -> list:
     return pids
 
 
-def _word_processes() -> list:
+#: Кэш перечисления процессов Word. Внутри одной операции оно зовётся трижды,
+#: а каждый вызов — tasklist (0,1–0,3 с) плюс CIM (1,2–1,6 с); замер 19.11.2026:
+#: три перечисления ≈ 5,5 с чистых потерь. Список процессов за пару секунд не
+#: меняется, поэтому держим короткий кэш. Для проверки ПОСЛЕ убийства кэш
+#: обходим (`fresh=True`) — там нужна правда, а не память.
+WORD_PROCESSES_TTL = 3.0
+_WORD_PROCESSES_CACHE = {"at": 0.0, "entries": []}
+
+
+def _word_processes(fresh: bool = False) -> list:
+    """Процессы WINWORD.EXE: короткий кэш вокруг дорогого перечисления."""
+    now = time.monotonic()
+    if (
+        not fresh
+        and _WORD_PROCESSES_CACHE["at"]
+        and now - _WORD_PROCESSES_CACHE["at"] < WORD_PROCESSES_TTL
+    ):
+        return list(_WORD_PROCESSES_CACHE["entries"])
+    entries = _word_processes_uncached()
+    _WORD_PROCESSES_CACHE.update(at=now, entries=entries)
+    return list(entries)
+
+
+def _word_processes_uncached() -> list:
     """Список процессов WINWORD.EXE: pid, командная строка, время создания.
 
     Читаем через CIM (без pywin32). Ошибки не поднимаем: это аварийный путь.
@@ -448,7 +471,9 @@ def _kill_word_tree(process, doc_path, started_at, before_pids=None) -> tuple:
             continue
     if killed:
         _log.warning("Аварийно остановлены процессы Word: %s", killed)
-    remaining = _word_pids_to_kill(_word_processes(), doc_path, started_at, before_pids)
+        # Список процессов изменился нашими руками — кэш больше не правда.
+        _WORD_PROCESSES_CACHE.update(at=0.0, entries=[])
+    remaining = _word_pids_to_kill(_word_processes(fresh=True), doc_path, started_at, before_pids)
     return killed, remaining
 
 

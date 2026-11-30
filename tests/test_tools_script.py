@@ -633,6 +633,36 @@ class ScriptPolicyTests(KaraTestCase, unittest.TestCase):
             self.assertIn(name, allowed)
             self.assertEqual(allowed[name], [], "у читающих инструментов действий нет")
 
+    def test_documents_and_office_are_allowed(self):
+        """Сценарий собирает отчёт целиком: документы и таблицы ему доступны.
+
+        Просьба владельца 30.11.2026: «прочитать лист → посчитать → собрать
+        отчёт → оформить → сохранить» одним сценарием вместо десяти витков.
+        """
+        for name, args in (
+            ("read_document", {"name": "отчёт.docx"}),
+            ("create_document", {"file_name": "отчёт.docx", "content": "текст"}),
+            ("edit_document", {"name": "отчёт.docx", "append": "абзац"}),
+            ("format_document", {"name": "отчёт.docx", "format": {"font": "Times"}}),
+            ("excel", {"action": "read", "name": "смета.xlsx"}),
+            ("excel", {"action": "write", "name": "смета.xlsx", "cells": {"A1": 1}}),
+            ("office", {"action": "recalculate", "name": "смета.xlsx"}),
+            ("office", {"action": "to_pdf", "name": "отчёт.docx"}),
+        ):
+            with self.subTest(name=name, action=args.get("action")):
+                kara = self._kara()
+                ok, text = self._call(kara, name, args)
+                self.assertTrue(ok, text)
+                self.assertEqual(self.calls, [(name, args)])
+
+    def test_office_download_is_refused(self):
+        """Сценарий не должен тянуть 300 МБ офисного движка втихую."""
+        kara = self._kara()
+        ok, text = self._call(kara, "office", {"action": "download"})
+        self.assertFalse(ok)
+        self.assertIn("download", text)
+        self.assertEqual(self.calls, [], "скачивание из сценария запрещено")
+
     def test_actions_policy_has_no_destructive_entries(self):
         """Политика не должна незаметно расшириться до пишущих действий."""
         forbidden = {

@@ -442,6 +442,50 @@ class RunWordTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             self.assertIn("cmdline", item)
 
 
+class ProcessEnumerationCacheTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Перечисление процессов Word кэшируется: это 5,5 с на операцию.
+
+    Замер 19.11.2026: внутри одной операции перечисление зовётся трижды, каждый
+    вызов — tasklist (0,1–0,3 с) плюс CIM (1,2–1,6 с). Кэш убирает два из трёх.
+    """
+
+    def setUp(self):
+        super().setUp()
+        word_com._WORD_PROCESSES_CACHE.update(at=0.0, entries=[])
+
+    def test_second_call_uses_cache_and_fresh_bypasses(self):
+        calls = []
+
+        def uncached():
+            calls.append(1)
+            return [{"pid": 4242, "cmdline": "", "started": 0.0}]
+
+        with mock.patch.object(word_com, "_word_processes_uncached", uncached):
+            first = word_com._word_processes()
+            second = word_com._word_processes()
+            fresh = word_com._word_processes(fresh=True)
+        self.assertEqual(first, second)
+        self.assertEqual(fresh, first)
+        self.assertEqual(len(calls), 2, "второй вызов обязан брать кэш, а fresh — нет")
+
+    def test_kill_clears_the_cache(self):
+        """После убийства кэш списка процессов больше не правда."""
+        word_com._WORD_PROCESSES_CACHE.update(at=time.monotonic(), entries=[{"pid": 1}])
+
+        class FakeProcess:
+            pid = 4242
+
+        with mock.patch.object(word_com.subprocess, "run", lambda *a, **k: None), \
+                mock.patch.object(
+                    word_com, "_word_pids_to_kill",
+                    lambda entries, path, started, before=None: ([7], []),
+                ), mock.patch.object(word_com, "_word_processes", lambda fresh=False: []):
+            word_com._kill_word_tree(FakeProcess(), "", time.time(), [])
+        self.assertEqual(
+            word_com._WORD_PROCESSES_CACHE["entries"], [], "кэш обязан очиститься"
+        )
+
+
 @unittest.skipUnless(WORD_INSTALLED, SKIP_WORD)
 class WordLiveTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     """Настоящий Word: поля, содержание, страницы, PDF и оформление."""

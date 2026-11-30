@@ -74,6 +74,11 @@ Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.v
 ; Шелл выбираем в [Code]: pwsh 7, а если его нет — Windows PowerShell.
 Filename: "pwsh.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist; Check: HasPowerShellSeven
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait; Check: HasNoPowerShellSeven
+; Локальный офисный движок (Word/Excel: формулы, PDF, страницы) скачивается при
+; ПЕРВОМ обращении, и это выглядело как «Кара зависла» (жалоба владельца
+; 30.11.2026: «тупит в Word и Excel»). Готовим заранее, отдельной задачей: отказ
+; ничего не ломает — движок скачается при первом обращении, как раньше.
+Filename: "{app}\python\python.exe"; Parameters: """{app}\scripts\prepare_office.py"""; Description: "Подготовить офисный движок для Word/Excel (скачивание ~300 МБ, один раз)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist
 
 [InstallDelete]
 ; Модель аватара раньше лежала и в {app} (90 МБ) — теперь она только внутри PCK

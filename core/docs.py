@@ -38,6 +38,12 @@ _log = log.get("kara.docs")
 DEFAULT_TABLE_STYLE = "Light Grid Accent 1"
 
 MAX_TEXT_CHARS = 60000
+#: Сводка по таблице: сколько строк и колонок показываем и сколько знаков всего.
+#: Лист целиком не выгружаем: модель тонула в тексте и путалась (жалоба
+#: владельца 30.11.2026). Нужен кусок — модель просит диапазон.
+XLSX_PREVIEW_ROWS = 20
+XLSX_PREVIEW_COLS = 12
+XLSX_SUMMARY_CHARS = 4000
 #: Порог размера файла, который берёмся разбирать. Владелец попросил поднять до
 #: 600 МБ: большие сканы и выгрузки встречаются часто, а отказ «файл слишком
 #: большой» раздражает сильнее, чем время на разбор. Помним, что docx/xlsx
@@ -246,12 +252,18 @@ def _save_atomic(target: Path, write) -> None:
             _log.debug("Не смогла убрать временный файл %s", temp)
 
 
-def _clip(text: str) -> str:
-    """Обрезка до MAX_TEXT_CHARS с честной пометкой в конце."""
-    if len(text) <= MAX_TEXT_CHARS:
+def _clip(text: str, limit: int = 0) -> str:
+    """Обрезка до потолка знаков с честной пометкой в конце.
+
+    Потолок читаем В МОМЕНТ ВЫЗОВА (0 — «взять MAX_TEXT_CHARS»): если записать
+    его значением по умолчанию, подмена константы в тестах и настройках
+    перестанет работать — так и вышло при первой правке.
+    """
+    limit = int(limit or MAX_TEXT_CHARS)
+    if len(text) <= limit:
         return text
-    note = "\n\n[показаны первые символы: %d из %d]" % (MAX_TEXT_CHARS, len(text))
-    keep = max(0, MAX_TEXT_CHARS - len(note))
+    note = "\n\n[показаны первые символы: %d из %d]" % (limit, len(text))
+    keep = max(0, limit - len(note))
     return text[:keep] + note
 
 
@@ -1023,7 +1035,14 @@ def _cell_text(value) -> str:
 
 
 def xlsx_read(path: str, sheet: str = None, cell_range: str = None) -> str:
-    """Текст листов xlsx: значения и формулы (формулы — как записаны)."""
+    """Таблица xlsx: КОМПАКТНАЯ сводка (размеры, шапка, первые строки).
+
+    Раньше сюда выгружался весь лист — до 60 000 знаков. Модель получала гору
+    текста, медленно её переваривала и путалась (живая жалоба владельца
+    30.11.2026: «Кара тупит в Excel»). Теперь по умолчанию — сводка: сколько
+    строк и колонок, шапка и первые XLSX_PREVIEW_ROWS строк. Нужен кусок
+    целиком — модель называет cell_range, и он отдаётся как есть.
+    """
     openpyxl = _require_module("openpyxl", "XLSX")
     p = _require_input(path, XLSX_EXTS, "таблицу XLSX")
     try:
@@ -1038,26 +1057,91 @@ def xlsx_read(path: str, sheet: str = None, cell_range: str = None) -> str:
             targets = [sheet]
         else:
             targets = names
-        bounds = None
-        if cell_range is not None:
-            bounds = _range_bounds(cell_range)
-        parts = []
+        bounds = _range_bounds(cell_range) if cell_range is not None else None
+        explicit = bounds is not None
+        parts = ["Файл: %s" % p.name]
+        if len(names) > 1:
+            parts.append("Листы: %s" % ", ".join(names))
         for name in targets:
             worksheet = book[name]
-            parts.append("Лист: %s" % name)
-            row_iter = _sheet_rows(worksheet, bounds)
-            for row in row_iter:
-                cells = [_cell_text(value) for value in row]
-                while cells and not cells[-1]:
-                    cells.pop()
-                if any(cells):
-                    parts.append("\t".join(cells))
-        return _clip("\n".join(parts).strip())
+            if explicit:
+                parts.append("Лист: %s (диапазон %s)" % (name, cell_range))
+            else:
+                parts.append("Лист: %s" % name)
+                parts.append(_sheet_shape(worksheet))
+            rows = _sheet_rows(worksheet, bounds)
+            if explicit:
+                for row in rows:
+                    cells = [_cell_text(value) for value in row]
+                    while cells and not cells[-1]:
+                        cells.pop()
+                    if any(cells):
+                        parts.append("\t".join(cells))
+                continue
+            parts.extend(_preview_lines(rows))
+        parts.append(
+            "Нужны строки целиком — попроси диапазон (cell_range, например «A1:F100»). "
+            "Посчитать формулы — office action=recalculate."
+        )
+        return _clip("\n".join(parts).strip(), XLSX_SUMMARY_CHARS)
     finally:
         try:
             book.close()
         except Exception:
             pass
+
+
+def _sheet_shape(worksheet) -> str:
+    """«A1:F42 — 42 строки, 6 колонок» без чтения всех ячеек."""
+    try:
+        dimension = str(worksheet.calculate_dimension() or "")
+    except Exception:  # noqa: BLE001 — размер не важнее содержимого
+        dimension = ""
+    rows = worksheet.max_row or 0
+    cols = worksheet.max_column or 0
+    if not dimension:
+        return "Размер: строк %s, колонок %s" % (rows or "?", cols or "?")
+    return "Размер: %s (строк %s, колонок %s)" % (dimension, rows or "?", cols or "?")
+
+
+def _preview_lines(rows) -> list:
+    """Шапка и первые строки: то, по чему модель понимает, что за таблица."""
+    lines = []
+    header = None
+    shown = 0
+    total = 0
+    for row in rows:
+        cells = [_cell_text(value) for value in row]
+        while cells and not cells[-1]:
+            cells.pop()
+        if not any(cells):
+            continue
+        total += 1
+        if header is None:
+            header = cells[:XLSX_PREVIEW_COLS]
+            lines.append("Шапка: " + " | ".join(
+                "%s: %s" % (_column_letter(index), value)
+                for index, value in enumerate(header)
+                if value
+            ))
+            continue
+        if shown >= XLSX_PREVIEW_ROWS:
+            continue
+        lines.append("\t".join(cells[:XLSX_PREVIEW_COLS]))
+        shown += 1
+    if total > shown + 1:
+        lines.append("… ещё %d строк (показаны первые %d)" % (total - shown - 1, shown))
+    return lines
+
+
+def _column_letter(index: int) -> str:
+    """Номер колонки → буква: 0 → A, 25 → Z, 26 → AA."""
+    letter = ""
+    number = int(index) + 1
+    while number > 0:
+        number, remainder = divmod(number - 1, 26)
+        letter = chr(ord("A") + remainder) + letter
+    return letter
 
 
 def _range_bounds(cell_range: str):

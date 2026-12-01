@@ -14,6 +14,7 @@ from .config import (
     ZVENOAI_MODEL,
     ZVENOAI_MODEL_FALLBACK,
     ZVENOAI_REASONING,
+    resolve_model,
 )
 
 _log = log.get("kara.llm")
@@ -645,9 +646,11 @@ def looks_like_unknown_parameter(error) -> bool:
 
 
 class Llm:
-    def __init__(self):
+    def __init__(self, settings=None):
         self._api_key = ZVENOAI_API_KEY
         self._client = self._make_client()
+        #: Настройки Кары: из них берём выбранную владельцем модель (см. model).
+        self._settings = dict(settings or {})
         self._history = [{"role": "system", "content": SYSTEM_PROMPT}]
         #: Шлюз уже отказал в уровне рассуждений — второй раз не пробуем, иначе
         #: каждый ход платил бы лишним отказом.
@@ -692,6 +695,24 @@ class Llm:
         #: после каждого поиска («откуда это взято?» — задача владельца 23.11.2026).
         self.source_hook = None
         self._load_history()
+
+    @property
+    def model(self) -> str:
+        """Модель текущего хода: выбор в настройках, иначе значение из .env.
+
+        Настройки читаем через getattr: часть проверок собирает Llm через
+        __new__ (без конструктора), и падать из-за отсутствия поля нельзя.
+        """
+        return resolve_model(getattr(self, "_settings", None))
+
+    def use_settings(self, settings) -> None:
+        """Настройки сменились: следующая реплика идёт уже новой моделью.
+
+        Перезапуск не нужен — клиент шлюза один, меняется только имя модели в
+        запросе (выбор владельца в «Настройки…», просьба 01.12.2026).
+        """
+        self._settings = dict(settings or {})
+        _log.info("Модель Кары: %s", self.model)
 
     def _load_history(self) -> None:
         try:
@@ -963,7 +984,7 @@ class Llm:
                 # времени, а не с той, что была в начале хода: сессия может
                 # длиться часами и перейти через полночь.
                 draft[0] = {"role": "system", "content": self._system_prompt(full_text)}
-            kwargs = {"model": ZVENOAI_MODEL, "messages": draft, "stream": False}
+            kwargs = {"model": self.model, "messages": draft, "stream": False}
             if turn < SEARCH_MAX_TURNS and not asked_again:
                 # Схемы инструментов собираются из реестра: новый инструмент
                 # (или плагин) появляется у модели без правок этого файла.
@@ -1385,7 +1406,7 @@ class Llm:
             return ""
         try:
             resp = self._client.chat.completions.create(
-                model=ZVENOAI_MODEL,
+                model=self.model,
                 messages=[
                     {"role": "system", "content": MEMORY_COMPACT_PROMPT},
                     {"role": "user", "content": body},

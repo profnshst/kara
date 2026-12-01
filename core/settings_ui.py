@@ -1013,7 +1013,14 @@ def _build_general_tab(frame, kara, loop):
     import tkinter as tk
     from tkinter import messagebox, ttk
 
-    from .config import CHAT_KEY_LETTERS, MOUSE_PTT_LABELS, MOUSE_PTT_VALUES, apply_settings
+    from .config import (
+        CHAT_KEY_LETTERS,
+        MODEL_CHOICES,
+        MOUSE_PTT_LABELS,
+        MOUSE_PTT_VALUES,
+        apply_settings,
+        resolve_model,
+    )
 
     cur = dict(kara.settings)
     fkeys = ["F%d" % i for i in range(1, 13)]
@@ -1051,6 +1058,29 @@ def _build_general_tab(frame, kara, loop):
         foreground="#666666",
         justify="left",
     ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    row += 1
+
+    # Модель Кары (просьба владельца 01.12.2026): DeepSeek, GLM или Kimi.
+    # Значение применяется сразу при сохранении — перезапуск не нужен.
+    ttk.Label(frame, text="Модель Кары:").grid(row=row, column=0, sticky="w", pady=(10, 4))
+    model_by_label = {label: value for value, label in MODEL_CHOICES}
+    label_by_value = {value: label for value, label in MODEL_CHOICES}
+    current_model = resolve_model(cur)
+    model_labels = list(model_by_label)
+    if current_model not in label_by_value:
+        # Модель задана строкой в .env и её нет в списке: выбор владельца не
+        # теряем — показываем идентификатор отдельным пунктом.
+        model_labels.append(current_model)
+    model_var = tk.StringVar(value=label_by_value.get(current_model, current_model))
+    ttk.Combobox(
+        frame, textvariable=model_var, values=model_labels, state="readonly", width=30
+    ).grid(row=row, column=1, sticky="w", pady=(10, 4))
+    ttk.Label(
+        frame,
+        text="Kimi K3 — дорогая проба: по ответу примерно в 19 раз дороже DeepSeek",
+        foreground="#666666",
+        justify="left",
+    ).grid(row=row, column=2, sticky="w", padx=(8, 0), pady=(10, 4))
     row += 1
 
     ttk.Label(frame, text="Громкость голоса:").grid(row=row, column=0, sticky="w", pady=(10, 4))
@@ -1303,6 +1333,9 @@ def _build_general_tab(frame, kara, loop):
             "clip_hotkey": vars_["clip_hotkey"].get().lower(),
             "chat_key": vars_["chat_key"].get().lower(),
             "tts_volume": round(vol_var.get() / 100.0, 2),
+            # Модель: подпись списка → значение настройки. Незнакомая подпись
+            # (модель задана строкой в .env) сохраняется как пусто — «как в .env».
+            "model": model_by_label.get(model_var.get(), ""),
             "ptt_mouse": MOUSE_PTT_VALUES.get(vars_["ptt_mouse"].get(), 0),
             # Голос: подпись списка → значение настройки (off/fallback/always).
             # Непонятная подпись не сохраняется как мусор — остаётся «автоматически».

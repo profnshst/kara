@@ -876,6 +876,8 @@ class Kara:
         #: Ожидающие подтверждения показа: id → {"event", "ok", "rect"}.
         self._shown_waiters: dict = {}
         self.settings = load_settings()
+        # Модель из настроек: выбор владельца важнее значения в .env (01.12.2026).
+        self.apply_model_settings(self.settings)
         # Настройки голоса применяем сразу: выключенный модуль не должен даже
         # поднимать движок, а пороги — расходиться с тем, что видит владелец.
         self.apply_voice_settings()
@@ -2409,6 +2411,9 @@ class Kara:
             if not errors:
                 self.settings = merged
                 save_settings(merged)
+                # Модель из настроек применяется сразу: следующая реплика идёт
+                # уже выбранной моделью, перезапуск не нужен (01.12.2026).
+                self.apply_model_settings(merged)
             if self._keys is not None:
                 self._keys.update(
                     ptt=self.settings["ptt_key"],
@@ -4956,6 +4961,16 @@ class Kara:
             await self._idle()
 
     # --- бюджет хода и речь -------------------------------------------------
+
+    def apply_model_settings(self, settings) -> None:
+        """Передать выбор модели в Llm.
+
+        Через getattr: ядро поднимают и на заглушках Llm (проверки состояния),
+        где нового метода нет — падать из-за этого ядро не должно.
+        """
+        apply = getattr(self.llm, "use_settings", None)
+        if apply is not None:
+            apply(settings)
 
     def speech_begin(self) -> None:
         """Отметка «Кара заговорила»: это время таймаут хода не считает.

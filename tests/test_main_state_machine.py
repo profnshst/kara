@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _kara_testbase  # noqa: E402  (ставит KARA_DATA_DIR до импорта core)
 
 from core import main as main_mod  # noqa: E402
+from core import config  # noqa: E402
 from core import paths  # noqa: E402
 
 
@@ -105,7 +106,13 @@ class FakeLlm:
         self.notify = None
         self.reminder_tool = None
         self.delay = 0.0
+        #: Модель, выбранную в настройках: ядро отдаёт её через use_settings.
+        self.model = config.resolve_model({})
         FakeLlm.instances.append(self)
+
+    def use_settings(self, settings):
+        """Заглушка повторяет контракт Llm: выбор модели из настроек."""
+        self.model = config.resolve_model(settings)
 
     def ask(self, *args, **kwargs):
         self.asked.append(args[0] if args else "")
@@ -416,6 +423,23 @@ class HotkeyModeTest(_kara_testbase.KaraTestCase, unittest.IsolatedAsyncioTestCa
         self.assertEqual(mouse.button, 5, "новая кнопка не применена")
         await self.created[0].handle_gui({"type": "save_settings", "settings": {"ptt_mouse": 0}})
         self.assertEqual(mouse.button, 0, "выключение не применено")
+
+    async def test_settings_change_switches_model_immediately(self):
+        """Смена модели в настройках применяется на ходу, без перезапуска.
+
+        Просьба владельца 01.12.2026: выбор модели (DeepSeek / GLM / Kimi) в
+        «Настройках…» — следующая реплика должна идти уже новой моделью.
+        """
+        kara = self.created[0]
+        await kara.handle_gui(
+            {"type": "save_settings", "settings": {"model": "z-ai/glm-5.3-flash"}}
+        )
+        self.assertEqual(kara.settings["model"], "z-ai/glm-5.3-flash")
+        self.assertEqual(kara.llm.model, "z-ai/glm-5.3-flash", "модель не переключилась")
+        await kara.handle_gui(
+            {"type": "save_settings", "settings": {"model": "moonshotai/kimi-k3"}}
+        )
+        self.assertEqual(kara.llm.model, "moonshotai/kimi-k3", "вторая смена не сработала")
 
     async def test_show_in_chat_sends_payload_to_window(self):
         """Инструмент показа отправляет chat_show с id и получает подтверждение."""

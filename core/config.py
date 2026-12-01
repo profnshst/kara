@@ -88,6 +88,32 @@ ZVENOAI_BASE_URL = os.getenv("ZVENOAI_BASE_URL", "https://api.zveno.ai/v1")
 #: запасным: если Flash начнёт «дрейфовать» в разговоре, переключение — одна
 #: строка в .env. Меняется без правки кода.
 ZVENOAI_MODEL = os.getenv("ZVENOAI_MODEL", "deepseek/deepseek-v4.1-flash")
+#: Модели на выбор в «Настройки…»: значение настройки → подпись для человека.
+#: Замер 01.12.2026 на десяти типовых задачах Кары с её инструментами: GLM дешевле
+#: DeepSeek примерно на 40 % за ход (по «ответу» — в 5,9 раза) и точнее выбрал
+#: инструмент для таблицы (excel против find_files); Kimi K3 — дорогая проба,
+#: по ответу она в ~19 раз дороже DeepSeek (владелец просил попробовать).
+MODEL_CHOICES = (
+    ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+    ("z-ai/glm-5.3-flash", "GLM 5.3 Flash (дешевле)"),
+    ("moonshotai/kimi-k3", "Kimi K3 (дорогая, ×6)"),
+)
+MODEL_VALUES = tuple(value for value, _label in MODEL_CHOICES)
+MODEL_DEFAULT = MODEL_VALUES[0]
+
+
+def resolve_model(settings=None) -> str:
+    """Какая модель работает сейчас: выбор в настройках, иначе значение из .env.
+
+    Пустая настройка значит «как в окружении» — так установка и обновление не
+    перебивают выбор владельца, сделанный строкой в .env.
+    """
+    value = str((settings or {}).get("model") or "").strip()
+    if value in MODEL_VALUES:
+        return value
+    fallback = str(ZVENOAI_MODEL or "").strip()
+    return fallback or MODEL_DEFAULT
+
 #: Запасная модель: если основная не ответила (сеть, отказ шлюза), Кара
 #: повторяет запрос на ней ОДИН раз. Пусто — запасной нет. 22.11.2026 владелец
 #: оставил кандидатом Claude Haiku 5.5: она сильнее в инструментах и
@@ -189,6 +215,7 @@ FIELD_NAMES = {
     "uia_mode": "Чтение интерфейсов окон",
     "browser_attach_user_edge": "Работать в Edge владельца (с перезапуском)",
     "avatar_mode": "Поведение окна Кары",
+    "model": "Модель Кары",
     "local_voice": "Локальный голос (клон)",
     "local_voice_dir": "Папка локального голоса",
     "local_voice_idle": "Освобождать память после, мин",
@@ -330,6 +357,10 @@ DEFAULTS = {
     # (жалоба владельца 17.11.2026). Теперь значение видно и меняется в
     # «Настройки…», а окно его слушается.
     "avatar_mode": "dialog",
+    # Модель Кары: выбор владельца в «Настройки…». Пусто — берём значение из
+    # окружения (ZVENOAI_MODEL в .env), как было до появления настройки.
+    # Список и подписи — MODEL_CHOICES; чужое значение не принимаем.
+    "model": "",
     # Локальный голос (клон Светланы) — необязательная отдельная служба.
     # off — никогда; fallback — когда облако на предохранителе или отказало
     # (по умолчанию); always — только локальный, облако не трогаем вовсе.
@@ -536,6 +567,15 @@ def apply_settings(patch, base=None):
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]
             else:
                 s[field] = v
+        elif field == "model":
+            # Модель из списка MODEL_CHOICES; пусто — «как в .env». Чужое
+            # значение не применяем: владелец видит ошибку, а не молча прежнюю
+            # модель (и в журнал попадает понятная причина).
+            v = str(raw).strip() if isinstance(raw, str) else ""
+            if not v or v in MODEL_VALUES:
+                s[field] = v
+            else:
+                errors[field] = "%s: выбери модель из списка" % FIELD_NAMES[field]
         elif field == "local_voice":
             # Три ступени голоса: облако → клон → встроенный. Непонятное
             # значение не применяем: остаётся прежнее поведение, и владелец видит

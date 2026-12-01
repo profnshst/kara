@@ -811,6 +811,22 @@ class VoiceModeSaveTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
                 return found
         return None
 
+    def model_combo(self, widget):
+        """Список моделей: ищем по значениям из config.MODEL_CHOICES."""
+        labels = [label for _value, label in config.MODEL_CHOICES]
+        try:
+            if widget.winfo_class() == "TCombobox":
+                values = [str(item) for item in widget.cget("values")]
+                if values[: len(labels)] == labels:
+                    return widget
+        except Exception:  # noqa: BLE001
+            pass
+        for child in widget.winfo_children():
+            found = self.model_combo(child)
+            if found is not None:
+                return found
+        return None
+
     def find_by_text(self, widget, text):
         try:
             if str(widget.cget("text")) == text:
@@ -860,6 +876,55 @@ class VoiceModeSaveTests(SettingsUiTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             kara.patches[-1].get("local_voice"), "fallback", "мусор не должен сохраняться"
         )
+
+    # --- модель Кары (просьба владельца 01.12.2026) -------------------------
+
+    async def test_model_choice_is_in_general_tab(self):
+        root = self.build_window(self.make_kara())
+        self.assertIsNotNone(
+            self.find_by_text(root, "Модель Кары:"), "в «Общих» нет выбора модели"
+        )
+        combo = self.model_combo(root)
+        self.assertIsNotNone(combo, "нет списка моделей")
+        self.assertEqual(str(combo.cget("state")), "readonly", "список только для выбора")
+
+    async def test_model_combo_shows_current_choice(self):
+        kara = self.make_kara()
+        kara.settings["model"] = "z-ai/glm-5.3-flash"
+        root = self.build_window(kara)
+        combo = self.model_combo(root)
+        self.assertIsNotNone(combo)
+        self.assertEqual(combo.get(), "GLM 5.3 Flash (дешевле)")
+
+    async def test_model_combo_shows_env_model_when_setting_is_empty(self):
+        """Пустая настройка — «как в .env»: в списке видно действующую модель."""
+        kara = self.make_kara()
+        kara.settings["model"] = ""
+        root = self.build_window(kara)
+        combo = self.model_combo(root)
+        self.assertIsNotNone(combo)
+        self.assertEqual(combo.get(), "DeepSeek V4.1 Flash")
+
+    async def _save_with_model(self, label):
+        kara = RecordingKara()
+        root = self.build_window(kara)
+        combo = self.model_combo(root)
+        self.assertIsNotNone(combo, "нет списка моделей")
+        combo.set(label)
+        save = self.find_by_text(root, "Сохранить")
+        self.assertIsNotNone(save, "нет кнопки «Сохранить»")
+        save.invoke()
+        await asyncio.sleep(0.05)
+        self.assertTrue(kara.patches, "настройки не ушли в ядро")
+        return kara.patches[-1]
+
+    async def test_model_choice_is_saved(self):
+        patch = await self._save_with_model("Kimi K3 (дорогая, ×6)")
+        self.assertEqual(patch.get("model"), "moonshotai/kimi-k3")
+
+    async def test_glm_choice_is_saved(self):
+        patch = await self._save_with_model("GLM 5.3 Flash (дешевле)")
+        self.assertEqual(patch.get("model"), "z-ai/glm-5.3-flash")
 
 
 class LocalVoiceStatusTests(_kara_testbase.KaraTestCase, unittest.TestCase):

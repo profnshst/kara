@@ -424,6 +424,21 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
             await kara.speak(text)
         await asyncio.sleep(0)
 
+    async def test_stream_reports_audible_position_not_written(self):
+        """Наружу отдаём УСЛЫШАННОЕ место, а не записанное.
+
+        Разбор 01.12.2026: в буфере устройства остаётся задержка (latency), и
+        файловый путь, дополняющий оборванный поток, пропускал лишний кусок —
+        владелец слышал это как «проглоченный» конец слова.
+        """
+        kara = self.stub_kara()
+        self.stub_tts(kara)
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer), \
+                mock.patch.object(main_mod, "audio_position", lambda player: 1.5):
+            outcome, played = await kara._stream_speak("короткая фраза", None)
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(played, 1.5, "вернулось записанное время вместо услышанного")
+
     async def test_speak_streams_without_downloading_the_file(self):
         kara = self.stub_kara()
         stub = self.stub_tts(kara)

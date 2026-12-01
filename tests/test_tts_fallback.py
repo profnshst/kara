@@ -1675,5 +1675,50 @@ class StreamFallbackTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         Path(path).unlink()
 
 
+class EmotionTimbreTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Клон реагирует на эмоцию фразы: эмодзи, многоточие, вопрос.
+
+    Просьба владельца 01.12.2026: «здорово, если локальный синтезатор реагирует
+    на её эмодзи». Компонент меняет эталон на ходу, модель не перезагружается.
+    """
+
+    def test_emoji_and_marks_choose_timbre(self):
+        self.assertEqual(tts_mod.emotion_timbre("Ура, наконец-то выходные! 😄"), "energetic")
+        self.assertEqual(tts_mod.emotion_timbre("Мне очень жаль, это грустно 😔"), "calm")
+        self.assertEqual(tts_mod.emotion_timbre("Я подумаю..."), "calm")
+        self.assertEqual(tts_mod.emotion_timbre("Ты хочешь, чтобы я напомнила?"), "question")
+
+    def test_neutral_phrase_keeps_owner_choice(self):
+        for text in ("Сегодня вторник.", "Готово.", "Я проверила обновления системы."):
+            self.assertEqual(tts_mod.emotion_timbre(text), "", "нейтральная: %r" % text)
+
+    def test_switch_happens_once_and_returns_to_owner_choice(self):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        engine._local_timbre = "moderate"
+        engine._applied_timbre = "moderate"
+        calls = []
+
+        class FakeClient:
+            def reference(self, name):
+                calls.append(name)
+                return True
+
+        client = FakeClient()
+        engine._apply_emotion_timbre(client, "Ура! 😄")
+        engine._apply_emotion_timbre(client, "Ура! 😄")  # повтор — без запроса
+        engine._apply_emotion_timbre(client, "Сегодня вторник.")
+        self.assertEqual(calls, ["energetic", "moderate"])
+
+    def test_dead_service_does_not_break_speech(self):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        engine._local_timbre = "moderate"
+
+        class BadClient:
+            def reference(self, name):
+                raise RuntimeError("служба недоступна")
+
+        engine._apply_emotion_timbre(BadClient(), "Ура! 😄")  # не должно бросать
+
+
 if __name__ == "__main__":
     unittest.main()

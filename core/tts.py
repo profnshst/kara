@@ -386,6 +386,32 @@ def approximate_word_marks(text: str, duration: float, offset: float = 0.0) -> l
     return marks
 
 
+#: Эмоция фразы → тембр компонента (имена эталонов из voice-local/config.json).
+#: Просьба владельца 01.12.2026: «здорово, если локальный синтезатор реагирует на
+#: её эмодзи». Компонент умеет менять эталон на ходу, модель не перезагружается.
+EMOTION_TIMBRES = (
+    (re.compile(r"[😄😊😃😁🎉🥳😍❤👍✨🔥💪🙌]"), "energetic"),
+    (re.compile(r"[😔😢😞😟🥺💔😴😩🙁]"), "calm"),
+    (re.compile(r"\.\.\.|…"), "calm"),
+)
+#: Вопрос в конце фразы: у компонента есть отдельный эталон с подъёмом в конце.
+EMOTION_QUESTION_RE = re.compile(r"\?\s*$")
+
+
+def emotion_timbre(text: str) -> str:
+    """Какой тембр просит сама фраза: эмодзи, многоточие или вопрос в конце.
+
+    Пусто — «как выбрал владелец»: нейтральные фразы не трогаем вовсе.
+    """
+    value = str(text or "")
+    for pattern, name in EMOTION_TIMBRES:
+        if pattern.search(value):
+            return name
+    if EMOTION_QUESTION_RE.search(value.strip()):
+        return "question"
+    return ""
+
+
 def split_for_local_stream(text: str, limit: int = LOCAL_STREAM_MAX_FRAGMENT) -> list:
     """Режет ответ на фрагменты для пофрагментного локального синтеза.
 
@@ -794,6 +820,11 @@ class Tts:
         self.local_voice_port = local_voice_port
         #: Клиент компонента создаётся лениво: пока он не нужен, сети нет.
         self._local = None
+        #: Тембр, выбранный владельцем в настройках, и последний отправленный.
+        #: Нужны, чтобы эмоция фразы меняла эталон, а нейтральная возвращала выбор
+        #: владельца (просьба 01.12.2026: «здорово, если клон реагирует на эмодзи»).
+        self._local_timbre = ""
+        self._applied_timbre = ""
         #: Когда последний раз спрашивали /health «загружена ли модель».
         self._local_checked_at = 0.0
         #: Идёт ли фоновый прогрев прямо сейчас (второй не запускаем).
@@ -983,7 +1014,29 @@ class Tts:
             sent = bool(client.reference(str(timbre or "").strip().lower())) or sent
         except Exception as e:  # noqa: BLE001 — служба не важнее настроек
             _log.debug("Тембр не отправлен: %s", e.__class__.__name__)
+        else:
+            # Запоминаем выбор владельца: к нему возвращаем нейтральные фразы
+            # после эмоциональных (см. _apply_emotion_timbre).
+            self._local_timbre = str(timbre or "").strip().lower()
+            self._applied_timbre = self._local_timbre
         return sent
+
+    def _apply_emotion_timbre(self, client, text: str) -> None:
+        """Подбирает эталон под эмоцию фразы — по эмодзи и знакам в тексте.
+
+        Компонент меняет тембр на ходу (модель не перезагружается), поэтому это
+        дёшево: радостная фраза звучит живее, грустная — мягче, вопрос — с
+        подъёмом в конце. Нейтральную фразу возвращаем к выбору владельца.
+        """
+        wanted = emotion_timbre(text) or str(self._local_timbre or "")
+        if not wanted or wanted == self._applied_timbre:
+            return
+        try:
+            if client.reference(wanted):
+                _log.debug("Тембр под фразу: %s", wanted)
+                self._applied_timbre = wanted
+        except Exception as e:  # noqa: BLE001 — тембр не важнее речи
+            _log.debug("Тембр под фразу не переключился: %s", e.__class__.__name__)
 
     def push_local_tuning_async(self, speed, timbre) -> None:
         """То же, но в фоне: сохранение настроек не должно ждать сеть."""
@@ -1350,6 +1403,10 @@ class Tts:
             # «Синтез 41,71 с» на 855 знаков, клиент рвёт связь по таймауту).
             # Первому фрагменту щедрый предел (он платит за загрузку модели
             # после простоя), остальным хватает меньшего.
+            # Эмоция фразы — ДО синтеза: эталон меняется на ходу, модель не
+            # перезагружается. Один раз на фразу: иначе переключение попадало бы
+            # в конвейер (следующий фрагмент уже синтезируется, пока играет звук).
+            self._apply_emotion_timbre(client, text)
             fragments = split_for_local_stream(text) or [str(text or "")]
             pieces = []
             rate = LOCAL_VOICE_RATE
@@ -1641,6 +1698,11 @@ class Tts:
         client = self._local_client()
         pending = None
         try:
+            # Тембр под эмоцию фразы: в потоке это блокирующий запрос к службе,
+            # поэтому уводим его в пул — цикл событий ждать не должен.
+            await asyncio.get_running_loop().run_in_executor(
+                _local_pool(), self._apply_emotion_timbre, client, text
+            )
             for index, fragment in enumerate(fragments):
                 # Первый фрагмент может платить за загрузку модели после простоя —
                 # ему щедрый предел; остальным хватает меньшего (модель уже в памяти).

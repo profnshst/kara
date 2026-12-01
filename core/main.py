@@ -2193,9 +2193,14 @@ class Kara:
             _speech_end(self)
         if not player.wrote_any:
             return ("none", 0.0)
+        # Возвращаем УСЛЫШАННОЕ, а не записанное: в буфере устройства остаётся
+        # задержка (latency), и если по записанному времени считать пропуск для
+        # файлового пути, на стыке теряется её кусок — владелец слышит это как
+        # «проглоченный» конец слова (разбор 01.12.2026).
+        audible = max(0.0, audio_position(player))
         if getattr(self.tts, "last_stream_broken", False) or player.error is not None:
-            return ("partial", player.played_seconds)
-        return ("ok", player.played_seconds)
+            return ("partial", audible)
+        return ("ok", audible)
 
     async def speak(self, text: str) -> None:
         """Озвучивает текст; всегда глушит звук, чистит mp3 и гасит состояние."""

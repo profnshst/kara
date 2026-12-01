@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _kara_testbase  # noqa: E402
@@ -1547,6 +1549,130 @@ class StreamFallbackTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         ):
             engine._communicate("привет", retries=tts_mod.STREAM_RETRIES)
         self.assertEqual(seen.get("max_retries"), 0, "поток обязан падать быстро")
+
+    def test_spoken_remainder_cuts_after_last_word(self):
+        """Граница прозвучавшего считается по меткам слов от службы."""
+        engine = self._engine()
+        engine.last_stream_words = [
+            {"t": 0.0, "d": 0.4, "w": "Сегодня"},
+            {"t": 0.5, "d": 0.4, "w": "я"},
+            {"t": 1.0, "d": 0.5, "w": "проверила"},
+            {"t": 1.6, "d": 0.5, "w": "обновления"},
+        ]
+        text = "Сегодня я проверила обновления системы и посмотрела расписание."
+        self.assertEqual(
+            engine._spoken_remainder(text, 1.7),
+            "обновления системы и посмотрела расписание.",
+        )
+        self.assertEqual(
+            engine._spoken_remainder(text, 0.1),
+            "я проверила обновления системы и посмотрела расписание.",
+        )
+        self.assertEqual(
+            engine._spoken_remainder(text, 99.0), "системы и посмотрела расписание."
+        )
+
+    def test_spoken_remainder_without_marks_is_empty(self):
+        """Меток нет — границу не выдумываем: остаток доберёт файловый путь."""
+        engine = self._engine()
+        engine.last_stream_words = []
+        self.assertEqual(engine._spoken_remainder("Привет, это проверка", 3.0), "")
+
+    def test_mid_stream_break_sends_remainder_to_local_fragments(self):
+        """Обрыв после начала звука: остаток идёт клону по фрагментам.
+
+        Разбор 01.12.2026: раньше остаток уходил в файловый путь одним запросом
+        на весь текст — 41,7 с синтеза при пределе 60 с, и Кара скатывалась во
+        встроенный голос (пять таких случаев за сутки).
+        """
+        engine = self._engine()
+        asked = []
+
+        async def half(text):
+            engine.last_stream_words = [
+                {"t": 0.0, "d": 0.5, "w": "Сегодня"},
+                {"t": 0.6, "d": 0.5, "w": "проверила"},
+            ]
+            yield "x" * 100, 100  # ровно одна секунда звука
+            raise RuntimeError("TimeoutError")
+
+        async def local(text):
+            asked.append(text)
+            yield "local", 24000
+
+        engine._stream_once = half
+        engine._local_stream = local
+        got = []
+
+        async def drain():
+            async for chunk in engine.synth_stream("Сегодня проверила обновления системы"):
+                got.append(chunk)
+
+        with mock.patch.object(engine, "cloud_allowed", lambda: True):
+            asyncio.run(drain())
+        self.assertEqual(got[0], ("x" * 100, 100))
+        self.assertEqual(got[-1], ("local", 24000))
+        self.assertEqual(asked, ["обновления системы"], "остаток должен уйти в клон")
+        self.assertFalse(
+            engine.last_stream_broken, "файловый путь не нужен: остаток отдан фрагментами"
+        )
+
+    def test_local_file_path_synthesises_in_fragments(self):
+        """Файловый путь тоже режет текст: один длинный запрос упирался в предел."""
+        engine = self._engine()
+        calls = []
+
+        class FakeClient:
+            def available(self):
+                return True
+
+            def health(self):
+                return {"ok": True}
+
+        async def piece(client, fragment, timeout=None):
+            calls.append(fragment)
+            return (numpy.full(max(1, len(fragment)), 0.1, dtype="float32"), 24000)
+
+        engine._synth_local_fragment = piece
+        text = (
+            "Сегодня я разобралась с делами. Проверила обновления системы. "
+            "Посмотрела расписание на завтра и напомню про список покупок."
+        )
+        with mock.patch.object(engine, "_local_client", lambda: FakeClient()):
+            result = asyncio.run(engine._try_local(text))
+        self.assertIsNotNone(result, "клон должен был отдать звук")
+        path, _words = result
+        self.assertGreater(len(calls), 1, "текст обязан уйти фрагментами, а не целиком")
+        self.assertNotIn(text, calls, "целиком длинный текст больше не отправляем")
+        self.assertTrue(Path(path).is_file())
+        Path(path).unlink()
+
+    def test_local_file_path_keeps_partial_audio_when_later_fragment_fails(self):
+        """Упал не первый фрагмент — отдаём что есть, а не роботизированный голос."""
+        engine = self._engine()
+        calls = []
+
+        class FakeClient:
+            def available(self):
+                return True
+
+            def health(self):
+                return {"ok": True}
+
+        async def piece(client, fragment, timeout=None):
+            calls.append(fragment)
+            if len(calls) > 1:
+                return None
+            return (numpy.full(100, 0.1, dtype="float32"), 24000)
+
+        engine._synth_local_fragment = piece
+        text = "Первое предложение здесь. Второе предложение тоже есть."
+        with mock.patch.object(engine, "_local_client", lambda: FakeClient()):
+            result = asyncio.run(engine._try_local(text))
+        self.assertIsNotNone(result, "частичный звук лучше встроенного голоса")
+        path, _words = result
+        self.assertTrue(Path(path).is_file())
+        Path(path).unlink()
 
 
 if __name__ == "__main__":

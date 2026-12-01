@@ -1344,9 +1344,36 @@ class Tts:
             _log.info("Локальный голос нездоров — иду на встроенный голос Windows")
             return None
         try:
-            # Тот же путь, что и у фрагментов: щедрый предел на загрузку модели
-            # после простоя и понятная строка в журнале, если ждать приходится.
-            result = await self._synth_local_fragment(client, text, LOCAL_VOICE_SAY_TIMEOUT)
+            # Режем на фрагменты и СКЛЕИВАЕМ звук: один запрос на весь длинный
+            # ответ занимает десятки секунд и упирается в предел ожидания — так
+            # Кара и скатывалась во встроенный голос (живой разбор 01.12.2026:
+            # «Синтез 41,71 с» на 855 знаков, клиент рвёт связь по таймауту).
+            # Первому фрагменту щедрый предел (он платит за загрузку модели
+            # после простоя), остальным хватает меньшего.
+            fragments = split_for_local_stream(text) or [str(text or "")]
+            pieces = []
+            rate = LOCAL_VOICE_RATE
+            for index, fragment in enumerate(fragments):
+                limit = (
+                    LOCAL_VOICE_SAY_TIMEOUT if index == 0 else LOCAL_VOICE_SAY_TIMEOUT_WARM
+                )
+                piece = await self._synth_local_fragment(client, fragment, limit)
+                if not piece:
+                    if pieces:
+                        _log.info(
+                            "Локальный голос отдал %d фрагментов из %d — говорю что есть",
+                            len(pieces),
+                            len(fragments),
+                        )
+                        break
+                    _log.info("Локальный голос не дал звука — иду на встроенный голос Windows")
+                    return None
+                pcm_piece, piece_rate = piece
+                pieces.append(pcm_piece)
+                rate = int(piece_rate or LOCAL_VOICE_RATE)
+            result = (
+                (numpy.concatenate(pieces), rate) if len(pieces) > 1 else (pieces[0], rate)
+            )
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 — необязательный компонент
@@ -1463,21 +1490,42 @@ class Tts:
         # попытки с штатным receive_timeout=60 с и давали хвосты 20–57 с
         # (живая сессия 20.11.2026: медиана синтеза 9,2 с, максимум 57,9 с).
         produced = False
+        yielded = 0.0
         agen = self._stream_once(text)
         try:
             async for pcm, rate in agen:
                 produced = True
+                yielded += len(pcm) / float(rate or 1)
                 yield pcm, rate
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 — облако шумит: идём локальным клоном
             self._note_cloud_failure(e)
             if produced:
-                # Часть уже звучит: остаток добирает файловый путь (как раньше).
-                self.last_stream_broken = True
-                _log.info(
-                    "Поток синтеза оборвался (%s) — дополню остаток", e.__class__.__name__
-                )
+                # Часть уже звучит: остаток отдаём клоном ПО ФРАГМЕНТАМ. Раньше
+                # остаток уходил в файловый путь, а там один запрос на весь
+                # длинный текст: 41,7 с синтеза на 855 знаков при пределе 60 с —
+                # и Кара скатывалась во встроенный голос (разбор 01.12.2026,
+                # пять таких случаев за сутки).
+                remainder = self._spoken_remainder(text, yielded)
+                if remainder.strip():
+                    self.last_stream_remainder = remainder
+                    self.last_stream_broken = False
+                    _log.info(
+                        "Поток оборвался (%s) — остаток %d знаков локальным клоном по фрагментам",
+                        e.__class__.__name__,
+                        len(remainder),
+                    )
+                    async for chunk in self._local_stream(remainder):
+                        yield chunk
+                else:
+                    # Границы прозвучавшего не знаем — пусть добирает файловый
+                    # путь: он повторит текст, но уже сыгранное пропустит.
+                    self.last_stream_broken = True
+                    _log.info(
+                        "Поток синтеза оборвался (%s) — дополню остаток",
+                        e.__class__.__name__,
+                    )
             else:
                 # Ничего не сыграно: отдаём ВЕСЬ текст локальным клоном ПО
                 # ФРАГМЕНТАМ. Раньше остаток уходил в файловый путь, а там клон
@@ -1499,6 +1547,35 @@ class Tts:
             except Exception:  # noqa: BLE001 — закрытие не важнее ответа
                 pass
         return
+
+    def _spoken_remainder(self, text: str, yielded_seconds: float) -> str:
+        """Что из текста ещё НЕ прозвучало — по меткам слов от службы.
+
+        Метки (offset/duration) приходят от edge-tts вместе со звуком, поэтому
+        границу видно точно: берём последнее слово, начавшееся до конца
+        отданного звука, и режем текст сразу после него.
+
+        Пустая строка значит «границу определить не удалось» — тогда вызывающий
+        добирает остаток файловым путём, как раньше. Ошибиться в сторону повтора
+        безопаснее, чем потерять конец ответа.
+        """
+        words = list(self.last_stream_words or [])
+        if not words:
+            return ""
+        # Небольшой запас: последнее слово могло прозвучать не полностью.
+        safe = max(0.0, float(yielded_seconds) - 0.15)
+        spoken = ""
+        for word in words:
+            if float(word.get("t") or 0.0) > safe:
+                break
+            spoken = str(word.get("w") or "")
+        spoken = spoken.strip()
+        if not spoken:
+            return ""
+        found = text.rfind(spoken)
+        if found < 0:
+            return ""
+        return text[found + len(spoken) :].strip()
 
     # --- локальный поток по фрагментам --------------------------------------
 

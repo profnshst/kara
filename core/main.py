@@ -704,6 +704,24 @@ class ChatQueue:
         return bool(self._items)
 
 
+def _speech_begin(owner) -> None:
+    """Отметка «заговорили» — на объекте Кары ИЛИ на лёгкой заглушке.
+
+    Озвучку зовут и на заглушках приёмки, где методов Кары нет вовсе; без такой
+    проверки отметка роняла озвучку целиком (живой прогон 01.12.2026).
+    """
+    method = getattr(owner, "speech_begin", None)
+    if method is not None:
+        method()
+
+
+def _speech_end(owner) -> None:
+    """Отметка «договорили» (см. _speech_begin)."""
+    method = getattr(owner, "speech_end", None)
+    if method is not None:
+        method()
+
+
 class Kara:
     def __init__(self):
         self.bridge = Bridge(BRIDGE_HOST, BRIDGE_PORT)
@@ -776,6 +794,11 @@ class Kara:
         #: Замер текущего хода (speech.TurnTimer) или None: ставится только для
         #: голосового хода и чата, поэтому уведомления и напоминания его не засоряют.
         self._turn_timer = None
+        #: Бюджет хода не считает время, пока Кара ГОВОРИТ: иначе длинный ответ
+        #: (1185 знаков ≈ 100 с речи) съедал весь таймаут, и ход обрывался на
+        #: полуслове вместе с ложным «Ответа всё нет» (разбор 01.12.2026).
+        self._speech_clock = None
+        self._speech_total = 0.0
         #: Фоновая задача прогрева синтеза — держим ссылку, чтобы не потерялась.
         self._warmup_task = None
         #: Фоновая задача прогрева распознавания (создание модели Whisper).
@@ -2117,6 +2140,9 @@ class Kara:
         fed_seconds = 0.0
         last_send_audio = 0.0
         try:
+            # Пока звук идёт, бюджет хода не тратится (см. timed_turn). Внутри
+            # try — чтобы отметка не осталась включённой, если что-то сорвётся.
+            _speech_begin(self)
             async for pcm, rate in self.tts.synth_stream(spoken):
                 fed_seconds += len(pcm) / float(rate or 1)
                 words = self._stream_words()
@@ -2162,6 +2188,7 @@ class Kara:
             # Доигрываем очередь и закрываем поток в рабочем потоке: из чужого
             # потока PortAudio не трогаем (иначе 0xc0000005).
             await loop.run_in_executor(None, player.close)
+            _speech_end(self)
         if not player.wrote_any:
             return ("none", 0.0)
         if getattr(self.tts, "last_stream_broken", False) or player.error is not None:
@@ -2237,10 +2264,14 @@ class Kara:
             # лежит весь ответ. Если поток оставил остаток (локальный клон отдаёт
             # фрагменты по одному), в файле только остаток: пропускать нечего.
             skip = played if remainder == spoken else 0.0
-            if skip > 0:
-                await loop.run_in_executor(None, play_file, mp3, volume, skip)
-            else:
-                await loop.run_in_executor(None, play_file, mp3, volume)
+            _speech_begin(self)
+            try:
+                if skip > 0:
+                    await loop.run_in_executor(None, play_file, mp3, volume, skip)
+                else:
+                    await loop.run_in_executor(None, play_file, mp3, volume)
+            finally:
+                _speech_end(self)
             if timer is not None:
                 timer.mark("play_done")
             _log.info("Озвучка: проиграно")
@@ -4924,6 +4955,69 @@ class Kara:
         finally:
             await self._idle()
 
+    # --- бюджет хода и речь -------------------------------------------------
+
+    def speech_begin(self) -> None:
+        """Отметка «Кара заговорила»: это время таймаут хода не считает.
+
+        Поля читаем через getattr: озвучку зовут и на лёгких заглушках Кары
+        (проверки, старые пути), где конструктор класса не выполнялся.
+        """
+        if getattr(self, "_speech_clock", None) is None:
+            self._speech_clock = time.monotonic()
+
+    def speech_end(self) -> None:
+        """Отметка «Кара договорила»: время речи уходит в общий счётчик."""
+        clock = getattr(self, "_speech_clock", None)
+        if clock is not None:
+            self._speech_total = getattr(self, "_speech_total", 0.0) + (
+                time.monotonic() - clock
+            )
+            self._speech_clock = None
+
+    def speech_credit(self) -> float:
+        """Сколько секунд ход провёл в речи (включая идущую прямо сейчас)."""
+        total = float(getattr(self, "_speech_total", 0.0) or 0.0)
+        clock = getattr(self, "_speech_clock", None)
+        if clock is not None:
+            total += time.monotonic() - clock
+        return total
+
+    async def timed_turn(self, coro) -> None:
+        """Ход целиком с таймаутом; barge-in отменяет его как задачу.
+
+        Бюджет считает РАБОТУ, а не речь: пока Кара говорит, время хода не
+        тратится. Иначе длинный ответ (1185 знаков ≈ 100 с речи) съедал бюджет
+        целиком, и ход обрывался на полуслове — вместе с ложным «Ответа всё нет»,
+        хотя ответ давно пришёл (живой разбор 01.12.2026: 45 таких обрывов в
+        журнале). Зависший ход по-прежнему снимается: речь кончилась — счёт
+        пошёл снова.
+        """
+        task = asyncio.ensure_future(coro)
+        deadline = time.monotonic() + TURN_TIMEOUT
+        credit = self.speech_credit()
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    task.cancel()
+                    _log.warning("Ход прерван по таймауту (%.0f с)", TURN_TIMEOUT)
+                    await self.notify_user("Ответа всё нет — попробуй ещё раз.")
+                    return
+                done, _pending = await asyncio.wait({task}, timeout=min(remaining, 2.0))
+                if task in done:
+                    return task.result()  # пробросит ошибку хода наверх
+                fresh = self.speech_credit()
+                if fresh > credit:
+                    deadline += fresh - credit
+                    credit = fresh
+        except asyncio.CancelledError:
+            _log.info("Ход отменён")
+            raise
+        finally:
+            if not task.done():
+                task.cancel()
+
 
 def install_signal_handlers(loop, events) -> None:
     """SIGINT/SIGTERM/SIGBREAK → штатное завершение через очередь событий.
@@ -5166,23 +5260,12 @@ async def hotkey_mode() -> None:
         # Ход доиграл: если в очереди ждут реплики — отвечаем на них по порядку.
         start_next_chat()
 
-    async def timed_turn(coro) -> None:
-        """Ход целиком с таймаутом; barge-in отменяет его как задачу."""
-        try:
-            await asyncio.wait_for(coro, TURN_TIMEOUT)
-        except asyncio.CancelledError:
-            _log.info("Ход отменён")
-            raise
-        except asyncio.TimeoutError:
-            _log.warning("Ход прерван по таймауту (%.0f с)", TURN_TIMEOUT)
-            await kara.notify_user("Ответа всё нет — попробуй ещё раз.")
-
     def spawn_turn(coro) -> None:
         nonlocal busy, current_turn
         if busy:
             return
         busy = True
-        task = asyncio.ensure_future(timed_turn(coro))
+        task = asyncio.ensure_future(kara.timed_turn(coro))
         current_turn = task
         kara._turn = task
         task.add_done_callback(on_turn_done)

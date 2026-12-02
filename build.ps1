@@ -157,6 +157,46 @@ if (Test-Path -LiteralPath $voiceModel) {
 }
 
 # --- компонент локального голоса (F5-TTS) ---
+# --- uv для локального голоса ---
+# У комплектного Python Кары вырезан модуль venv (проверено 02.12.2026:
+# `python -m venv` → «No module named venv»), поэтому на машине без своего Python
+# установка локального голоса падала с «нет компонентов Python» — живая жалоба
+# владельца. Кладём в поставку uv: он сам скачает нужный CPython 3.12, создаст
+# окружение и поставит пакеты — быстрее pip и без зависимостей от машины.
+Step "uv для локального голоса"
+$uvStage = Join-Path $stage 'tools'
+New-Item -ItemType Directory -Force -Path $uvStage | Out-Null
+$uvTarget = Join-Path $uvStage 'uv.exe'
+$uvSource = ''
+$localUv = Get-Command uv -ErrorAction SilentlyContinue
+if ($localUv) { $uvSource = $localUv.Source }
+if (-not $uvSource) {
+  $wingetRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+  if (Test-Path -LiteralPath $wingetRoot) {
+    $found = Get-ChildItem -LiteralPath $wingetRoot -Directory -Filter 'astral-sh.uv*' -ErrorAction SilentlyContinue |
+      ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter 'uv.exe' -ErrorAction SilentlyContinue } |
+      Select-Object -First 1
+    if ($found) { $uvSource = $found.FullName }
+  }
+}
+if ($uvSource -and (Test-Path -LiteralPath $uvSource)) {
+  Copy-Item -LiteralPath $uvSource -Destination $uvTarget -Force
+  Write-Host ("uv из этой машины: {0:N1} МБ" -f ((Get-Item -LiteralPath $uvTarget).Length / 1MB)) -ForegroundColor Green
+} else {
+  # На машине сборки uv может не стоять — скачиваем официальную сборку.
+  $uvZip = Join-Path $env:TEMP 'kara-uv-windows.zip'
+  $uvUrl = 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip'
+  Write-Host "Скачиваю uv: $uvUrl"
+  Invoke-WebRequest -Uri $uvUrl -OutFile $uvZip -UseBasicParsing
+  Expand-Archive -LiteralPath $uvZip -DestinationPath $uvStage -Force
+  $unpacked = Get-ChildItem -LiteralPath $uvStage -Recurse -Filter 'uv.exe' -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+  if (-not $unpacked) { throw "В архиве uv нет uv.exe: $uvZip" }
+  if ($unpacked.FullName -ne $uvTarget) { Move-Item -LiteralPath $unpacked.FullName -Destination $uvTarget -Force }
+  Write-Host ("uv скачан: {0:N1} МБ" -f ((Get-Item -LiteralPath $uvTarget).Length / 1MB)) -ForegroundColor Green
+}
+if (-not (Test-Path -LiteralPath $uvTarget)) { throw 'uv.exe не попал в поставку — локальный голос не встанет «из коробки»' }
+
 # Отдельная папка voice-local ставится в %LOCALAPPDATA%\Kara\voice-local, а не в {app}:
 # там живут venv, модели и настройки — они переживают переустановку Кары.
 # Чекпойнт F5 (1,3 ГБ) в git не хранится, поэтому берём его с машины сборки.

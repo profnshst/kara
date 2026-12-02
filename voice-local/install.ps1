@@ -3,18 +3,25 @@
 #   .\install.ps1                           обычная установка
 #   .\install.ps1 -Python <путь>            свой Python 3.12
 #   .\install.ps1 -BundledPython <путь>     комплектный Python Кары (запасной вариант)
+#   .\install.ps1 -UvPath <путь>            uv.exe из поставки Кары (основной путь)
 #   .\install.ps1 -Reference <путь.wav>     свой эталон голоса
 #
-# Что делает: находит Python 3.12 (свой, из окружения, uv, `py -3.12`, PATH или
-# комплектный Python Кары), создаёт отдельное окружение в папке компонента,
-# ставит torch с CUDA (проверяет, что он ДЕЙСТВИТЕЛЬНО видит видеокарту), F5-TTS
-# и модели, готовит токен службы и прогоняет пробный синтез.
+# Что делает: берёт uv из поставки Кары (он сам скачает нужный CPython 3.12 и
+# создаст окружение), а если uv нет — ищет Python 3.12 (свой, из окружения, uv,
+# `py -3.12`, PATH или комплектный Python Кары). Затем ставит torch с CUDA
+# (проверяет, что он ДЕЙСТВИТЕЛЬНО видит видеокарту), F5-TTS и модели, готовит
+# токен службы и прогоняет пробный синтез.
+#
+# Почему uv, а не комплектный Python: у него вырезан модуль venv (проверено
+# 02.12.2026: `python -m venv` → «No module named venv»), и на машине без своего
+# Python установка падала с «нет компонентов Python» — жалоба владельца.
 #
 # Повторная установка НЕ перезаписывает config.json и не трогает token.txt:
 # настройки голоса и токен службы принадлежат владельцу.
 param(
     [string]$Python = '',
     [string]$BundledPython = '',
+    [string]$UvPath = '',
     [string]$Reference = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -42,6 +49,31 @@ Write-Host "Папка компонента: $Dir"
 Write-Host ''
 
 # --- 1. Python ---------------------------------------------------------------
+function Find-Uv {
+    <# uv из поставки Кары, из PATH или из winget-папки. Пусто — нет uv. #>
+    param([string]$Hint)
+    $candidates = @()
+    if ($Hint) { $candidates += $Hint }
+    if ($env:KARA_LOCAL_VOICE_UV) { $candidates += $env:KARA_LOCAL_VOICE_UV }
+    try {
+        $cmd = Get-Command uv -ErrorAction Stop
+        if ($cmd.Source) { $candidates += $cmd.Source }
+    } catch { }
+    $winget = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    if (Test-Path -LiteralPath $winget) {
+        Get-ChildItem -LiteralPath $winget -Directory -Filter 'astral-sh.uv*' -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                $exe = Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter 'uv.exe' -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+                if ($exe) { $candidates += $exe.FullName }
+            }
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
+    }
+    return ''
+}
+
 function Find-UvPython {
     <# uv кладёт интерпретаторы в %APPDATA%\uv\python\cpython-3.12*-windows-*\. #>
     $root = Join-Path $env:APPDATA 'uv\python'
@@ -80,18 +112,27 @@ function Find-Python {
     return ''
 }
 
+$script:Uv = Find-Uv -Hint $UvPath
+if ($script:Uv) {
+    Write-Host "uv: $script:Uv" -ForegroundColor Cyan
+} else {
+    Write-Host 'uv не найден — ищу Python на этой машине.' -ForegroundColor Yellow
+}
+
 $python = Find-Python -Hint $Python -Bundled $BundledPython
-if (-not $python) {
-    Write-Host 'НЕ НАЙДЕН Python 3.12.' -ForegroundColor Red
+if (-not $python -and -not $script:Uv) {
+    Write-Host 'НЕ НАЙДЕН Python 3.12 и нет uv.' -ForegroundColor Red
     Write-Host 'Поставьте Python 3.12 или укажите путь: .\install.ps1 -Python "C:\...\python.exe"'
     Write-Host 'Если ставит установщик Кары — сообщите ему путь комплектного Python:'
     Write-Host '  .\install.ps1 -BundledPython "C:\...\Programs\Kara\python\python.exe"'
     exit 2
 }
-$ver = & $python -c "import sys; print('%d.%d' % sys.version_info[:2])"
-Write-Host "Python: $python (версия $ver)"
-if ($ver -ne '3.12') {
-    Write-Host "ВНИМАНИЕ: проверялось на 3.12, у вас $ver — может не установиться." -ForegroundColor Yellow
+if ($python) {
+    $ver = & $python -c "import sys; print('%d.%d' % sys.version_info[:2])"
+    Write-Host "Python: $python (версия $ver)"
+    if ($ver -ne '3.12') {
+        Write-Host "ВНИМАНИЕ: проверялось на 3.12, у вас $ver — может не установиться." -ForegroundColor Yellow
+    }
 }
 
 # --- 1a. Чекпойнт модели -----------------------------------------------------
@@ -136,17 +177,38 @@ function Install-Pip {
     if ($LASTEXITCODE -ne 0) { Write-Host 'НЕ УДАЛОСЬ поставить pip.' -ForegroundColor Red; exit 3 }
 }
 
+function Invoke-Pip {
+    <# Ставит пакеты: через uv (быстро и без pip в окружении), иначе — pip. #>
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Packages)
+    if ($script:Uv) {
+        & $script:Uv pip install --python $script:VoicePython @Packages
+    } else {
+        & $script:VoicePython -m pip install @Packages
+    }
+    return $LASTEXITCODE
+}
+
 if (-not (Test-Path -LiteralPath $script:VoicePython)) {
     Write-Host 'Создаю отдельное окружение (venv)…'
-    if (Test-EmbeddablePython -Path $python) {
+    if ($script:Uv) {
+        # Главный путь: uv сам скачает нужный CPython 3.12 и поставит pip в
+        # окружение. Машине НЕ нужен свой Python — это и есть «из коробки».
+        & $script:Uv venv --python 3.12 --seed $script:VoiceVenv
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host 'uv не смог создать окружение.' -ForegroundColor Red
+            exit 3
+        }
+    } elseif (Test-EmbeddablePython -Path $python) {
         Write-Host 'Python Кары — embeddable: venv без pip, затем get-pip.py…'
         & $python -m venv --without-pip $script:VoiceVenv
         if ($LASTEXITCODE -eq 0) {
             Install-Pip -VenvPython $script:VoicePython
         } else {
-            # У части embeddable-сборок модуля venv нет вовсе — сообщаем честно.
+            # У embeddable-сборки Python модуля venv нет вовсе (проверено
+            # 02.12.2026) — поэтому в поставку Кары идёт uv.
             Write-Host 'У комплектного Python нет модуля venv.' -ForegroundColor Red
-            Write-Host 'Укажите свой Python 3.12: .\install.ps1 -Python "C:\...\python.exe"'
+            Write-Host 'Нужен uv из поставки Кары или свой Python 3.12:'
+            Write-Host '  .\install.ps1 -UvPath "C:\...\Programs\Kara\tools\uv.exe"'
             exit 3
         }
     } else {
@@ -160,7 +222,9 @@ if (-not (Test-Path -LiteralPath $script:VoicePython)) {
 } else {
     Write-Host 'Окружение уже есть, обновляю зависимости.'
 }
-& $script:VoicePython -m pip install --upgrade pip --quiet
+if (-not $script:Uv) {
+    & $script:VoicePython -m pip install --upgrade pip --quiet
+}
 
 # --- 3. torch с CUDA ---------------------------------------------------------
 # ВАЖНО: torch ставим первым и с индексом CUDA. Если поставить coqui-tts/обычный
@@ -168,18 +232,20 @@ if (-not (Test-Path -LiteralPath $script:VoicePython)) {
 # эксперименте) — тогда голос будет считаться на процессоре в 10 раз медленнее.
 Write-Host ''
 Write-Host 'Ставлю torch с CUDA (cu126, ~2,5 ГБ — это долго)…' -ForegroundColor Cyan
-& $script:VoicePython -m pip install torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu126
-if ($LASTEXITCODE -ne 0) { Write-Host 'НЕ УДАЛОСЬ поставить torch.' -ForegroundColor Red; exit 4 }
+$code = Invoke-Pip torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu126
+if ($code -ne 0) { Write-Host 'НЕ УДАЛОСЬ поставить torch.' -ForegroundColor Red; exit 4 }
 
 Write-Host 'Ставлю coqui-tts (общие зависимости), F5-TTS и звуковые библиотеки…' -ForegroundColor Cyan
-& $script:VoicePython -m pip install coqui-tts==0.28.0 soundfile==0.14.0 "numpy<3"
-if ($LASTEXITCODE -eq 0) {
+$code = Invoke-Pip coqui-tts==0.28.0 soundfile==0.14.0 "numpy<3"
+if ($code -eq 0) {
     # f5-tts может подменить CUDA-сборку torch на CPU — после него ставим CUDA снова
-    & $script:VoicePython -m pip install f5-tts==1.1.22
-    & $script:VoicePython -m pip install ruaccent
-    & $script:VoicePython -m pip install --force-reinstall torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu126
+    $code = Invoke-Pip f5-tts==1.1.22
+    if ($code -eq 0) { $code = Invoke-Pip ruaccent }
+    if ($code -eq 0) {
+        $code = Invoke-Pip --force-reinstall torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu126
+    }
 }
-if ($LASTEXITCODE -ne 0) { Write-Host 'НЕ УДАЛОСЬ поставить зависимости голоса.' -ForegroundColor Red; exit 5 }
+if ($code -ne 0) { Write-Host 'НЕ УДАЛОСЬ поставить зависимости голоса.' -ForegroundColor Red; exit 5 }
 
 # --- 4. Проверка, что CUDA реально работает ---------------------------------
 Write-Host ''

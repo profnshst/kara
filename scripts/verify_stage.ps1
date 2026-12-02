@@ -49,6 +49,10 @@ $required = @(
   'scripts\watchdog_core.py',
 'scripts\kara_launch.vbs',
   'scripts\set_key.py',
+  'scripts\prepare_office.py',
+  # uv — обязателен: у комплектного Python нет модуля venv, и без uv локальный
+  # голос не встаёт на машине без своего Python (жалоба владельца 02.12.2026).
+  'tools\uv.exe',
   'VERSION',
   'assets\icon\tray_icon.png',
   'assets\icon\kara.ico'

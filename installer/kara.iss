@@ -68,12 +68,14 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; Description: "Запустить Кара"; Flags: postinstall skipifsilent runasoriginaluser nowait
 ; Зависимости компонента голоса (torch с CUDA, coqui-tts, f5-tts, ruaccent —
 ; около 10 ГБ) ставятся ПОСЛЕ установки и отдельным окном: визард не должен
-; висеть 10–20 минут. Скрипт сам найдёт Python (в конце — комплектный Python
-; Кары) и честно скажет, если не нашёл. runasoriginaluser — окружение и
-; автозапуск службы живут в профиле пользователя, а не в администратора.
+; висеть 10–20 минут. Ставит uv из поставки Кары: он сам скачает нужный
+; CPython 3.12, поэтому свой Python на машине НЕ нужен — иначе у людей без
+; Python локальный голос не поднимался («нет компонентов Python», 02.12.2026).
+; Комплектный Python оставлен запасным вариантом. runasoriginaluser — окружение
+; и автозапуск службы живут в профиле пользователя, а не в администратора.
 ; Шелл выбираем в [Code]: pwsh 7, а если его нет — Windows PowerShell.
-Filename: "pwsh.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist; Check: HasPowerShellSeven
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait; Check: HasNoPowerShellSeven
+Filename: "pwsh.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -UvPath ""{app}\tools\uv.exe"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist; Check: HasPowerShellSeven
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -UvPath ""{app}\tools\uv.exe"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait; Check: HasNoPowerShellSeven
 ; Локальный офисный движок (Word/Excel: формулы, PDF, страницы) скачивается при
 ; ПЕРВОМ обращении, и это выглядело как «Кара зависла» (жалоба владельца
 ; 30.11.2026: «тупит в Word и Excel»). Готовим заранее, отдельной задачей: отказ

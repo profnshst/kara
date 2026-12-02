@@ -63,5 +63,41 @@ class VoiceInstallUvTests(unittest.TestCase):
         self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "install.ps1 потерял BOM")
 
 
+class VoiceTorchChoiceTests(unittest.TestCase):
+    """Без видеокарты NVIDIA не тянем 2,5 ГБ CUDA: ставим сборку для процессора."""
+
+    def read(self, rel: str) -> str:
+        return (ROOT / rel).read_text(encoding="utf-8-sig")
+
+    def test_install_script_can_choose_torch_build(self):
+        text = self.read("voice-local/install.ps1")
+        self.assertIn("[ValidateSet('auto', 'cuda', 'cpu')][string]$Torch", text)
+        self.assertIn("function Test-NvidiaGpu", text, "нет определения видеокарты")
+        self.assertIn("nvidia-smi", text, "нет проверки через nvidia-smi")
+        self.assertIn("Win32_VideoController", text, "нет проверки через список устройств")
+
+    def test_cuda_index_only_when_needed(self):
+        text = self.read("voice-local/install.ps1")
+        self.assertIn(
+            "$torchIndex = if ($useCuda) { 'https://download.pytorch.org/whl/cu126' } else { '' }",
+            text,
+            "индекс CUDA должен подставляться только для сборки с CUDA",
+        )
+        self.assertIn("~200 МБ", text, "нет честного размера сборки для процессора")
+        self.assertIn("медленным", text, "нет предупреждения о медленной работе без видеокарты")
+
+    def test_stt_model_is_prefetched(self):
+        script = ROOT / "installer" / "app_scripts" / "prepare_stt.py"
+        self.assertTrue(script.is_file(), "нет скрипта предзагрузки распознавания")
+        text = script.read_text(encoding="utf-8")
+        self.assertIn("snapshot_download", text)
+        self.assertIn("Systran/faster-whisper-small", text, "не та модель, что берёт ядро")
+
+    def test_installer_runs_stt_prefetch(self):
+        text = self.read("installer/kara.iss")
+        self.assertIn("prepare_stt.py", text, "установщик не готовит распознавание")
+        self.assertIn("Подготовить распознавание речи", text, "нет понятной подписи задачи")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -81,6 +81,10 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Fil
 ; 30.11.2026: «тупит в Word и Excel»). Готовим заранее, отдельной задачей: отказ
 ; ничего не ломает — движок скачается при первом обращении, как раньше.
 Filename: "{app}\python\python.exe"; Parameters: """{app}\scripts\prepare_office.py"""; Description: "Подготовить офисный движок для Word/Excel (скачивание ~300 МБ, один раз)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist
+; Модель распознавания речи (~500 МБ) качалась при ПЕРВОМ обращении к Каре, и
+; первый разговор начинался с ожидания. Готовим заранее, отдельной задачей;
+; отказ ничего не ломает — модель скачается при первом обращении, как раньше.
+Filename: "{app}\python\python.exe"; Parameters: """{app}\scripts\prepare_stt.py"""; Description: "Подготовить распознавание речи (скачивание ~500 МБ, один раз)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist
 
 [InstallDelete]
 ; Модель аватара раньше лежала и в {app} (90 МБ) — теперь она только внутри PCK

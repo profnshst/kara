@@ -22,7 +22,10 @@ param(
     [string]$Python = '',
     [string]$BundledPython = '',
     [string]$UvPath = '',
-    [string]$Reference = ''
+    [string]$Reference = '',
+    # Какую сборку torch ставить: auto — по видеокарте (нет NVIDIA → процессор),
+    # cuda — принудительно с CUDA, cpu — принудительно без неё.
+    [ValidateSet('auto', 'cuda', 'cpu')][string]$Torch = 'auto'
 )
 $ErrorActionPreference = 'Stop'
 # Пути определяем сами, а потом подхватываем _common.ps1, если он читается.
@@ -226,23 +229,66 @@ if (-not $script:Uv) {
     & $script:VoicePython -m pip install --upgrade pip --quiet
 }
 
-# --- 3. torch с CUDA ---------------------------------------------------------
-# ВАЖНО: torch ставим первым и с индексом CUDA. Если поставить coqui-tts/обычный
-# PyPI первым, pip может подменить CUDA-сборку на CPU-сборку (так и было в
-# эксперименте) — тогда голос будет считаться на процессоре в 10 раз медленнее.
+# --- 3. torch: CUDA или процессор -------------------------------------------
+# ВАЖНО: torch ставим первым. Если поставить coqui-tts/обычный PyPI первым, pip
+# может подменить CUDA-сборку на CPU-сборку (так и было в эксперименте) — тогда
+# голос будет считаться на процессоре в 10 раз медленнее.
+#
+# Видеокарту проверяем ДО скачивания (жалоба владельца 02.12.2026: «из коробки»):
+# на машине без NVIDIA CUDA-сборка — это 2,5 ГБ впустую. Тогда ставим сборку для
+# процессора (в разы меньше) и честно предупреждаем, что клон будет медленным.
+function Test-NvidiaGpu {
+    <# Имя видеокарты NVIDIA или пусто. Сначала nvidia-smi, потом список устройств. #>
+    try {
+        $out = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) { return ("$($out | Select-Object -First 1)").Trim() }
+    } catch { }
+    try {
+        $card = Get-CimInstance Win32_VideoController -ErrorAction Stop |
+            Where-Object { $_.Name -like '*NVIDIA*' } | Select-Object -First 1
+        if ($card) { return $card.Name }
+    } catch { }
+    return ''
+}
+
+$gpu = ''
+$useCuda = $false
+if ($Torch -eq 'cuda') {
+    $useCuda = $true
+    $gpu = 'задано параметром -Torch cuda'
+} elseif ($Torch -eq 'cpu') {
+    Write-Host 'Сборка без CUDA: задано параметром -Torch cpu.' -ForegroundColor Yellow
+} else {
+    $gpu = Test-NvidiaGpu
+    $useCuda = [bool]$gpu
+}
+if ($useCuda) {
+    Write-Host ("Видеокарта NVIDIA: " + $gpu) -ForegroundColor Green
+} else {
+    Write-Host 'Видеокарта NVIDIA не найдена — ставлю сборку torch для процессора.' -ForegroundColor Yellow
+    Write-Host 'Локальный голос заработает, но будет медленным (речь считается в разы дольше).' -ForegroundColor Yellow
+    Write-Host 'Облачный голос и встроенный голос Windows работают как обычно.' -ForegroundColor Yellow
+}
+
+$torchIndex = if ($useCuda) { 'https://download.pytorch.org/whl/cu126' } else { '' }
+$torchSize = if ($useCuda) { '~2,5 ГБ — это долго' } else { '~200 МБ' }
 Write-Host ''
-Write-Host 'Ставлю torch с CUDA (cu126, ~2,5 ГБ — это долго)…' -ForegroundColor Cyan
-$code = Invoke-Pip torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu126
+Write-Host ("Ставлю torch ({0}, {1})…" -f $(if ($useCuda) { 'CUDA cu126' } else { 'процессор' }), $torchSize) -ForegroundColor Cyan
+$torchArgs = @('torch==2.9.1', 'torchaudio==2.9.1')
+if ($torchIndex) { $torchArgs += @('--index-url', $torchIndex) }
+$code = Invoke-Pip @torchArgs
 if ($code -ne 0) { Write-Host 'НЕ УДАЛОСЬ поставить torch.' -ForegroundColor Red; exit 4 }
 
 Write-Host 'Ставлю coqui-tts (общие зависимости), F5-TTS и звуковые библиотеки…' -ForegroundColor Cyan
 $code = Invoke-Pip coqui-tts==0.28.0 soundfile==0.14.0 "numpy<3"
 if ($code -eq 0) {
-    # f5-tts может подменить CUDA-сборку torch на CPU — после него ставим CUDA снова
+    # f5-tts может подменить сборку torch — после него ставим нужную снова
     $code = Invoke-Pip f5-tts==1.1.22
     if ($code -eq 0) { $code = Invoke-Pip ruaccent }
     if ($code -eq 0) {
-        $code = Invoke-Pip --force-reinstall torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu126
+        $again = @('--force-reinstall', 'torch==2.9.1', 'torchaudio==2.9.1')
+        if ($torchIndex) { $again += @('--index-url', $torchIndex) }
+        $code = Invoke-Pip @again
     }
 }
 if ($code -ne 0) { Write-Host 'НЕ УДАЛОСЬ поставить зависимости голоса.' -ForegroundColor Red; exit 5 }
@@ -253,8 +299,13 @@ Write-Host 'Проверяю видеокарту…'
 $cuda = & $script:VoicePython -c "import torch; print('1' if torch.cuda.is_available() else '0'); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')" 2>&1
 $lines = @($cuda | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
 if ($lines[0] -ne '1') {
-    Write-Host 'ВНИМАНИЕ: torch НЕ видит CUDA — голос будет считаться на процессоре.' -ForegroundColor Yellow
-    Write-Host 'Это работает, но медленно (20 с речи ~1-2 минуты).' -ForegroundColor Yellow
+    if ($useCuda) {
+        Write-Host 'ВНИМАНИЕ: torch НЕ видит CUDA — голос будет считаться на процессоре.' -ForegroundColor Yellow
+        Write-Host 'Это работает, но медленно (20 с речи ~1-2 минуты).' -ForegroundColor Yellow
+    } else {
+        # Так и задумано: видеокарты NVIDIA нет, сборка для процессора.
+        Write-Host 'Голос будет считаться на процессоре — медленнее, но работает.' -ForegroundColor Yellow
+    }
 } else {
     Write-Host ("Видеокарта: " + $lines[1]) -ForegroundColor Green
 }

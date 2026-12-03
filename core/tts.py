@@ -332,6 +332,38 @@ def trailing_pause(word: str) -> float:
     return pause
 
 
+def speech_span(pcm, rate: int, threshold: float = 0.01) -> tuple:
+    """Где в куске звука реально речь: (начало, конец) в секундах.
+
+    Клон добавляет по краям тишину — замер 03.12.2026: около 0,26 с спереди и
+    1,0 с сзади на каждый кусок. Она не речь, и метки слов по ней растягивать
+    нельзя: первое слово начинало двигать губами за 0,16 с до звука, а последнее
+    тянулось в тишину. Границы берём по громкости (окна по 20 мс).
+
+    Если речи не нашли вовсе — возвращаем весь кусок: пусть лучше метки будут
+    как раньше, чем пропадут.
+    """
+    try:
+        import numpy
+    except Exception:  # noqa: BLE001 — без numpy работаем по-старому
+        return 0.0, (len(pcm) / float(rate or 1) if rate else 0.0)
+    try:
+        audio = numpy.frombuffer(pcm, dtype="<f4") if isinstance(pcm, (bytes, bytearray)) else numpy.asarray(pcm, dtype="float32")
+    except Exception:  # noqa: BLE001
+        return 0.0, (len(pcm) / float(rate or 1) if rate else 0.0)
+    total = len(audio) / float(rate or 1)
+    window = max(1, int(rate * 0.02))
+    usable = (len(audio) // window) * window
+    if usable <= 0 or not rate:
+        return 0.0, total
+    frames = audio[:usable].reshape(-1, window)
+    loud = numpy.sqrt((frames ** 2).mean(axis=1)) > float(threshold)
+    indexes = numpy.flatnonzero(loud)
+    if indexes.size == 0:
+        return 0.0, total
+    return float(indexes[0]) * window / rate, float(indexes[-1] + 1) * window / rate
+
+
 def approximate_word_marks(text: str, duration: float, offset: float = 0.0) -> list:
     """Приблизительные метки слов для локального синтеза.
 
@@ -1802,8 +1834,16 @@ class Tts:
                 # особенно заметно (живая жалоба 03.12.2026: «липсинк сбивается»).
                 seconds = len(pcm) / float(rate or LOCAL_VOICE_RATE)
                 mark_text = getattr(client, "last_spoken_text", "") or fragment
+                # Метки — по РЕЧИ, а не по всему куску: клон добавляет по краям
+                # тишину (~0,26 с спереди и ~1,0 с сзади), и по ней первое слово
+                # двигало губами до звука, а последнее тянулось в тишину.
+                speech_start, speech_end = speech_span(pcm, rate or LOCAL_VOICE_RATE)
                 self.last_stream_words.extend(
-                    approximate_word_marks(mark_text, seconds, self._local_word_offset)
+                    approximate_word_marks(
+                        mark_text,
+                        max(0.05, speech_end - speech_start),
+                        self._local_word_offset + speech_start,
+                    )
                 )
                 self._local_word_offset += seconds
                 yield pcm, rate

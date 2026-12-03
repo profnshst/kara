@@ -65,6 +65,11 @@ func _process(_delta: float) -> bool:
 		var label: Label = scene.confirm_label
 		print("ПАНЕЛЬ: поз=%s размер=%s видно=%s родитель=%s" % [
 			panel.position, panel.size, panel.visible, panel.get_parent().get_class()])
+		var sb: StyleBox = panel.get_theme_stylebox("panel")
+		var alpha: float = -1.0
+		if sb is StyleBoxFlat:
+			alpha = sb.bg_color.a
+		print("ФОН панели: непрозрачность=%s (1.0 — не просвечивает)" % alpha)
 		print("ТЕКСТ: размер=%s нужно_по_тексту=%s" % [
 			label.size, label.get_combined_minimum_size()])
 		print("КНОПКИ: «%s» %s | «%s» %s" % [

@@ -2699,11 +2699,22 @@ func _build_confirm_panel(parent: Control) -> void:
 
 	confirm_panel = Panel.new()
 	confirm_panel.visible = false
+	# Фон задаём ЯВНО и непрозрачным: окно аватара прозрачное (per-pixel
+	# transparency), и панель со стилем из темы просвечивала — владелец видел
+	# только текст, висящий над рабочим столом (жалоба 03.12.2026).
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.11, 0.11, 0.14, 1.0)
+	style.border_color = Color(0.52, 0.40, 0.85, 1.0)
+	style.set_border_width_all(2)
+	style.set_corner_radius_all(10)
+	confirm_panel.add_theme_stylebox_override("panel", style)
 	confirm_layer.add_child(confirm_panel)
 
 	confirm_label = Label.new()
 	confirm_label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	confirm_label.add_theme_font_size_override("font_size", 15)
+	#: Светлый текст на тёмной панели: иначе на светлых обоях не читается.
+	confirm_label.add_theme_color_override("font_color", Color(0.96, 0.96, 0.98))
 	confirm_label.vertical_alignment = VERTICAL_ALIGNMENT_TOP
 	confirm_panel.add_child(confirm_label)
 

@@ -172,5 +172,52 @@ class SafetyTests(KaraTestCase, unittest.TestCase):
         self.assertIn("'SAVED|0'", text, "скрипт должен подтверждать, что не сохраняет")
 
 
+class RegistrationTests(KaraTestCase, unittest.TestCase):
+    """Инструмент есть в коде — мало: он обязан ВЫДАВАТЬСЯ Каре при запуске.
+
+    Живой случай 03.12.2026: модуль и инструменты лежали в поставке, но
+    register_live_office() никто не звал — в реестре их не было, и Кара честно
+    отвечала владельцу «в чужой документ печатать не могу». Моя прежняя проверка
+    это пропустила: я вызывал регистрацию вручную, а не проверял запуск.
+    """
+
+    def test_startup_registers_them(self):
+        source = (ROOT / "core" / "main.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "register_live_office()", source,
+            "запуск ядра не регистрирует инструменты работы в открытом документе",
+        )
+
+    def test_prompt_knows_about_them(self):
+        prompt = (ROOT / "core" / "llm.py").read_text(encoding="utf-8")
+        self.assertIn("live_document", prompt, "инструкция не знает про инструмент чтения")
+        self.assertIn("edit_live_document", prompt, "инструкция не знает про инструмент записи")
+        self.assertIn(
+            "в чужой документ не умею",
+            prompt,
+            "нет прямого запрета отговариваться «не умею»",
+        )
+
+    def test_every_tool_module_is_wired_somewhere(self):
+        """Общая защита: у каждого модуля с register_* должен быть вызов."""
+        import re
+
+        tools_dir = ROOT / "core" / "tools"
+        callers = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in [ROOT / "core" / "main.py"] + sorted(tools_dir.glob("*.py"))
+        )
+        missing = []
+        for path in sorted(tools_dir.glob("*.py")):
+            body = path.read_text(encoding="utf-8")
+            for name in re.findall(r"^def (register_[a-z_]+)\(", body, re.M):
+                without_def = callers.replace("def %s()" % name, "")
+                if ("%s()" % name) not in without_def:
+                    missing.append("%s.%s" % (path.name, name))
+        self.assertEqual(missing, [], "инструменты никто не регистрирует: %s" % missing)
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()

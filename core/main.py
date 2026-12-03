@@ -872,6 +872,14 @@ class Kara:
 
             sources_tools.set_core(self)
             sources_tools.register_sources()
+            # Совместная работа в ОТКРЫТОМ документе владельца: live_document
+            # (посмотреть и прочитать) и edit_live_document (записать по адресу).
+            # Без этого вызова инструменты существовали, но Каре не выдавались —
+            # и она честно отвечала «в чужой документ печатать не могу» (случай
+            # 03.12.2026: в журнале ни одного вызова нового инструмента).
+            from .tools import office_live as live_tools
+
+            live_tools.register_live_office()
             # Скрипты (Code Mode): один сценарий вместо десятка вызовов модели.
             # Мост уже создан — передаём ему адрес и токен для дочернего процесса.
             from .tools import script as script_tools

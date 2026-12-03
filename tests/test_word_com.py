@@ -638,10 +638,14 @@ class TimeoutCostTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         def forbidden():
             raise AssertionError("CIM-запрос подняли, хотя Word не запущен")
 
+        # Кэш процессов чистим и просим свежий ответ: у владельца Word может быть
+        # открыт, и запись из кэша выдавала бы «Word есть», хотя проверяем ровно
+        # обратное (живой случай 03.12.2026: тест падал, пока у владельца был
+        # открыт Word).
         with mock.patch.object(word_com, "_word_pids_fast", lambda: []), mock.patch.object(
             word_com, "_powershell_exe", forbidden
-        ):
-            self.assertEqual(word_com._word_processes(), [])
+        ), mock.patch.dict(word_com._WORD_PROCESSES_CACHE, {"at": 0.0, "entries": []}):
+            self.assertEqual(word_com._word_processes(fresh=True), [])
 
     def test_word_present_still_reads_details(self):
         """Если Word есть — pid читаем как раньше, только без CIM."""

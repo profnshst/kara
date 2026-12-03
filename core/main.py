@@ -2223,7 +2223,6 @@ class Kara:
         last_send_audio = 0.0
         full_text = spoken if isinstance(spoken, str) else ""
         all_words: list = []
-        taken = 0
         try:
             # Пока звук идёт, бюджет хода не тратится (см. timed_turn). Внутри
             # try — чтобы отметка не осталась включённой, если что-то сорвётся.
@@ -2231,15 +2230,27 @@ class Kara:
             async for piece in text_pieces():
                 if not isinstance(spoken, str):
                     full_text += piece
+                # Метки каждого куска синтеза начинаются с нуля, а окно ждёт
+                # секунды ОТ НАЧАЛА ответа (append лишь дополняет список). Поэтому
+                # помним, сколько слов взяли из ЭТОГО куска и сколько звука уже
+                # сыграно до него. Без сброса счётчика слова второго и следующих
+                # предложений не доходили до окна вовсе — «липсинк не срабатывает
+                # на втором предложении» (живая жалоба 03.12.2026).
+                piece_words = 0
+                piece_start = fed_seconds
                 async for pcm, rate in self.tts.synth_stream(piece):
                     fed_seconds += len(pcm) / float(rate or 1)
-                    # Список слов растёт по ходу синтеза, а с новым куском текста
-                    # начинается заново — берём только НОВЫЕ слова, иначе липсинк
-                    # получал бы дубли.
                     current = self._stream_words()
-                    if len(current) > taken:
-                        all_words.extend(current[taken:])
-                        taken = len(current)
+                    if len(current) > piece_words:
+                        for mark in current[piece_words:]:
+                            all_words.append(
+                                {
+                                    "t": round(float(mark.get("t") or 0.0) + piece_start, 3),
+                                    "d": mark.get("d", 0.0),
+                                    "w": mark.get("w", ""),
+                                }
+                            )
+                        piece_words = len(current)
                     words = all_words
                     if not sent_state:
                         sent_state = True

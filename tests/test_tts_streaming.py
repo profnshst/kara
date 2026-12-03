@@ -750,5 +750,64 @@ class SpeakPiecesTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
             )
 
 
+    async def test_words_of_later_sentences_reach_the_window(self):
+        """Слова второго и следующих предложений обязаны дойти до окна.
+
+        Живая жалоба 03.12.2026: «липсинк не срабатывает на втором и следующих
+        предложениях в одном монологе». Причина: счётчик уже отданных слов не
+        сбрасывался на новом куске синтеза, а список слов каждого куска начинается
+        заново — новые метки не проходили проверку «их больше, чем отдано».
+        """
+        kara = self.stub_kara()
+        sent = []
+        original = main_mod.send_talking
+
+        async def collect(bridge, spoken, words, append, at=None):
+            sent.append((list(words), append))
+            await original(bridge, spoken, words, append, at=at)
+
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer), \
+                mock.patch.object(main_mod, "send_talking", collect):
+            await kara.speak_pieces(self.pieces("Первое предложение. ", "Второе предложение."))
+
+        all_words = [mark["w"] for portion, _append in sent for mark in portion]
+        self.assertTrue(all_words, "окну не ушло ни одного слова")
+        times = [mark["t"] for portion, _append in sent for mark in portion]
+        self.assertGreater(len(times), 3, "слова второго предложения не дошли: %r" % times)
+        self.assertEqual(len(set(times)), len(times), "дубли по времени: %r" % times)
+        # Порядок внутри порции — по возрастанию (окно сортирует список само, но
+        # каждая порция должна быть осмысленной).
+        for portion, _append in sent:
+            portion_times = [mark["t"] for mark in portion]
+            self.assertEqual(
+                portion_times, sorted(portion_times), "порция не по возрастанию: %r" % portion_times
+            )
+        self.assertGreater(
+            max(times), 1.5, "времена второго предложения не сдвинулись вперёд: %r" % times
+        )
+
+    async def test_word_times_are_absolute_across_sentences(self):
+        """Времена слов — секунды от начала ответа, а не от начала предложения."""
+        kara = self.stub_kara()
+        sent = []
+        original = main_mod.send_talking
+
+        async def collect(bridge, spoken, words, append, at=None):
+            sent.append(list(words))
+            await original(bridge, spoken, words, append, at=at)
+
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer), \
+                mock.patch.object(main_mod, "send_talking", collect):
+            await kara.speak_pieces(self.pieces("Раз. ", "Два. ", "Три."))
+
+        times = [mark["t"] for portion in sent for mark in portion]
+        self.assertGreater(len(times), 3)
+        # Второе предложение не должно начинаться с нуля: иначе окно считает это
+        # новой фразой и переякоривает часы (см. _arm_speech в preview.gd).
+        self.assertGreater(
+            len([t for t in times if t > 1.0]), 2, "времена сбрасываются на каждом предложении: %r" % times
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

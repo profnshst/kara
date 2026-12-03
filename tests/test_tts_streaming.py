@@ -8,6 +8,7 @@ import asyncio
 import base64
 import pathlib
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy
@@ -643,6 +644,111 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
             await kara.speak("Проверила — обновлений нет")
 
         self.assertEqual(kara.order, ["файл", "звук"])
+
+class SpeakPiecesTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
+    """Озвучка ответа, который ещё печатается (поток модели).
+
+    Разбор 03.12.2026: без этого Кара ждала весь ответ целиком (живой ход
+    «модель 34,08 с») и только потом начинала синтез.
+    """
+
+    def stub_kara(self):
+        kara = main_mod.Kara.__new__(main_mod.Kara)
+        kara.settings = {"tts_volume": 0.0}
+        kara.bridge = mock.Mock()
+        kara.bridge.send = mock.AsyncMock()
+        kara._details_shown = False
+        kara._told_about_fallback = True
+        kara.sent = []
+
+        async def send(payload):
+            kara.sent.append(payload)
+
+        kara._send = send
+        kara._idle = mock.AsyncMock()
+
+        class StubTts:
+            used_fallback = False
+            last_stream_broken = False
+            last_stream_words = []
+
+            def __init__(self):
+                self.texts = []
+
+            async def synth_stream(self, text):
+                self.texts.append(text)
+                self.last_stream_words = []
+                index = 0
+                for _ in range(3):
+                    index += 1
+                    self.last_stream_words.append(
+                        {"t": round(0.5 * index, 3), "d": 0.4, "w": "слово%d" % index}
+                    )
+                yield pcm(0.3), 24000
+
+            async def synth_cued(self, text):
+                return "файл.mp3", []
+
+        kara.tts = StubTts()
+        return kara
+
+    @staticmethod
+    async def pieces(*chunks):
+        for chunk in chunks:
+            yield chunk
+
+    async def test_sentences_are_spoken_as_they_arrive(self):
+        kara = self.stub_kara()
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer):
+            spoke = await kara.speak_pieces(
+                self.pieces("Проверила обновления. ", "Всё на месте.")
+            )
+        self.assertTrue(spoke, "ничего не прозвучало")
+        self.assertEqual(
+            kara.tts.texts,
+            ["Проверила обновления.", "Всё на месте."],
+            "предложения ушли в синтез не по мере прихода",
+        )
+
+    async def test_one_player_for_the_whole_answer(self):
+        """Проигрыватель один: иначе между предложениями была бы пауза."""
+        kara = self.stub_kara()
+        FakePlayer.instances = []
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer):
+            await kara.speak_pieces(self.pieces("Раз. ", "Два. ", "Три."))
+        self.assertEqual(len(FakePlayer.instances), 1, "проигрывателей больше одного")
+        self.assertGreaterEqual(len(FakePlayer.instances[0].feeds), 3)
+
+    async def test_markup_is_not_spoken(self):
+        """Разметка вызова инструмента вслух не читается."""
+        kara = self.stub_kara()
+        kara.llm = SimpleNamespace(looks_like_tool_markup=lambda text: "invoke" in text)
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer):
+            spoke = await kara.speak_pieces(
+                self.pieces('<|DSML|invoke name="browser">', "Привет!")
+            )
+        self.assertTrue(spoke, "обычный текст обязан прозвучать")
+        self.assertEqual(kara.tts.texts, ["Привет!"], "разметка попала в озвучку")
+
+    async def test_nothing_to_say_returns_false(self):
+        """Нечего озвучивать — вызывающий зовёт обычный speak(), а не молчит."""
+        kara = self.stub_kara()
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer):
+            spoke = await kara.speak_pieces(self.pieces("   "))
+        self.assertFalse(spoke)
+
+    async def test_sentence_end_does_not_break_abbreviations(self):
+        for text, expected in (
+            ("Привет. Как дела?", 7),
+            ("т.е. вот так", 0),
+            ("Цена 3.5 рубля", 0),
+            ("Готово!", 7),
+            ("Ещё нет", 0),
+        ):
+            self.assertEqual(
+                main_mod._sentence_end(text), expected, "неверная граница: %r" % text
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

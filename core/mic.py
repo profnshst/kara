@@ -12,8 +12,46 @@ SAMPLE_RATE = 16000
 CHANNELS = 1
 
 
+#: Порог «тишины» по RMS и запас вокруг речи. Порог низкий нарочно: лучше
+#: оставить лишнюю тишину, чем срезать начало слова (урок распознавания имён).
+SILENCE_RMS = 0.006
+#: Сколько секунд речи оставляем по краям, даже если там тихо.
+TRIM_MARGIN_S = 0.25
+#: Длина окна, по которому считаем громкость (секунды).
+TRIM_WINDOW_S = 0.02
+
+
+def trim_silence(audio, rate: int, threshold: float = SILENCE_RMS,
+                 margin: float = TRIM_MARGIN_S):
+    """Обрезает тишину по краям записи, оставляя запас вокруг речи.
+
+    Зачем: человек жмёт кнопку раньше, чем начинает говорить, и отпускает позже —
+    на краях остаётся тишина. Смысла она не добавляет, но удлиняет запись, а
+    распознавание идёт дольше. Режем ОСТОРОЖНО: запас с каждой стороны, а если
+    речи не нашли вовсе — возвращаем запись как есть (пусть лучше разберётся
+    распознавание, чем мы отрежем всё).
+    """
+    if audio is None or getattr(audio, "size", 0) == 0 or rate <= 0:
+        return audio
+    mono = audio if audio.ndim == 1 else audio.mean(axis=1)
+    window = max(1, int(rate * TRIM_WINDOW_S))
+    usable = (len(mono) // window) * window
+    if usable <= 0:
+        return audio
+    frames = mono[:usable].reshape(-1, window)
+    loud = np.sqrt((frames ** 2).mean(axis=1)) > float(threshold)
+    indexes = np.flatnonzero(loud)
+    if indexes.size == 0:
+        return audio
+    margin_frames = max(1, int(margin / TRIM_WINDOW_S))
+    start = max(0, int(indexes[0]) - margin_frames) * window
+    end = min(len(mono), (int(indexes[-1]) + 1 + margin_frames) * window)
+    if end <= start:
+        return audio
+    return audio[start:end]
+
+
 def remove(path) -> None:
-    """Удаляет wav после распознавания — временные файлы не копятся."""
     if not path:
         return
     try:
@@ -89,6 +127,7 @@ class Mic:
             audio = np.concatenate(chunks)
         else:
             audio = np.zeros((0, CHANNELS), dtype="float32")
+        audio = trim_silence(audio, self._rate)
         path = paths.temp_file(prefix="kara_ptt_", suffix=".wav")
         sf.write(str(path), audio, self._rate)
         return str(path), audio.shape[0] / self._rate

@@ -12,6 +12,7 @@ import asyncio
 import atexit
 import base64
 import faulthandler
+import contextlib
 import functools
 import html
 import shutil
@@ -27,6 +28,7 @@ import time
 import keyboard
 
 from . import audio, clock, log, paths, sources, soul, speech
+from . import executors
 from .apikey import prompt_and_apply, read_key
 from .bridge import Bridge
 from .chatcontent import build_attachments
@@ -526,6 +528,32 @@ def audio_position(player) -> float:
     played = float(getattr(player, "played_seconds", 0.0) or 0.0)
     latency = float(getattr(player, "latency", 0.0) or 0.0)
     return played - latency
+
+
+#: Знак конца фразы: после него можно начинать синтез, не дожидаясь остального
+#: ответа. Пробел и ЗАГЛАВНАЯ после знака обязательны: иначе «т.е.», «т.д.» и
+#: «3.5» рвались бы посередине. Конец буфера — тоже граница: последнюю фразу
+#: всё равно нужно озвучить.
+_SENTENCE_END_RE = re.compile(r"[.!?…]+(?=\s+[«\"—А-ЯЁA-Z]|\s*$)")
+#: Слишком короткий «огрызок» предложением не считаем.
+_SENTENCE_MIN = 4
+
+
+async def _queue_texts(queue):
+    """Очередь кусков текста → асинхронный источник (None означает конец)."""
+    while True:
+        item = await queue.get()
+        if item is None:
+            return
+        yield item
+
+
+def _sentence_end(text: str) -> int:
+    """Длина первого законченного предложения; 0 — предложение ещё не готово."""
+    match = _SENTENCE_END_RE.search(str(text or ""))
+    if not match or match.end() < _SENTENCE_MIN:
+        return 0
+    return match.end()
 
 
 def speech_text(text: str) -> str:
@@ -1683,7 +1711,7 @@ class Kara:
             return
         try:
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, ensure)
+            await loop.run_in_executor(executors.stt_pool(), ensure)
         except Exception as e:  # noqa: BLE001 — прогрев не важнее работы Кары
             _log.debug("Прогрев распознавания не удался: %s", e.__class__.__name__)
 
@@ -1784,7 +1812,9 @@ class Kara:
                 return
             loop = asyncio.get_running_loop()
             _log.info("Уборка памяти: отправляю %d знаков на уплотнение", len(raw))
-            new_text = await loop.run_in_executor(None, self.llm.compact_memory, raw)
+            new_text = await loop.run_in_executor(
+                executors.llm_pool(), self.llm.compact_memory, raw
+            )
             if not new_text:
                 _log.info("Уборка памяти: модель ничего не вернула — файл не тронут")
                 return
@@ -1955,11 +1985,15 @@ class Kara:
         # которую stt.py не покрывает. TimeoutError ловит вызывающий (см. ход
         # микрофона) и говорит вслух «повтори», а не молчит в окно.
         return await asyncio.wait_for(
-            loop.run_in_executor(None, work), STT_TURN_TIMEOUT
+            loop.run_in_executor(executors.stt_pool(), work), STT_TURN_TIMEOUT
         )
 
-    async def ask_llm(self, *args, **kwargs) -> str:
+    async def ask_llm(self, *args, on_delta=None, **kwargs) -> str:
         """Запрос к модели с таймаутом; у клиента свой лимит REQUEST_TIMEOUT.
+
+        ``on_delta`` — необязательный приёмник кусков текста: с ним ответ идёт
+        потоком, и озвучка может начаться, не дожидаясь всего ответа (см.
+        speak_pieces). Без него поведение прежнее.
 
         Пока идёт такой ход, включён признак «пользователь сам попросил»: он
         начал ход голосом, текстом или через буфер, а значит его просьба и есть
@@ -1984,9 +2018,17 @@ class Kara:
         except Exception as e:  # noqa: BLE001 — инструменты не важнее ответа
             _log.debug("Диспетчер инструментов недоступен: %s", e.__class__.__name__)
         try:
-            future = loop.run_in_executor(
-                None, functools.partial(self.llm.ask, *args, **kwargs)
-            )
+            call = functools.partial(self.llm.ask, *args, **kwargs)
+            if on_delta is not None:
+                # Куски текста приходят из рабочего потока: в очередь цикла их
+                # кладём потокобезопасно, иначе гонка на asyncio.Queue.
+                call = functools.partial(
+                    self.llm.ask,
+                    *args,
+                    on_delta=lambda piece: loop.call_soon_threadsafe(on_delta, piece),
+                    **kwargs,
+                )
+            future = loop.run_in_executor(executors.llm_pool(), call)
             try:
                 return await asyncio.wait_for(future, LLM_TIMEOUT)
             except asyncio.TimeoutError:
@@ -2073,23 +2115,52 @@ class Kara:
             # Заполняющая реакция уже сыграла в начале хода (см. voice_turn):
             # второй раз её не повторяем — модель думает 3–7 с, и повторное
             # «Секунду…» только раздражало бы.
-            answer = await self.ask_llm(
-                text, shot.b64 if shot is not None else None, ts=ts or clock.now_iso()
+            # Ответ идёт потоком: первую фразу озвучиваем, не дожидаясь остального
+            # (живой ход «модель 34,08 с» ждал ответ целиком, и только потом
+            # начинался синтез). Куски принимает отдельная задача-озвучка, а
+            # готовый текст нужен дальше как раньше.
+            pieces: "asyncio.Queue" = asyncio.Queue()
+            first = {"done": False}
+
+            def on_piece(piece: str) -> None:
+                if not first["done"]:
+                    first["done"] = True
+                    if timer is not None:
+                        timer.mark("llm_first")
+                pieces.put_nowait(piece)
+
+            speaking = asyncio.create_task(
+                self.speak_pieces(_queue_texts(pieces), timer)
             )
+            try:
+                answer = await self.ask_llm(
+                    text, shot.b64 if shot is not None else None,
+                    ts=ts or clock.now_iso(), on_delta=on_piece,
+                )
+            finally:
+                await pieces.put(None)
             if timer is not None:
-                # Клиент модели не стримит: первый кусок приходит вместе с полным
-                # текстом. Ставим обе метки — таймер не выдумывает разницу.
-                timer.mark("llm_first")
+                if not first["done"]:
+                    # Потока не было (модель ответила разом) — метки как раньше.
+                    timer.mark("llm_first")
                 timer.mark("llm_done")
             answer = self._clean_answer(answer, question=text)
             _log.info("Ответ получен: %s", log.content(answer))
             self._auto_show_answer_links(answer)
+            spoke_early = False
             try:
-                await self.speak(answer)
-            except Exception as e:
-                # Озвучка упала — текст всё равно должен дойти до пользователя.
-                _log.warning("Озвучка не удалась: %s", e)
-                await self._send({"type": "chat_note", "text": answer})
+                spoke_early = await speaking
+            except Exception as e:  # noqa: BLE001 — озвучка не важнее текста
+                _log.warning("Потоковая озвучка не удалась: %s", e)
+            if not spoke_early:
+                # Поток не сказал ничего (разметка, пустой ответ, сбой) — обычный
+                # путь: иначе ответ остался бы неозвученным.
+                try:
+                    await self.speak(answer)
+                except Exception as e:
+                    # Озвучка упала — текст всё равно должен дойти до пользователя.
+                    _log.warning("Озвучка не удалась: %s", e)
+                    await self._send({"type": "chat_note", "text": answer})
         except asyncio.CancelledError:
             _log.info("Голосовой ход прерван")
             raise
@@ -2107,8 +2178,12 @@ class Kara:
         """Слова, которые поток уже получил от сервиса (в порядке речи)."""
         return list(getattr(self.tts, "last_stream_words", []) or [])
 
-    async def _stream_speak(self, spoken: str, timer) -> tuple:
-        """Потоковая озвучка: играем куски edge-tts по мере прихода.
+    async def _stream_speak(self, spoken, timer) -> tuple:
+        """Потоковая озвучка: играем куски синтеза по мере прихода.
+
+        ``spoken`` — готовый текст ИЛИ асинхронный источник кусков текста
+        (ответ модели ещё печатается): тогда синтез идёт по мере поступления, а
+        проигрыватель один на весь ответ — без пауз между предложениями.
 
         Возвращает ("ok", секунды) — всё сыграно потоком; ("partial", секунды) —
         часть сыграна, остаток надо дополнить из файла; ("none", 0.0) — не
@@ -2118,10 +2193,8 @@ class Kara:
         когда первый звук реально ушёл в устройство.
 
         Слова для липсинка отдаются окну ПОРЦИЯМИ по мере прихода: первое
-        сообщение — как раньше, в момент первого звука; дальше — только новые
-        слова с ``append``, чтобы губы двигались по всей фразе, а не по её
-        началу. Частота: 3 новых слова или ~1 с звука, что раньше (одна порция
-        — это ~1 с речи вперёд по таймлайну, а по мосту это 80–120 байт).
+        сообщение — как в момент первого звука; дальше — только новые слова с
+        ``append``, чтобы губы двигались по всей фразе, а не по её началу.
         """
         loop = asyncio.get_running_loop()
         volume = float(self.settings.get("tts_volume", 0.8))
@@ -2136,52 +2209,74 @@ class Kara:
                 marked["done"] = True
                 loop.call_soon_threadsafe(timer.mark, "first_audio")
 
+        async def text_pieces():
+            if isinstance(spoken, str):
+                yield spoken
+                return
+            async for piece in spoken:
+                yield piece
+
         player = audio.StreamPlayer(volume, on_first_audio=on_first_audio)
         sent_state = False
         sent_words = 0
         fed_seconds = 0.0
         last_send_audio = 0.0
+        full_text = spoken if isinstance(spoken, str) else ""
+        all_words: list = []
+        taken = 0
         try:
             # Пока звук идёт, бюджет хода не тратится (см. timed_turn). Внутри
             # try — чтобы отметка не осталась включённой, если что-то сорвётся.
             _speech_begin(self)
-            async for pcm, rate in self.tts.synth_stream(spoken):
-                fed_seconds += len(pcm) / float(rate or 1)
-                words = self._stream_words()
-                if not sent_state:
-                    sent_state = True
-                    # Первое сообщение: окно якорит речь на первом звуке. Сначала
-                    # отдаём кусок в устройство и даём рабочему потоку открыть
-                    # поток — иначе задержка устройства ещё неизвестна и метка
-                    # вышла бы нулевой (губы снова ушли бы вперёд). Метка «at»
-                    # говорит, что слышно СЕЙЧАС: звук ещё идёт к колонкам,
-                    # поэтому она отрицательная — окно честно ждёт начала.
-                    player.feed(pcm, rate)
-                    await asyncio.sleep(FIRST_AUDIO_SETTLE)
-                    sent_words = len(words)
-                    last_send_audio = fed_seconds
-                    await send_talking(
-                        self.bridge, spoken, words, append=False,
-                        at=audio_position(player),
-                    )
-                else:
-                    new_words = len(words) - sent_words
-                    due = new_words >= STREAM_WORDS_PER_MESSAGE or (
-                        new_words > 0 and fed_seconds - last_send_audio >= STREAM_WORDS_SECONDS
-                    )
-                    if due:
+            async for piece in text_pieces():
+                if not isinstance(spoken, str):
+                    full_text += piece
+                async for pcm, rate in self.tts.synth_stream(piece):
+                    fed_seconds += len(pcm) / float(rate or 1)
+                    # Список слов растёт по ходу синтеза, а с новым куском текста
+                    # начинается заново — берём только НОВЫЕ слова, иначе липсинк
+                    # получал бы дубли.
+                    current = self._stream_words()
+                    if len(current) > taken:
+                        all_words.extend(current[taken:])
+                        taken = len(current)
+                    words = all_words
+                    if not sent_state:
+                        sent_state = True
+                        # Первое сообщение: окно якорит речь на первом звуке. Сначала
+                        # отдаём кусок в устройство и даём рабочему потоку открыть
+                        # поток — иначе задержка устройства ещё неизвестна и метка
+                        # вышла бы нулевой (губы снова ушли бы вперёд). Метка «at»
+                        # говорит, что слышно СЕЙЧАС: звук ещё идёт к колонкам,
+                        # поэтому она отрицательная — окно честно ждёт начала.
+                        player.feed(pcm, rate)
+                        await asyncio.sleep(FIRST_AUDIO_SETTLE)
                         sent_words = len(words)
                         last_send_audio = fed_seconds
+                        # Снимок списка: words растёт дальше, а окну нужен тот
+                        # набор, что прозвучал сейчас (иначе липсинк уедет вперёд).
                         await send_talking(
-                            self.bridge, spoken, words[sent_words - new_words :],
-                            append=True, at=audio_position(player),
+                            self.bridge, full_text, list(words), append=False,
+                            at=audio_position(player),
                         )
-                    player.feed(pcm, rate)
+                    else:
+                        new_words = len(words) - sent_words
+                        due = new_words >= STREAM_WORDS_PER_MESSAGE or (
+                            new_words > 0 and fed_seconds - last_send_audio >= STREAM_WORDS_SECONDS
+                        )
+                        if due:
+                            sent_words = len(words)
+                            last_send_audio = fed_seconds
+                            await send_talking(
+                                self.bridge, full_text, words[sent_words - new_words :],
+                                append=True, at=audio_position(player),
+                            )
+                        player.feed(pcm, rate)
             # Поток кончился: остаток слов — одной порцией.
-            words = self._stream_words()
+            words = all_words
             if sent_state and len(words) > sent_words:
                 await send_talking(
-                    self.bridge, spoken, words[sent_words:], append=True,
+                    self.bridge, full_text, words[sent_words:], append=True,
                     at=audio_position(player),
                 )
         except Exception as e:  # noqa: BLE001 — звук не важнее ответа
@@ -2189,7 +2284,7 @@ class Kara:
         finally:
             # Доигрываем очередь и закрываем поток в рабочем потоке: из чужого
             # потока PortAudio не трогаем (иначе 0xc0000005).
-            await loop.run_in_executor(None, player.close)
+            await loop.run_in_executor(executors.audio_pool(), player.close)
             _speech_end(self)
         if not player.wrote_any:
             return ("none", 0.0)
@@ -2274,9 +2369,9 @@ class Kara:
             _speech_begin(self)
             try:
                 if skip > 0:
-                    await loop.run_in_executor(None, play_file, mp3, volume, skip)
+                    await loop.run_in_executor(executors.audio_pool(), play_file, mp3, volume, skip)
                 else:
-                    await loop.run_in_executor(None, play_file, mp3, volume)
+                    await loop.run_in_executor(executors.audio_pool(), play_file, mp3, volume)
             finally:
                 _speech_end(self)
             if timer is not None:
@@ -2287,6 +2382,75 @@ class Kara:
             if mp3:
                 remove_mp3(mp3)
             await self._idle()
+
+    async def speak_pieces(self, pieces, timer=None) -> bool:
+        """Озвучка ответа, который ещё печатается: играем по мере прихода.
+
+        ``pieces`` — асинхронный источник кусков текста от модели. Режем его на
+        предложения и отдаём в потоковый синтез: первая фраза звучит, пока
+        остальное ещё досчитывается (живой ход с «модель 34,08 с» ждал целиком).
+
+        Возвращает True, если хоть что-то прозвучало: тогда вызывающий НЕ зовёт
+        speak() для этого ответа, иначе ответ прозвучал бы дважды.
+        """
+        queue: "asyncio.Queue" = asyncio.Queue()
+        details_seen = {"text": ""}
+
+        async def splitter() -> None:
+            buffer = ""
+            try:
+                async for piece in pieces:
+                    buffer += piece
+                    while True:
+                        cut = _sentence_end(buffer)
+                        if cut <= 0:
+                            break
+                        sentence, buffer = buffer[:cut], buffer[cut:]
+                        await self._queue_sentence(queue, sentence, details_seen)
+                if buffer.strip():
+                    await self._queue_sentence(queue, buffer, details_seen)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 — текст не важнее ответа
+                _log.warning("Разбор потока ответа не удался: %s", e.__class__.__name__)
+            finally:
+                await queue.put(None)
+
+        async def texts():
+            while True:
+                item = await queue.get()
+                if item is None:
+                    return
+                yield item
+
+        producer = asyncio.create_task(splitter())
+        try:
+            outcome, played = await self._stream_speak(texts(), timer)
+        finally:
+            if not producer.done():
+                producer.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await producer
+        return outcome in ("ok", "partial") and played > 0
+
+    async def _queue_sentence(self, queue, sentence: str, details_seen: dict) -> None:
+        """Готовое предложение — в озвучку; разметку инструмента не читаем вслух."""
+        spoken, details = speech.speech_ready(sentence)
+        if details:
+            details_seen["text"] = (details_seen["text"] + "\n" + details).strip()
+            if not self._details_shown:
+                self._details_shown = True
+                await self._send(
+                    chat_show_payload("Подробности", details_seen["text"][:DETAILS_MAX_TEXT], [])
+                )
+        if not spoken:
+            return
+        engine = getattr(self, "llm", None)
+        checker = getattr(engine, "looks_like_tool_markup", None)
+        if callable(checker) and checker(spoken):
+            _log.warning("В потоке ответа пришла разметка инструмента — вслух не читаю")
+            return
+        await queue.put(spoken)
 
     async def voice_turn(self, path: str) -> None:
         """Голосовой ход целиком: проверка голоса → распознавание → ответ → озвучка."""
@@ -3202,7 +3366,7 @@ class Kara:
         loop = asyncio.get_running_loop()
         started = time.monotonic()
         try:
-            pair = await loop.run_in_executor(None, read_wav_pair, path)
+            pair = await loop.run_in_executor(executors.audio_pool(), read_wav_pair, path)
             if pair is None:
                 return None
             match = await asyncio.wait_for(

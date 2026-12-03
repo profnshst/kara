@@ -645,6 +645,41 @@ def looks_like_unknown_parameter(error) -> bool:
     return bool(_UNKNOWN_PARAM_RE.search(text))
 
 
+class _ToolFunction:
+    """Двойник function-объекта ответа модели: имя и аргументы строкой."""
+
+    __slots__ = ("name", "arguments")
+
+    def __init__(self, name: str, arguments: str):
+        self.name = name
+        self.arguments = arguments
+
+
+class _ToolCall:
+    """Двойник вызова инструмента, собранного из потока дельт.
+
+    У ответа без потока SDK отдаёт готовый объект с ``id`` и ``function``; здесь
+    то же самое, но собранное по кускам — остальной код различий не видит.
+    """
+
+    __slots__ = ("id", "type", "function")
+
+    def __init__(self, call_id: str, name: str, arguments: str):
+        self.id = call_id
+        self.type = "function"
+        self.function = _ToolFunction(name, arguments)
+
+
+class _StreamedMessage:
+    """Двойник message для ответа, пришедшего потоком."""
+
+    __slots__ = ("content", "tool_calls")
+
+    def __init__(self, content: str, tool_calls: list):
+        self.content = content
+        self.tool_calls = tool_calls
+
+
 class Llm:
     def __init__(self, settings=None):
         self._api_key = ZVENOAI_API_KEY
@@ -911,6 +946,62 @@ class Llm:
             )
             return self._client.chat.completions.create(**kwargs)
 
+    def _stream_completion(self, kwargs, on_delta):
+        """Запрос с потоком: текст отдаём по мере прихода, вызовы копим.
+
+        Зачем: без потока Кара ждёт весь ответ целиком (живой замер 02.12.2026:
+        «модель 34,08 с»), и только потом начинает синтез. С потоком первая фраза
+        уходит в озвучку почти сразу, а остальное досчитывается на ходу.
+
+        Возвращает (текст, вызовы инструментов) в том же виде, что и обычный
+        ответ: ``content`` строкой и список вызовов с ``id``/``function``.
+        """
+        stream_kwargs = {**kwargs, "stream": True}
+        parts: list = []
+        calls: dict = {}
+        try:
+            stream = self._create_with_fallback(**stream_kwargs)
+            for chunk in stream:
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+                piece = getattr(delta, "content", None)
+                if piece:
+                    parts.append(piece)
+                    if on_delta is not None:
+                        on_delta(piece)
+                for item in getattr(delta, "tool_calls", None) or []:
+                    index = getattr(item, "index", 0)
+                    slot = calls.setdefault(
+                        index, {"id": "", "name": "", "arguments": ""}
+                    )
+                    if getattr(item, "id", None):
+                        slot["id"] = item.id
+                    function = getattr(item, "function", None)
+                    if function is not None:
+                        if getattr(function, "name", None):
+                            slot["name"] = function.name
+                        if getattr(function, "arguments", None):
+                            slot["arguments"] += function.arguments
+        except Exception as e:  # noqa: BLE001 — обрыв потока не должен терять сказанное
+            text = "".join(parts)
+            if not text.strip():
+                raise
+            _log.warning(
+                "Поток модели оборвался (%s) — отдаю то, что успела сказать",
+                e.__class__.__name__,
+            )
+        text = "".join(parts)
+        ordered = [
+            _ToolCall(slot["id"], slot["name"], slot["arguments"])
+            for _index, slot in sorted(calls.items())
+            if slot["name"]
+        ]
+        return text, ordered
+
     def _create_with_fallback(self, **kwargs):
         """Запрос к основной модели; при сбое — один повтор на запасной.
 
@@ -937,7 +1028,8 @@ class Llm:
             )
             return self._create(**{**kwargs, "model": fallback})
 
-    def ask(self, text: str, image_b64=None, images=None, extra_text=None, ts=None) -> str:
+    def ask(self, text: str, image_b64=None, images=None, extra_text=None, ts=None,
+            on_delta=None) -> str:
         if self._client is None:
             raise RuntimeError("API-ключ не настроен")
         full_text = text if not extra_text else text + "\n\n" + extra_text
@@ -996,8 +1088,12 @@ class Llm:
                 # пересказать. Живой случай 28.11.2026: владелец говорил Каре
                 # «Кара», а слышал только «Готово. Подробности в окне.».
                 kwargs["tools"] = self._tool_schemas()
-            resp = self._create_with_fallback(**kwargs)
-            msg = resp.choices[0].message
+            if on_delta is not None:
+                streamed, streamed_calls = self._stream_completion(kwargs, on_delta)
+                msg = _StreamedMessage(streamed, streamed_calls)
+            else:
+                resp = self._create_with_fallback(**kwargs)
+                msg = resp.choices[0].message
             calls = getattr(msg, "tool_calls", None) or []
             if not calls or turn >= SEARCH_MAX_TURNS:
                 answer = (msg.content or "").strip()

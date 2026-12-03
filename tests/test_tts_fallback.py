@@ -1572,6 +1572,26 @@ class StreamFallbackTests(_kara_testbase.KaraTestCase, unittest.TestCase):
             engine._spoken_remainder(text, 99.0), "системы и посмотрела расписание."
         )
 
+    def test_spoken_remainder_keeps_text_after_repeated_words(self):
+        """Повтор слова не должен «съедать» середину ответа.
+
+        Разбор 03.12.2026: граница искалась последним вхождением слова, и при
+        повторе («Привет, это Кара. Привет ещё раз…») остаток обрезался слишком
+        далеко — Кара теряла кусок ответа.
+        """
+        engine = self._engine()
+        engine.last_stream_words = [
+            {"t": 0.0, "d": 0.4, "w": "Привет"},
+            {"t": 0.5, "d": 0.4, "w": "это"},
+            {"t": 1.0, "d": 0.4, "w": "Кара"},
+        ]
+        text = "Привет, это Кара. Привет ещё раз, это Кара снова."
+        self.assertEqual(
+            engine._spoken_remainder(text, 1.5),
+            "Привет ещё раз, это Кара снова.",
+            "середина ответа потеряна",
+        )
+
     def test_spoken_remainder_without_marks_is_empty(self):
         """Меток нет — границу не выдумываем: остаток доберёт файловый путь."""
         engine = self._engine()

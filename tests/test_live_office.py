@@ -1,0 +1,176 @@
+# -*- coding: utf-8 -*-
+"""Работа в ОТКРЫТОМ документе Word и Excel: разбор адресов, отказы, инструменты.
+
+Владелец 03.12.2026: «надо сделать работу и в word и в exel» — совместная работа в
+том документе, который у него открыт. Живьём это проверяет
+`scripts/check_live_office.py` (он поднимает Word и Excel), а здесь — логика,
+которая защищает владельца: разбор адресов, честные отказы и то, что адрес НЕ
+подставляется в скрипт текстом (иначе кавычка в имени закладки сломала бы вызов).
+"""
+
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import _kara_testbase  # noqa: E402
+from _kara_testbase import KaraTestCase  # noqa: E402
+
+from core import live_office as live  # noqa: E402
+from core import live_office as live_mod  # noqa: E402
+from core.tools import REGISTRY  # noqa: E402
+from core.tools import office_live  # noqa: E402
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+class AppAndRangeTests(KaraTestCase, unittest.TestCase):
+    def test_app_names_are_understood(self):
+        for value in ("word", "Word", "ворд", "docx", "документ"):
+            self.assertEqual(live.app_key(value), "word", value)
+        for value in ("excel", "Excel", "эксель", "xlsx", "книга"):
+            self.assertEqual(live.app_key(value), "excel", value)
+        self.assertEqual(live.app_key("блокнот"), "")
+
+    def test_valid_range_accepts_cells_and_rejects_junk(self):
+        for value in ("B2", "b2", "A1:C10", "$A$1", "AA100"):
+            self.assertTrue(live.valid_range(value), value)
+        for value in ("", "привет", "B2; rm -rf", "B2'", "1:2", "'=cmd"):
+            self.assertFalse(live.valid_range(value), value)
+
+    def test_word_target_kinds(self):
+        self.assertEqual(live.word_target(""), ("end", ""))
+        self.assertEqual(live.word_target("в конец"), ("end", ""))
+        self.assertEqual(live.word_target("start"), ("start", ""))
+        self.assertEqual(live.word_target("3"), ("paragraph", "3"))
+        self.assertEqual(live.word_target("абзац 7"), ("paragraph", "7"))
+        self.assertEqual(live.word_target("Итог"), ("bookmark", "Итог"))
+
+    def test_summary_is_human_readable(self):
+        self.assertIn("абзац №3", live.summary("word", "3"))
+        self.assertIn("B2", live.summary("excel", "b2"))
+
+
+class RefusalTests(KaraTestCase, unittest.TestCase):
+    def test_unknown_app_is_refused(self):
+        with self.assertRaises(live.LiveError):
+            live.info("блокнот")
+
+    def test_not_running_is_explained_without_com(self):
+        original = live.running
+        live.running = lambda app: False
+        try:
+            with self.assertRaises(live.LiveError) as caught:
+                live.write("word", "end", "текст")
+            self.assertIn("не запущен", str(caught.exception))
+            with self.assertRaises(live.LiveError):
+                live.read("excel", "B2")
+        finally:
+            live.running = original
+
+    def test_empty_text_is_refused(self):
+        original = live.running
+        live.running = lambda app: True
+        try:
+            with self.assertRaises(live.LiveError) as caught:
+                live.write("word", "end", "   ")
+            self.assertIn("Пустой текст", str(caught.exception))
+        finally:
+            live.running = original
+
+    def test_bad_excel_address_is_refused_before_touching_excel(self):
+        original = live.running
+        live.running = lambda app: True
+        try:
+            with self.assertRaises(live.LiveError) as caught:
+                live.write("excel", "B2; del", "42")
+            self.assertIn("не похож", str(caught.exception))
+        finally:
+            live.running = original
+
+    def test_friendly_errors_explain_com_failures(self):
+        self.assertIn("не запущено", live._friendly("Exception calling GetActiveObject"))
+        self.assertIn("занято", live._friendly("0x800AC472"))
+        self.assertIn("не открыт документ", live._friendly("0x800A01A8"))
+        self.assertTrue(live._friendly("что-то совсем иное").startswith("Не получилось"))
+
+
+class ParsingTests(KaraTestCase, unittest.TestCase):
+    def test_info_output_is_parsed(self):
+        data = live._lines(
+            "DOC|Отчёт.docx|C:\\Docs\\Отчёт.docx\n"
+            "ACTIVE|Отчёт.docx|C:\\Docs\\Отчёт.docx\n"
+            "SELECTION|10|40|важный кусок\n"
+            "PAGES|3\n"
+        )
+        self.assertEqual(live._first(data, "ACTIVE", 0), "Отчёт.docx")
+        self.assertEqual(live._first(data, "SELECTION", 2), "важный кусок")
+        self.assertEqual(live._first(data, "PAGES", 0), "3")
+
+    def test_missing_keys_do_not_raise(self):
+        self.assertEqual(live._first({}, "ACTIVE", 0), "")
+        self.assertEqual(live._lines("мусор без разделителя"), {})
+        self.assertEqual(live._lines(""), {})
+
+
+class ToolTests(KaraTestCase, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        office_live.register_live_office()
+
+    def test_tools_are_registered(self):
+        self.assertIsNotNone(REGISTRY.get("live_document"))
+        self.assertIsNotNone(REGISTRY.get("edit_live_document"))
+        self.assertTrue(
+            REGISTRY.get("edit_live_document").requires_confirm,
+            "запись в открытый документ обязана спрашивать разрешение",
+        )
+        self.assertFalse(bool(REGISTRY.get("live_document").requires_confirm))
+
+    def test_read_tool_explains_when_app_is_off(self):
+        original = live_mod.running
+        live_mod.running = lambda app: False
+        try:
+            text = office_live.live_document({"app": "word"}, None)
+            self.assertIn("не запущен", text)
+        finally:
+            live_mod.running = original
+
+    def test_edit_tool_reports_that_nothing_is_saved(self):
+        original = live_mod.write
+        live_mod.write = lambda app, target, text, as_formula=False: {
+            "app": "excel", "target": "B2", "target_kind": "value", "shown": "42", "saved": False,
+        }
+        try:
+            text = office_live.edit_live_document(
+                {"app": "excel", "target": "B2", "text": "42"}, None
+            )
+            self.assertIn("B2", text)
+            self.assertIn("НЕ сохранён", text)
+            self.assertIn("Ctrl+Z", text)
+        finally:
+            live_mod.write = original
+
+
+class SafetyTests(KaraTestCase, unittest.TestCase):
+    """Адрес не подставляется в скрипт текстом: он уходит переменной окружения."""
+
+    def test_scripts_use_environment_for_address(self):
+        text = (ROOT / "core" / "live_office.py").read_text(encoding="utf-8")
+        self.assertIn("KARA_LIVE_TARGET", text, "адрес должен идти через переменную окружения")
+        # Интерполяция адреса в текст скрипта была бы дырой: кавычка в имени
+        # закладки сломала бы PowerShell, а в худшем случае — подменила команду.
+        for bad in ('%s".format(target', "$target\"", "' + target + '"):
+            self.assertNotIn(bad, text, "адрес попал в скрипт текстом: %s" % bad)
+
+    def test_nothing_saves_the_document(self):
+        """Кару нельзя заподозрить в сохранении за владельца."""
+        text = (ROOT / "core" / "live_office.py").read_text(encoding="utf-8")
+        for forbidden in (".Save()", "SaveAs", "wb.Close($true)"):
+            self.assertNotIn(forbidden, text, "в модуле есть сохранение: %s" % forbidden)
+        self.assertIn("'SAVED|0'", text, "скрипт должен подтверждать, что не сохраняет")
+
+
+if __name__ == "__main__":
+    unittest.main()

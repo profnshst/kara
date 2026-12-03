@@ -432,7 +432,7 @@ def read(app: str, target: str = "") -> str:
     if not key:
         raise LiveError("Назови приложение: word или excel.")
     if not running(key):
-        raise LiveError("%s не запущен — открой документ и повтори." % title(key))
+        raise LiveError("%s не запущен (процесса нет) — открой документ и повтори." % title(key))
     if key == "word":
         address = str(target or "").strip()
         if address and not address.isdigit():
@@ -506,7 +506,7 @@ def write(app: str, target: str, text: str, as_formula: bool = False) -> dict:
     if not body.strip():
         raise LiveError("Пустой текст — писать нечего.")
     if not running(key):
-        raise LiveError("%s не запущен — открой документ и повтори." % title(key))
+        raise LiveError("%s не запущен (процесса нет) — открой документ и повтори." % title(key))
     if key == "word":
         kind, address = word_target(target)
         out = _run(_word_write_script(kind), target=address, payload=body)

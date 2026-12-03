@@ -274,7 +274,27 @@ class PwshellCompatibilityTests(KaraTestCase, unittest.TestCase):
         self.assertIn("System32", text, "tasklist ищется по PATH — у приложения он свой")
 
 
+class ErrorMessageTests(KaraTestCase, unittest.TestCase):
+    """Следы отказов должны быть различимы — иначе ищут не там.
+
+    Живой случай 03.12.2026: и проверка процесса, и отказ COM давали один и тот
+    же текст «не запущен», а чтение файла отвечало «Файл не читается:
+    FileNotFoundError» без пути — Кара и владелец пошли по ложному следу.
+    """
+
+    def test_not_running_and_com_refusal_differ(self):
+        text = (ROOT / "core" / "tools" / "office_live.py").read_text(encoding="utf-8")
+        self.assertIn("не запущен (процесса нет)", text, "причины снова слились в одну")
+        self.assertIn("не отдал документ", text, "отказ COM неотличим от «нет процесса»")
+
+    def test_file_read_error_names_the_path(self):
+        text = (ROOT / "core" / "tools" / "builtin.py").read_text(encoding="utf-8")
+        self.assertIn("Искала: %s (названо: %s)", text, "не видно, какой путь искали")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

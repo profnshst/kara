@@ -504,7 +504,15 @@ def read_file(args: dict, ctx: ToolContext) -> str:
     try:
         size = path.stat().st_size
     except OSError as e:
-        raise ToolError("Файл не читается: %s" % e.__class__.__name__) from e
+        # Показываем, что именно искали: «Файл не читается: FileNotFoundError» без
+        # пути сбивало с толку и владельца, и Кару — файл был на месте, а путь до
+        # него не тот (живой случай 03.12.2026: читали F:\Кара\core\live_office.py,
+        # не тот (живой случай 03.12.2026: читали F:\Кара\core\live_office.py,
+        # а рабочая папка — Documents\Кара).
+        raise ToolError(
+            "Файл не читается: %s. Искала: %s (названо: %s)"
+            % (e.__class__.__name__, path, raw)
+        ) from e
     limit = limits.READ_MAX_BYTES
     with open(path, "rb") as fh:
         data = fh.read(limit)

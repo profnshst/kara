@@ -423,16 +423,34 @@ def approximate_word_marks(text: str, duration: float, offset: float = 0.0) -> l
 #: Просьба владельца 01.12.2026: «здорово, если локальный синтезатор реагирует на
 #: её эмодзи». Компонент умеет менять эталон на ходу, модель не перезагружается.
 EMOTION_TIMBRES = (
-    (re.compile(r"[😄😊😃😁🎉🥳😍❤👍✨🔥💪🙌]"), "energetic"),
+    #: Тёплый — первым: сердечки и мягкие знаки говорят о нежности сильнее, чем
+    #: восклицание. Проверка идёт по порядку, поэтому при «Ура! ❤️» победит тепло.
+    (re.compile(r"[❤🧡💛💚💙💜🩷💖💗💓💞💕💌🥰😍🤗☺]"), "warm"),
+    #: Мягкие знаки: тильда и тёплые слова. Букву «ь» сюда НЕ берём — она есть
+#: почти в каждом слове, и «тёплым» стал бы любой ответ.
+(re.compile(r"~|\bобнимаю\b|\bобнимашки\b"), "warm"),
+    (re.compile(r"[😄😊😃😁🎉🥳👍✨🔥💪🙌]"), "energetic"),
     (re.compile(r"[😔😢😞😟🥺💔😴😩🙁]"), "calm"),
     (re.compile(r"\.\.\.|…"), "calm"),
 )
 #: Вопрос в конце фразы: у компонента есть отдельный эталон с подъёмом в конце.
 EMOTION_QUESTION_RE = re.compile(r"\?\s*$")
+#: Какому ЭТАЛОНУ компонента соответствует эмоция. Отдельного «тёплого» эталона
+#: нет и выдумать его нельзя — эталон обязан быть записью голоса владельца.
+#: Поэтому тёплый — это мягкий голос (calm) плюс чуть более медленный темп:
+#: так он отличается от спокойного и проверяемо отличается от весёлого.
+EMOTION_REFERENCE = {"warm": "calm"}
+#: Поправка темпа для эмоции (к темпу владельца).
+EMOTION_SPEED_DELTA = {"warm": -0.05}
+#: Границы темпа компонента (POST /speed принимает 0.5…1.5).
+LOCAL_SPEED_MIN = 0.5
+LOCAL_SPEED_MAX = 1.5
+#: Темп по умолчанию, если настройка не приходила.
+LOCAL_SPEED_DEFAULT = 0.85
 
 
 def emotion_timbre(text: str) -> str:
-    """Какой тембр просит сама фраза: радость или грусть в эмодзи, многоточие.
+    """Какой тон просит сама фраза: тепло, радость, грусть или многоточие.
 
     Пусто — «как выбрал владелец»: нейтральные фразы не трогаем вовсе.
 
@@ -871,6 +889,9 @@ class Tts:
         #: владельца (просьба 01.12.2026: «здорово, если клон реагирует на эмодзи»).
         self._local_timbre = ""
         self._applied_timbre = ""
+        #: Темп, выбранный владельцем, и фактически выставленный службе.
+        self._local_speed = 0.0
+        self._applied_speed = 0.0
         #: Тембр, выбранный для ТЕКУЩЕГО ответа (None — ещё не решали).
         self._turn_timbre = None
         #: Когда последний раз спрашивали /health «загружена ли модель».
@@ -1067,6 +1088,10 @@ class Tts:
             # после эмоциональных (см. _apply_emotion_timbre).
             self._local_timbre = str(timbre or "").strip().lower()
             self._applied_timbre = self._local_timbre
+        try:
+            self._local_speed = float(speed)
+        except (TypeError, ValueError):
+            self._local_speed = 0.0
         return sent
 
     def begin_utterance(self) -> None:
@@ -1090,14 +1115,30 @@ class Tts:
             return
         wanted = emotion_timbre(text) or str(self._local_timbre or "")
         self._turn_timbre = wanted
-        if not wanted or wanted == self._applied_timbre:
-            return
-        try:
-            if client.reference(wanted):
-                _log.debug("Тембр под фразу: %s", wanted)
-                self._applied_timbre = wanted
-        except Exception as e:  # noqa: BLE001 — тембр не важнее речи
-            _log.debug("Тембр под фразу не переключился: %s", e.__class__.__name__)
+        reference = EMOTION_REFERENCE.get(wanted, wanted)
+        if reference and reference != self._applied_timbre:
+            try:
+                if client.reference(reference):
+                    _log.debug("Эталон под фразу: %s (эмоция %s)", reference, wanted or "нет")
+                    self._applied_timbre = reference
+            except Exception as e:  # noqa: BLE001 — тембр не важнее речи
+                _log.debug("Эталон под фразу не переключился: %s", e.__class__.__name__)
+        target_speed = self._emotion_speed(wanted)
+        if abs(target_speed - self._applied_speed) > 0.001:
+            try:
+                if client.speed(target_speed):
+                    _log.debug("Темп под фразу: %.2f (эмоция %s)", target_speed, wanted or "нет")
+                    self._applied_speed = target_speed
+            except Exception as e:  # noqa: BLE001 — темп не важнее речи
+                _log.debug("Темп под фразу не переключился: %s", e.__class__.__name__)
+
+    def _emotion_speed(self, name: str) -> float:
+        """Темп для эмоции: темп владельца плюс поправка (тёплый — медленнее)."""
+        base = float(self._local_speed or LOCAL_SPEED_DEFAULT)
+        value = base + float(EMOTION_SPEED_DELTA.get(name, 0.0))
+        # Округляем: 0.85 − 0.05 в двоичной дроби даёт 0.7999999999999999, а
+        # службе незачем видеть такое число.
+        return round(max(LOCAL_SPEED_MIN, min(LOCAL_SPEED_MAX, value)), 3)
 
     def push_local_tuning_async(self, speed, timbre) -> None:
         """То же, но в фоне: сохранение настроек не должно ждать сеть."""

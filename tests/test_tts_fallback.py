@@ -1708,6 +1708,85 @@ class EmotionTimbreTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(tts_mod.emotion_timbre("Мне очень жаль, это грустно 😔"), "calm")
         self.assertEqual(tts_mod.emotion_timbre("Я подумаю..."), "calm")
 
+    def test_warm_tone_for_hearts_and_soft_marks(self):
+        """Тёплый тон — сердечки и мягкие знаки (просьба Кары 03.12.2026)."""
+        for text in ("Спасибо тебе большое! ❤️", "Обнимаю 🤗", "Как хорошо~"):
+            self.assertEqual(tts_mod.emotion_timbre(text), "warm", "не тёплый: %r" % text)
+
+    def test_soft_sign_letter_is_not_warm(self):
+        """Буква «ь» есть почти в каждом слове — тёплым стал бы любой ответ."""
+        for text in ("Сегодня я проверила обновления.", "Большой отчёт готов."):
+            self.assertEqual(tts_mod.emotion_timbre(text), "", "ложное тепло: %r" % text)
+
+    def test_warm_uses_calm_reference_and_slower_speed(self):
+        """Тёплый = мягкий эталон + чуть медленнее: своего эталона у компонента нет."""
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        engine._local_timbre = "moderate"
+        engine._applied_timbre = "moderate"
+        engine._local_speed = 0.85
+        engine._applied_speed = 0.85
+        calls = []
+
+        class FakeClient:
+            def reference(self, name):
+                calls.append(("reference", name))
+                return True
+
+            def speed(self, value):
+                calls.append(("speed", value))
+                return True
+
+        engine.begin_utterance()
+        engine._apply_emotion_timbre(FakeClient(), "Спасибо тебе! ❤️")
+        self.assertIn(("reference", "calm"), calls, "тёплый не взял мягкий эталон")
+        self.assertIn(("speed", 0.8), calls, "тёплый не замедлил темп")
+
+    def test_neutral_answer_returns_owner_speed(self):
+        """После тёплого ответа нейтральный обязан вернуть темп владельца."""
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        engine._local_timbre = "moderate"
+        engine._applied_timbre = "calm"
+        engine._local_speed = 0.85
+        engine._applied_speed = 0.8
+        calls = []
+
+        class FakeClient:
+            def reference(self, name):
+                calls.append(("reference", name))
+                return True
+
+            def speed(self, value):
+                calls.append(("speed", value))
+                return True
+
+        engine.begin_utterance()
+        engine._apply_emotion_timbre(FakeClient(), "Сегодня вторник.")
+        self.assertIn(("reference", "moderate"), calls, "эталон владельца не вернулся")
+        self.assertIn(("speed", 0.85), calls, "темп владельца не вернулся")
+
+    def test_warm_is_chosen_once_per_answer(self):
+        """Внутри ответа тон не меняется — иначе возвращается «тараторенье»."""
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        engine._local_timbre = "moderate"
+        engine._applied_timbre = "moderate"
+        engine._local_speed = 0.85
+        engine._applied_speed = 0.85
+        calls = []
+
+        class FakeClient:
+            def reference(self, name):
+                calls.append(name)
+                return True
+
+            def speed(self, value):
+                return True
+
+        client = FakeClient()
+        engine.begin_utterance()
+        engine._apply_emotion_timbre(client, "Спасибо! ❤️")
+        engine._apply_emotion_timbre(client, "И ещё вот что...")
+        self.assertEqual(calls, ["calm"], "тон сменился посреди ответа")
+
     def test_question_alone_does_not_switch_timbre(self):
         """Вопрос в конце тембр не меняет: Кара спрашивает постоянно.
 

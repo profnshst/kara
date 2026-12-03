@@ -69,6 +69,39 @@ def _powershell_exe():
     return None
 
 
+def with_app(key: str, action):
+    """Выполняет действие с приложением; отказ объясняет ЧЕСТНО.
+
+    Порядок нарочно такой: сначала действие (COM), и лишь при неудаче — проверка
+    процессов для объяснения. Проверка процессов оказалась ненадёжной в окружении
+    Кары (живой случай 03.12.2026: Word открыт, а она отвечала «процесса нет»), и
+    приговор выносить по ней нельзя. Если приложение ответило — вопросов нет; если
+    не ответило, показываем ЕГО причину, а «не запущен» говорим только когда это
+    подтверждает и проверка процессов.
+    """
+    global _ALLOW_CREATE
+    try:
+        _ALLOW_CREATE = False
+        return action()
+    except LiveError as error:
+        if not running(key):
+            raise LiveError(
+                "%s не запущен (процесса нет: %s) — открой документ и повтори."
+                % (title(key), _LAST_CHECK or "проверка не дала ответа")
+            ) from error
+        # Процесс есть, а приложение не ответило: значит PowerShell без
+        # GetActiveObject. Второй попытке разрешаем подключиться через
+        # New-Object — при живом процессе он даёт работающий экземпляр, а не новый.
+        try:
+            _ALLOW_CREATE = True
+            return action()
+        except LiveError:
+            _log.info("Повтор с New-Object не помог (%s)", key)
+            raise error
+        finally:
+            _ALLOW_CREATE = False
+
+
 def app_key(app: str) -> str:
     """«word»/«excel» из того, как назвал приложение человек или модель."""
     value = str(app or "").strip().lower()
@@ -95,19 +128,43 @@ def running(app: str) -> bool:
     name = PROCESS_NAMES.get(app_key(app))
     if not name:
         return False
+    global _LAST_CHECK
     try:
-        out = subprocess.run(
+        done = subprocess.run(
             [_tasklist_exe(), "/FI", "IMAGENAME eq %s" % name, "/NH"],
-            capture_output=True, text=True, timeout=DEFAULT_TIMEOUT,
-        ).stdout or ""
+            capture_output=True, timeout=DEFAULT_TIMEOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = done.stdout or b""
+        out = raw.decode("cp866", "replace")
     except Exception as e:  # noqa: BLE001 — проверка не важнее ответа
         # Проверка НЕ удалась технически — нельзя утверждать «не запущен»: пусть
         # решает COM, а инструмент скажет настоящую причину. Живой случай
         # 03.12.2026: Кара отвечала «Word не запущен», хотя дело было в другом.
-        _log.info("tasklist не ответил (%s) — пусть решает COM", e.__class__.__name__)
+        _LAST_CHECK = "tasklist не ответил: %s" % e.__class__.__name__
+        _log.info("%s — пусть решает COM", _LAST_CHECK)
         return True
-    return name.lower() in out.lower()
+    rows = [line for line in out.splitlines() if line.strip()]
+    _LAST_CHECK = "tasklist: код %s, строк %d" % (done.returncode, len(rows))
+    if done.returncode != 0 or not rows:
+        # Пустой ответ или ошибка — это НЕ доказательство, что процесса нет.
+        _log.info("Проверка процессов сомнительна (%s) — решает COM", _LAST_CHECK)
+        return True
+    if name.lower() in out.lower():
+        return True
+    # Ответ осмысленный, но процесса в нём нет. Всё равно не приговор: правду
+    # скажет COM, а проверка лишь помогает объяснить отказ.
+    _LAST_CHECK += ", %s не найден" % name
+    return False
 
+
+#: Что показала последняя проверка процессов — для честного текста отказа.
+_LAST_CHECK = ""
+
+
+
+#: Разрешение создавать приложение на время текущей попытки (см. with_app).
+_ALLOW_CREATE = False
 
 def _run(script: str, target: str = "", payload: str = "",
          timeout: float = DEFAULT_TIMEOUT) -> str:
@@ -126,6 +183,10 @@ def _run(script: str, target: str = "", payload: str = "",
     env = dict(os.environ)
     env["KARA_LIVE_TARGET"] = str(target or "")
     env["KARA_LIVE_TEXT"] = temp_path
+    #: Создавать приложение нельзя: иначе «подключение» запускает скрытый
+    #: Excel (живой случай 03.12.2026: Excel закрыт, а info отдал running=True
+    #: из ниоткуда). Создание разрешаем лишь когда процесс подтверждён.
+    env["KARA_LIVE_ALLOW_CREATE"] = "1" if _ALLOW_CREATE else "0"
     started = time.monotonic()
     try:
         process = subprocess.Popen(
@@ -222,8 +283,12 @@ _GET_APP = (
     "  try { return [Runtime.InteropServices.Marshal]::GetActiveObject($id) }"
     "  catch {"
     "    $m=$_.Exception.Message;"
-    "    if ($m -like '*GetActiveObject*') { return (New-Object -ComObject $id) }"
-    "    throw"
+    "    if ($m -notlike '*GetActiveObject*') { throw }"
+    "    if ($env:KARA_LIVE_ALLOW_CREATE -ne '1') {"
+    "      throw ('GetActiveObject недоступен в этом PowerShell (pwsh 7). ' +"
+    "             'Подключаюсь к запущенному приложению только через Windows PowerShell.')"
+    "    }"
+    "    return (New-Object -ComObject $id)"
     "  }"
     "};"
 )
@@ -284,8 +349,6 @@ def _word_write_script(kind: str) -> str:
 
 def word_info() -> dict:
     """Что открыто в Word: документы, активный, выделение владельца."""
-    if not running("word"):
-        return {"running": False}
     data = _lines(_run(_WORD_INFO))
     failure = _first(data, "FAIL", 0)
     if failure:
@@ -365,8 +428,6 @@ def _excel_write_script(as_formula: bool) -> str:
 
 def excel_info() -> dict:
     """Что открыто в Excel: книги, активная, лист и выделение владельца."""
-    if not running("excel"):
-        return {"running": False}
     data = _lines(_run(_EXCEL_INFO))
     failure = _first(data, "FAIL", 0)
     if failure:
@@ -392,7 +453,7 @@ def info(app: str) -> dict:
     key = app_key(app)
     if not key:
         raise LiveError("Назови приложение: word или excel.")
-    return word_info() if key == "word" else excel_info()
+    return with_app(key, lambda: word_info() if key == "word" else excel_info())
 
 
 def describe(app: str) -> str:
@@ -400,7 +461,10 @@ def describe(app: str) -> str:
     key = app_key(app)
     if not key:
         raise LiveError("Назови приложение: word или excel.")
-    state = info(key)
+    try:
+        state = info(key)
+    except LiveError as error:
+        return str(error)
     if not state.get("running"):
         return "%s не запущен." % title(key)
     if key == "word":
@@ -431,19 +495,17 @@ def read(app: str, target: str = "") -> str:
     key = app_key(app)
     if not key:
         raise LiveError("Назови приложение: word или excel.")
-    if not running(key):
-        raise LiveError("%s не запущен (процесса нет) — открой документ и повтори." % title(key))
     if key == "word":
         address = str(target or "").strip()
         if address and not address.isdigit():
             raise LiveError("Для Word назови номер абзаца (например 3) — или ничего, чтобы прочитать всё.")
-        return _read_temp(_run(_WORD_READ, target=address))
+        return with_app(key, lambda: _read_temp(_run(_WORD_READ, target=address)))
     address = str(target or "").strip()
     if not address:
         raise LiveError("Для Excel назови диапазон, например B2 или A1:C10.")
     if not valid_range(address):
         raise LiveError("Адрес «%s» не похож на ячейку или диапазон (пример: B2, A1:C3)." % address)
-    return _read_temp(_run(_EXCEL_READ, target=address))
+    return with_app(key, lambda: _read_temp(_run(_EXCEL_READ, target=address)))
 
 
 _WORD_TITLES = {
@@ -505,11 +567,13 @@ def write(app: str, target: str, text: str, as_formula: bool = False) -> dict:
     body = str(text or "")
     if not body.strip():
         raise LiveError("Пустой текст — писать нечего.")
-    if not running(key):
-        raise LiveError("%s не запущен (процесса нет) — открой документ и повтори." % title(key))
     if key == "word":
         kind, address = word_target(target)
-        out = _run(_word_write_script(kind), target=address, payload=body)
+
+        def do_write():
+            return _run(_word_write_script(kind), target=address, payload=body)
+
+        out = with_app(key, do_write)
         data = _lines(out)
         before, after = _first(data, "CHARS", 0), _first(data, "CHARS", 1)
         added = max(0, _int(after) - _int(before))
@@ -522,7 +586,9 @@ def write(app: str, target: str, text: str, as_formula: bool = False) -> dict:
         raise LiveError("Для Excel назови адрес: например B2 или A1:C3.")
     if not valid_range(address):
         raise LiveError("Адрес «%s» не похож на ячейку или диапазон (пример: B2, A1:C3)." % address)
-    out = _run(_excel_write_script(as_formula), target=address, payload=body)
+    out = with_app(
+        key, lambda: _run(_excel_write_script(as_formula), target=address, payload=body)
+    )
     rows = _lines(out).get("WROTE") or []
     shown = rows[0][1].strip() if rows and len(rows[0]) > 1 else ""
     mode = rows[0][2].strip() if rows and len(rows[0]) > 2 else ""

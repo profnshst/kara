@@ -30,17 +30,22 @@ def live_document(args: dict, ctx) -> str:
     target = str(args.get("target") or "").strip()
     if not live_office.app_key(app):
         raise live_office.LiveError("Назови приложение: word или excel.")
-    if not live_office.running(app):
-        return "%s не запущен (процесса нет) — открой документ и повтори." % live_office.title(app)
-    # Процесс есть: если COM всё равно не ответил, показываем ЕГО причину, а не
-    # «не запущен» — иначе след теряется (живой случай 03.12.2026).
-    state = live_office.info(app)
+    # Никаких выводов по проверке процессов: она в окружении Кары ненадёжна (живой
+    # случай 03.12.2026 — Word открыт, а редактор отвечал «процесса нет»). Спрашиваем
+    # само приложение, а причину отказа показываем как есть.
+    try:
+        state = live_office.info(app)
+    except live_office.LiveError as error:
+        return str(error)
     if not state.get("running"):
-        return "%s не отдал документ: приложение занято." % live_office.title(app)
+        return "%s не отдал документ." % live_office.title(app)
     head = live_office.describe(app)
     if not target and not args.get("read"):
         return head
-    text = live_office.read(app, target)
+    try:
+        text = live_office.read(app, target)
+    except live_office.LiveError as error:
+        return "%s\n\n%s" % (head, error)
     if not text.strip():
         return head + "\n\nТекст пуст."
     if len(text) > READ_LIMIT:

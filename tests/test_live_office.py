@@ -129,13 +129,23 @@ class ToolTests(KaraTestCase, unittest.TestCase):
         self.assertFalse(bool(REGISTRY.get("live_document").requires_confirm))
 
     def test_read_tool_explains_when_app_is_off(self):
-        original = live_mod.running
-        live_mod.running = lambda app: False
+        """Отказ приложения показываем текстом, а не выдумываем «не запущен».
+
+        Проверка процессов в окружении Кары ненадёжна, поэтому инструмент не
+        выносит по ней приговор: он спрашивает приложение и передаёт причину.
+        """
+        original_info = live_mod.info
+
+        def broken(app):
+            raise live.LiveError("Word не запущен (процесса нет: tasklist: код 0, строк 0)")
+
+        live_mod.info = broken
         try:
             text = office_live.live_document({"app": "word"}, None)
             self.assertIn("не запущен", text)
+            self.assertIn("tasklist", text, "потерялась диагностика — снова будем гадать")
         finally:
-            live_mod.running = original
+            live_mod.info = original_info
 
     def test_edit_tool_reports_that_nothing_is_saved(self):
         original = live_mod.write
@@ -283,9 +293,16 @@ class ErrorMessageTests(KaraTestCase, unittest.TestCase):
     """
 
     def test_not_running_and_com_refusal_differ(self):
-        text = (ROOT / "core" / "tools" / "office_live.py").read_text(encoding="utf-8")
-        self.assertIn("не запущен (процесса нет)", text, "причины снова слились в одну")
-        self.assertIn("не отдал документ", text, "отказ COM неотличим от «нет процесса»")
+        engine = (ROOT / "core" / "live_office.py").read_text(encoding="utf-8")
+        self.assertIn("не запущен (процесса нет:", engine, "причины снова слились в одну")
+        self.assertIn("_LAST_CHECK", engine, "в отказе нет диагностики проверки процессов")
+        self.assertIn("def with_app", engine, "истина должна быть у приложения, а не у tasklist")
+        tool = (ROOT / "core" / "tools" / "office_live.py").read_text(encoding="utf-8")
+        self.assertIn("не отдал документ", tool)
+        self.assertNotIn(
+            "live_office.running(app)", tool,
+            "инструмент снова выносит приговор по ненадёжной проверке процессов",
+        )
 
     def test_file_read_error_names_the_path(self):
         text = (ROOT / "core" / "tools" / "builtin.py").read_text(encoding="utf-8")

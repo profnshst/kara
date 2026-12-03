@@ -2370,6 +2370,10 @@ func _request_emergency_stop() -> void:
 func _chat_open(grab_focus: bool) -> void:
 	if chat_win == null:
 		_build_chat_window()
+	# Окно чата — ДОЧЕРНЕЕ окно аватара, поэтому со свёрнутым аватаром оно не
+	# показывается вовсе (та же болезнь, что у окна вопроса: жалоба владельца
+	# 03.12.2026 «окно не поднимается»). Будим главное окно перед показом.
+	_confirm_wake_main()
 	# Поднимаем поверх остальных окон и при повторном показе — но не во время
 	# паузы «поверх всех» (она держится, пока открыто меню трея).
 	chat_win.always_on_top = not topmost_paused
@@ -2774,6 +2778,21 @@ func _confirm_fit(area: Rect2i) -> void:
 		confirm_win.size = Vector2i(width, height)
 
 
+func _confirm_wake_main() -> void:
+	# Вопрос нельзя показывать на свёрнутом окне: окно вопроса — ДОЧЕРНЕЕ окно
+	# аватара, и Windows убирает его вместе с родителем. Живой случай 03.12.2026:
+	# ядро спросило подтверждение, а через 7 секунд автозапуск свернул аватар —
+	# владелец вопроса не видел, и через 60 с пришёл отказ по таймауту.
+	if DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED:
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+		win_visible = true
+		win_alpha = 1.0
+		_apply_window_alpha()
+		_restore_os_window()
+	if DisplayServer.has_method("window_move_to_foreground"):
+		DisplayServer.window_move_to_foreground()
+
+
 func _confirm_popup_center() -> void:
 	# Центр ЭКРАНА, а не окна аватара: аватар может стоять в углу, а решение
 	# должно быть там, где владелец его увидит.
@@ -2831,6 +2850,7 @@ func _confirm_show(msg: Dictionary) -> void:
 	_ensure_on_top(true)
 	# Показываем всплывающее окно. Окно чата НЕ открываем: вопрос задаётся
 	# здесь, а чат можно открыть и потом — он в этом не участвует.
+	_confirm_wake_main()
 	_confirm_popup_center()
 	# Клавиатуру отдаём безопасной кнопке «Отмена»: случайный Enter ничего не
 	# разрешит, а «взведение» первых CONFIRM_ARM_S секунд гасит клик, летевший
@@ -2880,6 +2900,10 @@ func _confirm_tick() -> void:
 		confirm_arm_left = maxf(confirm_arm_left - get_process_delta_time(), 0.0)
 	# Ядро снимет ожидание по своему таймауту; панель убираем сами, чтобы она
 	# не висела с уже недействительным вопросом.
+	if confirm_win != null and confirm_win.visible:
+		# Пока вопрос не отвечен, он обязан оставаться на экране: если окно
+		# свернули (Win+D, панель задач, автозапуск) — поднимаем обратно.
+		_confirm_wake_main()
 	if confirm_recenter_left > 0 and confirm_win != null and confirm_win.visible:
 		confirm_recenter_left -= 1
 		_confirm_recenter()

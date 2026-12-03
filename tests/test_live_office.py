@@ -374,7 +374,53 @@ class ConfirmSettingTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(plain.confirm_setting, "", "настройка протекла на другие инструменты")
 
 
+class ComplexTaskTests(KaraTestCase, unittest.TestCase):
+    """Сложные задачи: больше шагов, больше времени, сильная модель со второго витка.
+
+    Разбор 03.12.2026: владелец — «на сложных задачах не получается». В журнале
+    видно и причину: 12 шагов и 150 с на ход, дешёвая модель, а сценарий звал
+    библиотеку, которой в изолированном Python нет («No module named fitz»).
+    """
+
+    def test_limits_are_raised_but_bounded(self):
+        from core.tools import limits
+
+        self.assertGreaterEqual(limits.STEPS_PER_TURN, 20, "шагов снова мало")
+        self.assertLessEqual(limits.STEPS_PER_TURN, 40, "потолок обязан остаться")
+        self.assertGreaterEqual(limits.TURN_TIME_LIMIT, 600.0)
+        self.assertLessEqual(limits.TURN_TIME_LIMIT, 1800.0, "без потолка ход не кончится")
+
+    def test_voice_turn_timeout_is_raised(self):
+        from core import main
+
+        self.assertGreaterEqual(main.TURN_TIMEOUT, 300.0)
+        self.assertLessEqual(main.TURN_TIMEOUT, 900.0)
+
+    def test_strong_model_is_used_after_the_first_turn(self):
+        from core import llm
+
+        engine = llm.Llm({"model": "deepseek/deepseek-v4.1-flash",
+                          "model_complex": "moonshotai/kimi-k3"})
+        self.assertEqual(engine.model, "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(engine.complex_model, "moonshotai/kimi-k3")
+
+    def test_unknown_complex_model_falls_back(self):
+        from core import llm
+
+        engine = llm.Llm({"model_complex": "выдуманная/модель"})
+        self.assertEqual(engine.complex_model, "", "незнакомая модель должна отпасть")
+
+    def test_prompt_forbids_foreign_libraries(self):
+        from core import llm
+
+        text = llm.SYSTEM_PROMPT
+        self.assertIn("Не импортируй сторонние библиотеки", text)
+        self.assertIn("read_document", text)
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

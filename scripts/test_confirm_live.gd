@@ -1,0 +1,50 @@
+extends SceneTree
+# Живая проверка окна разрешения: показать его на несколько секунд и выйти.
+#
+# Нужна потому, что headless-экран имеет размер 0×0 — центрирование там не
+# проверить. Запуск (с экраном, не headless):
+#   godot --path F:\Кара --script scripts/test_confirm_live.gd
+# Затем снимок экрана: окно должно стоять по центру рабочей области.
+
+var scene: Node
+var frames := 0
+
+
+func _initialize() -> void:
+	var packed: PackedScene = load("res://preview/preview.tscn")
+	if packed == null:
+		print("LOAD FAILED preview")
+		quit(1)
+		return
+	scene = packed.instantiate()
+	root.add_child(scene)
+
+
+func _process(_delta: float) -> bool:
+	frames += 1
+	if scene == null:
+		return false
+	if frames == 5:
+		scene.ws.close()
+		scene.reconnect_wait = 3600.0
+		scene._confirm_show({
+			"id": "live-check",
+			"text": "Кара просит разрешение выполнить команду: Get-ChildItem -Path C:\\Users\\user\\Documents\\Кара\\отчёты -Recurse -Filter *.docx | Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-30) } | Sort-Object LastWriteTime -Descending | Select-Object -First 20 | Export-Csv -Path C:\\Users\\user\\Documents\\Кара\\отчёты\\список.csv -Encoding UTF8 — записать этот файл в папку отчётов?"})
+		var win: Window = scene.confirm_win
+		var screen_id: int = scene._confirm_target_screen()
+		var area := DisplayServer.screen_get_usable_rect(screen_id)
+		var want := area.position + Vector2i(
+			maxi((area.size.x - win.size.x) / 2, 0), maxi((area.size.y - win.size.y) / 2, 0))
+		print("ЭКРАНОВ %d | курсор %s -> экран %d %s" % [
+			DisplayServer.get_screen_count(), DisplayServer.mouse_get_position(), screen_id, area])
+		print("ОКНО %s размером %s | ожидаемый центр %s | отклонение %.0f px | видно=%s" % [
+			win.position, win.size, want, (win.position - want).length(), win.visible])
+		print("ВЛЕЗАЕТ в экран: %s" % (
+			win.position.x >= area.position.x and win.position.y >= area.position.y
+			and win.position.x + win.size.x <= area.position.x + area.size.x
+			and win.position.y + win.size.y <= area.position.y + area.size.y))
+	if frames >= 330:
+		print("ЖИВАЯ ПРОВЕРКА ЗАВЕРШЕНА")
+		quit(0)
+		return true
+	return false

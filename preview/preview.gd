@@ -43,10 +43,21 @@ const LIPSYNC_RESYNC_S := 0.12
 #: Мягкое отпускание рта в паузе между словами/фразами, 1/с. За ~0,4 с рот
 #: приходит почти в покой: в коротких паузах артикуляция не сбрасывается рывком
 #: (жалоба владельца на дёрганье), в длинной паузе рот закрывается спокойно.
-const MOUTH_GAP_DECAY := 6.5
+const MOUTH_GAP_DECAY := 11.0
+#: Сколько держим последнюю визему в паузе между словами. Короткая пауза
+#: (запятая) — живая артикуляция, длинная (точка, конец фразы) — рот закрыт:
+#: иначе он «работает в паузах» (жалоба владельца 03.12.2026).
+const MOUTH_HOLD_S := 0.08
 #: Сколько ждут кнопки подтверждения, прежде чем принимать нажатия: гасит
 #: «прилетевший» клик, когда окно подняли поверх и курсор оказался над кнопкой.
 const CONFIRM_ARM_S := 0.3
+#: Размер всплывающего окна вопроса. Достаточно широко, чтобы длинное
+#: описание пути переносилось, а не обрезалось.
+const CONFIRM_WIN_SIZE := Vector2i(520, 200)
+#: Отступ внутри окна вопроса и высота кнопок — из них считается нужная
+#: высота окна по тексту (reset_size() для этого не годится).
+const CONFIRM_MARGIN := 14
+const CONFIRM_BUTTON_H := 34
 #: Быстрый двойной Esc — аварийный стоп (глушит выполнение инструментов, не выход).
 const STOP_CONFIRM_MS := 600
 const BACKOFF_STEPS: Array[float] = [1.0, 2.0, 4.0, 8.0, 30.0]
@@ -277,6 +288,12 @@ var chat_theme_btn: Button
 var chat_file_btn: Button
 var chat_file_dialog: FileDialog
 #: Панель подтверждения («Разрешить»/«Отмена») и её состояние.
+#: Всплывающее окно вопроса (отдельное от чата и аватара).
+var confirm_win: Window
+#: Сколько кадров ещё подправлять позицию окна вопроса (менеджеры окон
+#: применяют своё размещение уже после показа).
+var confirm_recenter_left := 0
+
 var confirm_panel: PanelContainer
 var confirm_label: Label
 #: Кнопки панели: нужны полями, чтобы вопрос ставил фокус на «Отмену»
@@ -397,6 +414,10 @@ const TOOL_NAME_ONLY_PATTERN := '^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$'
 const TOOL_MARKUP_FALLBACK := "Готово."
 
 func _ready() -> void:
+	# Окно вопроса о разрешении строим СРАЗУ, а не вместе с окном чата:
+	# чат мог быть ни разу не открыт, и запрос разрешения пропадал —
+	# владелец не видел его вовсе (жалоба 03.12.2026).
+	_build_confirm_panel(null)
 	# Ограничиваем FPS: анимации плавные, лишняя нагрузка не нужна.
 	Engine.max_fps = 60
 	# Порт/хост ядра настраиваются через окружение (по умолчанию 9876/127.0.0.1).
@@ -1462,19 +1483,26 @@ func _animate_mouth(delta: float) -> void:
 					mouth_last_amp = amp
 					mouth_gap_s = 0.0
 			else:
-				# Пауза между словами: рот не сбрасывается в покой рывком (жалоба
-				# владельца на дёрганье) — держит последнюю визему и плавно
-				# отпускает её. В паузе короче ~0,4 с артикуляция сохраняется, в
-				# длинной — спокойно гаснет.
+				# Пауза между словами: короткую держим — иначе дёрганье (жалоба
+				# владельца была именно на него), а на длинной рот обязан
+				# ЗАКРЫТЬСЯ. Иначе «липсинк работает в паузах»: рот продолжал
+				# артикулировать, когда звука нет (жалоба 03.12.2026, замер
+				# scripts/test_lipsync_pause.gd показывал 0,197 вместо ~0).
 				mouth_gap_s += delta
-				if mouth_last_amp > 0.02:
+				if mouth_gap_s > MOUTH_HOLD_S:
+					slot = 0
+					amp = 0.0
+				elif mouth_last_amp > 0.02:
 					slot = mouth_last_slot
 					amp = mouth_last_amp * exp(-MOUTH_GAP_DECAY * mouth_gap_s)
 		elif elapsed < float(speech_words[0]["t"]):
-			# До первого слова новой фразы — то же мягкое отпускание: на стыке
-			# фраз артикуляция подхватывается с первой фонемы следующей.
+			# До первого слова новой фразы — то же самое: короткий стык держим,
+			# длинную паузу закрываем.
 			mouth_gap_s += delta
-			if mouth_last_amp > 0.02:
+			if mouth_gap_s > MOUTH_HOLD_S:
+				slot = 0
+				amp = 0.0
+			elif mouth_last_amp > 0.02:
 				slot = mouth_last_slot
 				amp = mouth_last_amp * exp(-MOUTH_GAP_DECAY * mouth_gap_s)
 	elif talking and speech_words.is_empty():
@@ -2217,10 +2245,7 @@ func _build_chat_window() -> void:
 	chat_attach_clear.pressed.connect(_chat_clear_files)
 	attach_row.add_child(chat_attach_clear)
 	vbox.add_child(attach_row)
-	# Панель подтверждения: Кара обязана спросить перед записью файла и перед
-	# отправкой формы на сайте. Ответ — кнопками, а не «модель решила сама»:
-	# иначе подтверждение ничего не значит.
-	_build_confirm_panel(vbox)
+
 	chat_input = TextEdit.new()
 	chat_input.placeholder_text = "Напиши Каре… Enter — отправить, Shift+Enter — новая строка"
 	chat_input.custom_minimum_size = Vector2(0, 64)
@@ -2631,45 +2656,163 @@ func _chat_files_dropped(files: PackedStringArray) -> void:
 	_chat_refresh_attach()
 
 
+class ConfirmEsc:
+	# Esc внутри всплывающего окна: у него свой Viewport, клавиши туда не
+	# доходят из главного окна — поэтому обработчик живёт здесь.
+	extends Control
+
+	var on_cancel: Callable = Callable()
+
+	func _ready() -> void:
+		set_process_unhandled_input(true)
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	func _unhandled_input(event: InputEvent) -> void:
+		if event.is_action_pressed("ui_cancel"):
+			accept_event()
+			if on_cancel.is_valid():
+				on_cancel.call()
+
+
 func _build_confirm_panel(parent: Control) -> void:
 	# Подтверждение спрашиваем КНОПКАМИ, а не «модель решила сама»: иначе
-	# подтверждение ничего не значит. Панель живёт в окне чата и появляется
-	# автоматически, когда ядро просит разрешение.
+	# подтверждение ничего не значит.
+	#
+	# ВАЖНО (жалоба владельца 03.12.2026): вопрос показывался в ОКНЕ ЧАТА, а оно
+	# в этот момент не поднималось — владелец не видел запроса вовсе. Теперь это
+	# ОТДЕЛЬНОЕ ВСПЛЫВАЮЩЕЕ ОКНО в центре экрана: оно видно независимо от того,
+	# где аватар, свёрнут ли чат и что лежит поверх.
+	var win := Window.new()
+	win.title = "Кара спрашивает разрешение"
+	win.unresizable = true
+	win.always_on_top = true
+	win.exclusive = false
+	win.size = Vector2i(CONFIRM_WIN_SIZE)
+	win.visible = false
+	win.close_requested.connect(func() -> void: _confirm_answer(false))
+	win.add_child(_build_confirm_esc())
+	confirm_win = win
+	add_child(win)
+
+	var margin := MarginContainer.new()
+	for side in ["left", "right", "top", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, CONFIRM_MARGIN)
+	win.add_child(margin)
+
 	confirm_panel = PanelContainer.new()
-	confirm_panel.visible = false
+	confirm_panel.visible = true
+	#: Ширина вопроса: длинные пути переносятся, а не обрезаются.
+	confirm_panel.custom_minimum_size = Vector2(CONFIRM_WIN_SIZE.x, 0)
 	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 6)
+	box.add_theme_constant_override("separation", 10)
+	box.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	confirm_label = Label.new()
 	confirm_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	confirm_label.add_theme_font_size_override("font_size", 14)
+	confirm_label.add_theme_font_size_override("font_size", 15)
+	confirm_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	box.add_child(confirm_label)
 	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 8)
+	row.add_theme_constant_override("separation", 10)
+	row.alignment = BoxContainer.ALIGNMENT_END
 	var ok_btn := Button.new()
 	ok_btn.text = "Разрешить"
+	ok_btn.custom_minimum_size = Vector2(130, CONFIRM_BUTTON_H)
 	ok_btn.pressed.connect(func() -> void: _confirm_answer(true))
 	confirm_ok_btn = ok_btn
 	row.add_child(ok_btn)
 	var no_btn := Button.new()
 	no_btn.text = "Отмена"
+	no_btn.custom_minimum_size = Vector2(130, CONFIRM_BUTTON_H)
 	no_btn.pressed.connect(func() -> void: _confirm_answer(false))
 	confirm_no_btn = no_btn
 	row.add_child(no_btn)
 	box.add_child(row)
 	confirm_panel.add_child(box)
-	parent.add_child(confirm_panel)
+	margin.add_child(confirm_panel)
+
+
+func _build_confirm_esc() -> Control:
+	# Esc = отмена. Отдельное окно получает клавиши САМО (у него свой Viewport),
+	# поэтому обработчик живёт на узле внутри него, а не в главном окне.
+	var handler := ConfirmEsc.new()
+	handler.on_cancel = func() -> void: _confirm_answer(false)
+	return handler
+
+
+func _confirm_target_screen() -> int:
+	# Экран под КУРСОРОМ, а не под аватаром: владелец работает там, где мышь, и
+	# именно там он увидит вопрос. Мониторы бывают разного разрешения и с разной
+	# панелью задач — поэтому у каждого спрашиваем ЕГО рабочую область.
+	# Если курсор не попал ни в один экран (бывает сразу после переключения),
+	# берём экран аватара.
+	var mouse := DisplayServer.mouse_get_position()
+	for id in DisplayServer.get_screen_count():
+		if DisplayServer.screen_get_usable_rect(id).has_point(mouse):
+			return id
+	return DisplayServer.window_get_current_screen()
+
+
+func _confirm_fit(area: Rect2i) -> void:
+	# Размер по содержимому и с оглядкой на экран: длинный путь в вопросе или
+	# крупный системный шрифт не должны обрезаться, а на маленьком мониторе окно
+	# не должно вылезать за рабочую область.
+	#
+	# reset_size() здесь НЕ годится: на PanelContainer он даёт окно 1×1 — высота
+	# считается по тексту вручную (проверено живьём 03.12.2026: окно схлопнулось).
+	var width := mini(CONFIRM_WIN_SIZE.x, maxi(area.size.x - 40, 320))
+	var font := confirm_label.get_theme_font("font")
+	var font_size := confirm_label.get_theme_font_size("font_size")
+	var inner := maxi(width - 2 * CONFIRM_MARGIN, 160)
+	var text_size := font.get_multiline_string_size(
+		confirm_label.text, HORIZONTAL_ALIGNMENT_LEFT, inner, font_size
+	)
+	#: Текст + отступы + ряд кнопок с промежутком.
+	var needed := int(ceil(text_size.y)) + 2 * CONFIRM_MARGIN + 10 + CONFIRM_BUTTON_H + 8
+	var height := clampi(maxi(needed, CONFIRM_WIN_SIZE.y), CONFIRM_WIN_SIZE.y,
+		maxi(area.size.y - 40, CONFIRM_WIN_SIZE.y))
+	if confirm_win.size != Vector2i(width, height):
+		confirm_win.size = Vector2i(width, height)
+
+
+func _confirm_popup_center() -> void:
+	# Центр ЭКРАНА, а не окна аватара: аватар может стоять в углу, а решение
+	# должно быть там, где владелец его увидит.
+	#
+	# Порядок важен: сначала показываем окно, и только ПОТОМ ставим позицию.
+	# Если поставить её до popup(), оконный менеджер (и правило transient —
+	# «дочернее окно рядом с родителем») переставит окно сам: живая проверка
+	# 03.12.2026 показала (40, 350) вместо центра (1020, 589) при экране
+	# 2560×1379.
+	if confirm_win == null:
+		return
+	confirm_win.popup()
+	confirm_recenter_left = 3
+	_confirm_recenter()
+
+
+func _confirm_recenter() -> void:
+	# Пересчитываем место и размер КАЖДЫЙ раз: экран под курсором мог смениться
+	# (владелец перешёл на другой монитор), а размер — измениться от текста.
+	if confirm_win == null or not confirm_win.visible:
+		return
+	var area := DisplayServer.screen_get_usable_rect(_confirm_target_screen())
+	_confirm_fit(area)
+	var target := area.position + Vector2i(
+		maxi((area.size.x - confirm_win.size.x) / 2, 0),
+		maxi((area.size.y - confirm_win.size.y) / 2, 0),
+	)
+	if (confirm_win.position - target).length() > 2.0:
+		confirm_win.position = target
 
 
 func _confirm_show(msg: Dictionary) -> void:
 	var token := str(msg.get("id", ""))
-	if token.is_empty() or confirm_panel == null:
+	if token.is_empty() or confirm_win == null:
 		return
 	confirm_id = token
 	confirm_label.text = str(msg.get("text", "Разрешить действие?"))
-	# Вопрос должен быть ВИДЕН и КЛИКАБЕЛЕН в любом состоянии окна: владелец
-	# снова жаловался, что диалог не появляется. Закрываем сразу все случаи —
-	# окно затухло автоскрытием, свёрнуто (Win+D, панель задач), ушло под чужие
-	# окна или живёт в режиме «мышь насквозь» (тогда по кнопкам не кликнуть).
+	# Аватар оставляем на виду (автоскрытие и «мышь насквозь» выключаем): вопрос
+	# должен быть виден и кликабелен в любом состоянии окна.
 	# Прежнюю «пришпиленность» запоминаем ТОЛЬКО у первого вопроса: иначе второй
 	# запрос подряд записал бы в сохранённое уже взведённое значение и окно
 	# осталось бы пришпиленным навсегда.
@@ -2685,20 +2828,10 @@ func _confirm_show(msg: Dictionary) -> void:
 	win_alpha = 1.0
 	_apply_window_alpha()
 	_apply_passthrough(true)
-	confirm_panel.visible = true
-	# Вопрос показывается в окне чата — его тоже надо показать и поднять.
-	_chat_open(false)
-	if chat_win != null:
-		chat_win.visible = true
-		chat_win.always_on_top = not topmost_paused
-		chat_win.move_to_foreground()
 	_ensure_on_top(true)
-	if DisplayServer.has_method("window_move_to_foreground"):
-		# Поднимаем главное окно (аватар) — окно чата фокусируем ПОСЛЕ этого,
-		# чтобы вопрос остался с фокусом, а не аватар.
-		DisplayServer.window_move_to_foreground()
-		if chat_win != null:
-			_chat_window_forward()
+	# Показываем всплывающее окно. Окно чата НЕ открываем: вопрос задаётся
+	# здесь, а чат можно открыть и потом — он в этом не участвует.
+	_confirm_popup_center()
 	# Клавиатуру отдаём безопасной кнопке «Отмена»: случайный Enter ничего не
 	# разрешит, а «взведение» первых CONFIRM_ARM_S секунд гасит клик, летевший
 	# в это место экрана, пока окно поднималось.
@@ -2736,18 +2869,21 @@ func _confirm_hide() -> void:
 	pinned = confirm_saved_pinned
 	confirm_saved_pinned = false
 	passthrough_dirty = true
-	if confirm_panel != null:
-		confirm_panel.visible = false
+	if confirm_win != null:
+		confirm_win.hide()
 	_update_hint()
 
 
 func _confirm_tick() -> void:
 	# «Взведение» кнопок: считаем вниз, пока вопрос на экране.
-	if confirm_arm_left > 0.0 and confirm_panel != null and confirm_panel.visible:
+	if confirm_arm_left > 0.0 and confirm_win != null and confirm_win.visible:
 		confirm_arm_left = maxf(confirm_arm_left - get_process_delta_time(), 0.0)
 	# Ядро снимет ожидание по своему таймауту; панель убираем сами, чтобы она
 	# не висела с уже недействительным вопросом.
-	if confirm_panel != null and confirm_panel.visible and confirm_deadline > 0.0:
+	if confirm_recenter_left > 0 and confirm_win != null and confirm_win.visible:
+		confirm_recenter_left -= 1
+		_confirm_recenter()
+	if confirm_win != null and confirm_win.visible and confirm_deadline > 0.0:
 		if Time.get_ticks_msec() / 1000.0 > confirm_deadline:
 			_confirm_hide()
 			_chat_append("[color=#%s][i]Ответа не было — отменила[/i][/color]" % _chat_hex("muted"))

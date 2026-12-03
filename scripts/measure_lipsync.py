@@ -41,6 +41,12 @@ from core import config, tts as tts_mod  # noqa: E402
 
 #: Реалистичные ответы Кары: разная длина, запятые, тире, числа.
 PHRASES = (
+    # Эмоциональные — чтобы было что сравнивать с нейтральными. Метку считает
+    # сам код (core.tts.emotion_timbre), а не мы вручную: проверяем то, что
+    # действительно влияет на синтез.
+    "Ура! Наконец-то всё получилось, я так рада! 😄",
+    "Мне очень жаль, это правда грустно... 😔",
+    "Я подумала... может, отложим это на завтра?",
     "Сегодня я проверила обновления системы, всё на месте.",
     "Посмотрела расписание на завтра: утром встреча, после обеда свободное время.",
     "Напомню про список покупок — там осталось два пункта, хлеб и молоко.",
@@ -194,13 +200,24 @@ def main() -> int:
     all_errors = []
     matched = 0
     total_words = 0
+    #: Ошибки по группам: эмоцию фразы считает сам код
+    #: (core.tts.emotion_timbre), и отчёт показывает средние по группам.
+    by_emotion: dict = {}
     for text in PHRASES[: args.phrases]:
         started = time.monotonic()
         audio, rate, marks = synth(engine, text)
+        if len(audio) == 0:
+            #: Служба бывает занята (владелец говорит с Карой) — тогда она честно
+            #: отвечает 503, и звука не будет. Ждём и пробуем ещё раз.
+            time.sleep(3.0)
+            audio, rate, marks = synth(engine, text)
         seconds = len(audio) / float(rate or 1)
         spoken = getattr(client, "last_spoken_text", "") or text
         total_words += len(marks)
-        line = "  %-64s звука %5.2f с | меток %3d" % (text[:64], seconds, len(marks))
+        label = tts_mod.emotion_timbre(text) or "нейтральная"
+        line = "  [%-10s] %-50s звука %5.2f с | меток %3d" % (
+            label, text[:50], seconds, len(marks)
+        )
         start, end = speech_span(audio, rate)
         first_mark = marks[0]["t"] if marks else 0.0
         last_mark = (marks[-1]["t"] + marks[-1]["d"]) if marks else 0.0
@@ -210,6 +227,7 @@ def main() -> int:
             errors, pairs = compare(marks, truth)
             matched += pairs
             all_errors.extend(errors)
+            by_emotion.setdefault(label, []).extend(errors)
             if errors:
                 within = sum(1 for e in errors if e <= 0.3) / len(errors)
                 line += " | эталон %3d | ошибка сред. %4.0f мс, медиана %4.0f мс, в ±0,3 с %3.0f%%" % (
@@ -237,6 +255,17 @@ def main() -> int:
         print("  попадание в ±0,3 с:          %.0f %%" % (100 * within30))
         print("  попадание в ±0,5 с:          %.0f %%" % (100 * within50))
         print("  самая большая ошибка:        %.0f мс" % (1000 * max(all_errors)))
+        print()
+        print("  По эмоциональным меткам (метку ставит сам код):")
+        for name, errors in sorted(by_emotion.items(), key=lambda item: -len(item[1])):
+            share = sum(1 for e in errors if e <= 0.3) / len(errors)
+            note = "" if len(errors) >= 5 else "  (слов мало — только для порядка)"
+            print("    %-12s слов %3d | средняя %4.0f мс | медиана %4.0f мс | в ±0,3 с %3.0f%%%s" % (
+                name, len(errors), 1000 * statistics.mean(errors),
+                1000 * statistics.median(errors), 100 * share, note,
+            ))
+        if not by_emotion:
+            print("    нечего сравнивать: нужен ключ --whisper")
     return 0
 
 

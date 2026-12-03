@@ -301,7 +301,7 @@ var confirm_layer: CanvasLayer
 #: Куда пишем, что случилось с окном вопроса (для разбора живых случаев).
 var confirm_log_path := ""
 
-var confirm_panel: PanelContainer
+var confirm_panel: Panel
 var confirm_label: Label
 #: Кнопки панели: нужны полями, чтобы вопрос ставил фокус на «Отмену»
 #: (случайный Enter тогда ничего не разрешает).
@@ -2686,60 +2686,36 @@ class ConfirmEsc:
 
 
 func _build_confirm_panel(parent: Control) -> void:
-	# Подтверждение спрашиваем КНОПКАМИ, а не «модель решила сама»: иначе
-	# подтверждение ничего не значит.
+	# Вопрос показываем ПОВЕРХ АВАТАРА: аватар всегда «поверх всех», и его видно
+	# (прозрачность на время вопроса снимается). Отдельное окно Windows в живой
+	# сессии владельца вперёд не выходило — владелец слышал только звук.
 	#
-	# ВАЖНО (жалоба владельца 03.12.2026): вопрос показывался в ОКНЕ ЧАТА, а оно
-	# в этот момент не поднималось — владелец не видел запроса вовсе. Теперь это
-	# ОТДЕЛЬНОЕ ВСПЛЫВАЮЩЕЕ ОКНО в центре экрана: оно видно независимо от того,
-	# где аватар, свёрнут ли чат и что лежит поверх.
-	var win := Window.new()
-	win.title = "Кара спрашивает разрешение"
-	win.unresizable = true
-	win.always_on_top = true
-	win.exclusive = false
-	win.size = Vector2i(CONFIRM_WIN_SIZE)
-	win.visible = false
-	win.close_requested.connect(func() -> void: _confirm_answer(false))
-	win.add_child(_build_confirm_esc())
-	confirm_win = win
-	add_child(win)
+	# Раскладка РУЧНАЯ и на простых элементах: контейнеры в свободном слое тянут
+	# размеры из содержимого, и панель раздувалась до 8416 px (живой замер
+	# 03.12.2026: текст растягивался, кнопки уезжали в самый верх).
+	confirm_layer = CanvasLayer.new()
+	confirm_layer.layer = 128
+	add_child(confirm_layer)
 
-	var margin := MarginContainer.new()
-	for side in ["left", "right", "top", "bottom"]:
-		margin.add_theme_constant_override("margin_" + side, CONFIRM_MARGIN)
-	win.add_child(margin)
+	confirm_panel = Panel.new()
+	confirm_panel.visible = false
+	confirm_layer.add_child(confirm_panel)
 
-	confirm_panel = PanelContainer.new()
-	confirm_panel.visible = true
-	#: Ширина вопроса: длинные пути переносятся, а не обрезаются.
-	confirm_panel.custom_minimum_size = Vector2(CONFIRM_WIN_SIZE.x, 0)
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 10)
-	box.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	confirm_label = Label.new()
-	confirm_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	confirm_label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	confirm_label.add_theme_font_size_override("font_size", 15)
-	confirm_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	box.add_child(confirm_label)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 10)
-	row.alignment = BoxContainer.ALIGNMENT_END
-	var ok_btn := Button.new()
-	ok_btn.text = "Разрешить"
-	ok_btn.custom_minimum_size = Vector2(130, CONFIRM_BUTTON_H)
-	ok_btn.pressed.connect(func() -> void: _confirm_answer(true))
-	confirm_ok_btn = ok_btn
-	row.add_child(ok_btn)
-	var no_btn := Button.new()
-	no_btn.text = "Отмена"
-	no_btn.custom_minimum_size = Vector2(130, CONFIRM_BUTTON_H)
-	no_btn.pressed.connect(func() -> void: _confirm_answer(false))
-	confirm_no_btn = no_btn
-	row.add_child(no_btn)
-	box.add_child(row)
-	confirm_panel.add_child(box)
-	margin.add_child(confirm_panel)
+	confirm_label.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+	confirm_panel.add_child(confirm_label)
+
+	confirm_ok_btn = Button.new()
+	confirm_ok_btn.text = "Разрешить"
+	confirm_ok_btn.pressed.connect(func() -> void: _confirm_answer(true))
+	confirm_panel.add_child(confirm_ok_btn)
+
+	confirm_no_btn = Button.new()
+	confirm_no_btn.text = "Отмена"
+	confirm_no_btn.pressed.connect(func() -> void: _confirm_answer(false))
+	confirm_panel.add_child(confirm_no_btn)
 
 
 func _build_confirm_esc() -> Control:
@@ -2831,11 +2807,33 @@ func _confirm_show_over_avatar() -> void:
 	confirm_panel.visible = true
 	var view := get_viewport().get_visible_rect()
 	var width: float = minf(view.size.x - 40.0, 520.0)
-	var height: float = 234.0
+	# Высоту считаем ПО ТЕКСТУ, а не наугад: длинный путь в вопросе переносится,
+	# и панель обязана вместить его целиком.
+	var font := confirm_label.get_theme_font("font")
+	var font_size := confirm_label.get_theme_font_size("font_size")
+	var inner: float = maxf(width - 2.0 * CONFIRM_MARGIN, 160.0)
+	var text_size := font.get_multiline_string_size(
+		confirm_label.text, HORIZONTAL_ALIGNMENT_LEFT, inner, font_size
+	)
+	var height: float = maxf(
+		float(int(ceil(text_size.y))) + 2.0 * CONFIRM_MARGIN + 10.0 + CONFIRM_BUTTON_H + 8.0,
+		140.0
+	)
+	height = minf(height, view.size.y - 40.0)
 	confirm_panel.position = Vector2((view.size.x - width) / 2.0, (view.size.y - height) / 2.0)
 	confirm_panel.size = Vector2(width, height)
-	confirm_win.hide()
-	_confirm_note("вопрос показан ПОВЕРХ АВАТАРА: id моста окна=%d" % confirm_win.get_window_id())
+	# Внутри — ручное расположение: контейнеры в свободном слое дают рыхлую
+	# раскладку, а нам нужны ровные отступы и кнопки под текстом.
+	confirm_label.position = Vector2(CONFIRM_MARGIN, CONFIRM_MARGIN)
+	confirm_label.size = Vector2(inner, height - 2.0 * CONFIRM_MARGIN - CONFIRM_BUTTON_H - 10.0)
+	var row_y: float = height - CONFIRM_MARGIN - CONFIRM_BUTTON_H
+	if confirm_ok_btn != null and confirm_no_btn != null:
+		confirm_no_btn.position = Vector2(width - CONFIRM_MARGIN - 130.0, row_y)
+		confirm_ok_btn.position = Vector2(width - CONFIRM_MARGIN - 130.0 * 2.0 - 10.0, row_y)
+		confirm_ok_btn.size = Vector2(130.0, CONFIRM_BUTTON_H)
+		confirm_no_btn.size = Vector2(130.0, CONFIRM_BUTTON_H)
+	_confirm_note("вопрос показан поверх аватара: панель %s размер %s" % [
+		confirm_panel.position, confirm_panel.size])
 
 
 func _confirm_popup_center() -> void:
@@ -2869,12 +2867,29 @@ func _confirm_recenter() -> void:
 		confirm_win.position = target
 
 
+func _wrap_question(text: String, limit: int = 58) -> String:
+	# Свой перенос по словам: предсказуемо по высоте и без капризов авто-переноса.
+	var lines: PackedStringArray = []
+	var line := ""
+	for word in text.split(" ", false):
+		if line.is_empty():
+			line = word
+		elif line.length() + 1 + word.length() <= limit:
+			line += " " + word
+		else:
+			lines.append(line)
+			line = word
+	if not line.is_empty():
+		lines.append(line)
+	return "\n".join(lines)
+
+
 func _confirm_show(msg: Dictionary) -> void:
 	var token := str(msg.get("id", ""))
-	if token.is_empty() or confirm_win == null:
+	if token.is_empty() or confirm_panel == null:
 		return
 	confirm_id = token
-	confirm_label.text = str(msg.get("text", "Разрешить действие?"))
+	confirm_label.text = _wrap_question(str(msg.get("text", "Разрешить действие?")))
 	# Аватар оставляем на виду (автоскрытие и «мышь насквозь» выключаем): вопрос
 	# должен быть виден и кликабелен в любом состоянии окна.
 	# Прежнюю «пришпиленность» запоминаем ТОЛЬКО у первого вопроса: иначе второй
@@ -2896,10 +2911,9 @@ func _confirm_show(msg: Dictionary) -> void:
 	# Показываем всплывающее окно. Окно чата НЕ открываем: вопрос задаётся
 	# здесь, а чат можно открыть и потом — он в этом не участвует.
 	_confirm_wake_main()
-	# Отдельное окно вопроса оставлено как запасной путь, но основным стал показ
-	# поверх аватара: живая проверка 03.12.2026 показала «окно в фокусе=false» —
-	# отдельное окно не выходило вперёд, владелец слышал только звук.
-	_confirm_popup_center()
+	# Показываем ПОВЕРХ АВАТАРА: аватар всегда «поверх всех», и его видно.
+	# Отдельное окно Windows в живой сессии вперёд не выходило (владелец слышал
+	# только звук), поэтому его больше не используем.
 	_confirm_show_over_avatar()
 	# Клавиатуру отдаём безопасной кнопке «Отмена»: случайный Enter ничего не
 	# разрешит, а «взведение» первых CONFIRM_ARM_S секунд гасит клик, летевший
@@ -2907,9 +2921,8 @@ func _confirm_show(msg: Dictionary) -> void:
 	if confirm_no_btn != null:
 		confirm_no_btn.grab_focus()
 	confirm_fallback_left = 36
-	_confirm_note("вопрос показан: окно видимо=%s режим главного=%d поз=%s размер=%s" % [
-		confirm_win.visible, DisplayServer.window_get_mode(),
-		confirm_win.position, confirm_win.size])
+	_confirm_note("вопрос показан: панель видна=%s режим главного=%d" % [
+		confirm_panel.visible, DisplayServer.window_get_mode()])
 	confirm_deadline = Time.get_ticks_msec() / 1000.0 + CONFIRM_UI_TIMEOUT
 
 
@@ -2942,18 +2955,18 @@ func _confirm_hide() -> void:
 	pinned = confirm_saved_pinned
 	confirm_saved_pinned = false
 	passthrough_dirty = true
-	if confirm_win != null:
-		confirm_win.hide()
+	if confirm_panel != null:
+		confirm_panel.visible = false
 	_update_hint()
 
 
 func _confirm_tick() -> void:
 	# «Взведение» кнопок: считаем вниз, пока вопрос на экране.
-	if confirm_arm_left > 0.0 and confirm_win != null and confirm_win.visible:
+	if confirm_arm_left > 0.0 and confirm_panel != null and confirm_panel.visible:
 		confirm_arm_left = maxf(confirm_arm_left - get_process_delta_time(), 0.0)
 	# Ядро снимет ожидание по своему таймауту; панель убираем сами, чтобы она
 	# не висела с уже недействительным вопросом.
-	if confirm_win != null and confirm_win.visible:
+	if confirm_panel != null and confirm_panel.visible:
 		# Пока вопрос не отвечен, он обязан оставаться на экране: если окно
 		# свернули (Win+D, панель задач, автозапуск) — поднимаем обратно.
 		_confirm_wake_main()
@@ -2962,7 +2975,7 @@ func _confirm_tick() -> void:
 	if confirm_recenter_left > 0 and confirm_win != null and confirm_win.visible:
 		confirm_recenter_left -= 1
 		_confirm_recenter()
-	if confirm_win != null and confirm_win.visible and confirm_deadline > 0.0:
+	if confirm_panel != null and confirm_panel.visible and confirm_deadline > 0.0:
 		if Time.get_ticks_msec() / 1000.0 > confirm_deadline:
 			_confirm_hide()
 			_chat_append("[color=#%s][i]Ответа не было — отменила[/i][/color]" % _chat_hex("muted"))

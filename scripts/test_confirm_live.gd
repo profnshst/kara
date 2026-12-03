@@ -57,13 +57,26 @@ func _process(_delta: float) -> bool:
 		print("ПОСЛЕ вопроса: режим главного=%d | панель вопроса видна=%s" % [
 			DisplayServer.window_get_mode(), scene.confirm_panel.visible])
 	if frames == 30:
-		print("ID окон: главное=%d, вопрос=%d (разные — значит окно настоящее)" % [
-			scene.get_window().get_window_id(), scene.confirm_win.get_window_id()])
+		print("ОКНО: главное id=%d | панель внутри холста: %s" % [
+			scene.get_window().get_window_id(), scene.confirm_panel.get_parent().get_class()])
 	if frames == 60:
+		# Числа вместо глаз: видно ли текст целиком и не вылезают ли кнопки.
+		var panel: Control = scene.confirm_panel
+		var label: Label = scene.confirm_label
+		print("ПАНЕЛЬ: поз=%s размер=%s видно=%s родитель=%s" % [
+			panel.position, panel.size, panel.visible, panel.get_parent().get_class()])
+		print("ТЕКСТ: размер=%s нужно_по_тексту=%s" % [
+			label.size, label.get_combined_minimum_size()])
+		print("КНОПКИ: «%s» %s | «%s» %s" % [
+			scene.confirm_ok_btn.text, scene.confirm_ok_btn.get_rect(),
+			scene.confirm_no_btn.text, scene.confirm_no_btn.get_rect()])
+		print("ОКНО аватара: размер=%s | панель внутри окна=%s" % [
+			scene.size, panel.get_global_rect()])
+	if frames == 90:
 		print("ГЛАВНОЕ ОКНО после вопроса: режим=%d видимо=%s | вопрос видно=%s" % [
 			DisplayServer.window_get_mode(), scene.win_visible, scene.confirm_win.visible])
 		print("ПОЗИЦИЯ вопроса: %s | режим вопроса=%d" % [
-			scene.confirm_win.position, scene.confirm_win.get_mode() if scene.confirm_win.has_method("get_mode") else -1])
+			scene.confirm_panel.position, scene.confirm_panel.size])
 	if frames >= 330:
 		print("ЖИВАЯ ПРОВЕРКА ЗАВЕРШЕНА")
 		quit(0)

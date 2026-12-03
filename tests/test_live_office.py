@@ -217,7 +217,66 @@ class RegistrationTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(missing, [], "инструменты никто не регистрирует: %s" % missing)
 
 
+class PwshellCompatibilityTests(KaraTestCase, unittest.TestCase):
+    """Живой случай 03.12.2026: Word открыт, а Кара отвечала «Word не запущен».
+
+    Причина: в PowerShell 7 метода [Runtime.InteropServices.Marshal]::
+    GetActiveObject НЕТ ВООБЩЕ (убрали в .NET Core), а прежний код любую ошибку
+    выдавал за «не запущено». Здесь проверяем и откат, и то, что настоящая
+    причина теперь видна.
+    """
+
+    def test_scripts_use_the_safe_getter(self):
+        text = (ROOT / "core" / "live_office.py").read_text(encoding="utf-8")
+        self.assertIn("function Get-KaraApp", text, "нет надёжного получения объекта")
+        self.assertIn("New-Object -ComObject", text, "нет отката для PowerShell 7")
+        # Прямой GetActiveObject без отката в скрипты не попадает.
+        self.assertNotIn(
+            "$word=[Runtime.InteropServices.Marshal]::GetActiveObject", text,
+            "остался вызов, падающий в PowerShell 7",
+        )
+
+    def test_com_failure_shows_the_real_reason(self):
+        original_run, original_running = live_mod._run, live_mod.running
+        live_mod._run = lambda script, target="", payload="", timeout=0: (
+            "FAIL|Сбой вызова метода: Marshal не содержит метод GetActiveObject"
+        )
+        # Проверку процессов тоже подменяем: иначе для Excel (он у владельца не
+        # запущен) до COM дело не дойдёт и проверять будет нечего.
+        live_mod.running = lambda app: True
+        try:
+            for info in (live.word_info, live.excel_info):
+                with self.assertRaises(live.LiveError) as caught:
+                    info()
+                self.assertIn("GetActiveObject", str(caught.exception), "причина потерялась")
+        finally:
+            live_mod._run = original_run
+            live_mod.running = original_running
+
+    def test_tasklist_failure_does_not_claim_not_running(self):
+        """Проверка не удалась — «не запущен» утверждать нельзя, решает COM."""
+        original = live_mod.subprocess.run
+
+        def broken(*args, **kwargs):
+            raise FileNotFoundError("tasklist не найден")
+
+        live_mod.subprocess.run = broken
+        try:
+            self.assertTrue(
+                live.running("word"),
+                "при сбое проверки инструмент обязан попробовать COM, а не отказывать",
+            )
+        finally:
+            live_mod.subprocess.run = original
+
+    def test_tasklist_uses_absolute_path(self):
+        text = (ROOT / "core" / "live_office.py").read_text(encoding="utf-8")
+        self.assertIn("System32", text, "tasklist ищется по PATH — у приложения он свой")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

@@ -83,6 +83,13 @@ def title(app: str) -> str:
     return APP_TITLES.get(app_key(app), "приложение")
 
 
+def _tasklist_exe() -> str:
+    """tasklist по АБСОЛЮТНОМУ пути: у приложения свой PATH, и его может не быть."""
+    root = os.environ.get("SystemRoot") or "C:\\Windows"
+    candidate = os.path.join(root, "System32", "tasklist.exe")
+    return candidate if os.path.isfile(candidate) else "tasklist"
+
+
 def running(app: str) -> bool:
     """Запущено ли приложение. Проверяем по процессу: COM не трогаем зря."""
     name = PROCESS_NAMES.get(app_key(app))
@@ -90,12 +97,15 @@ def running(app: str) -> bool:
         return False
     try:
         out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq %s" % name, "/NH"],
+            [_tasklist_exe(), "/FI", "IMAGENAME eq %s" % name, "/NH"],
             capture_output=True, text=True, timeout=DEFAULT_TIMEOUT,
         ).stdout or ""
     except Exception as e:  # noqa: BLE001 — проверка не важнее ответа
-        _log.debug("tasklist не ответил: %s", e.__class__.__name__)
-        return False
+        # Проверка НЕ удалась технически — нельзя утверждать «не запущен»: пусть
+        # решает COM, а инструмент скажет настоящую причину. Живой случай
+        # 03.12.2026: Кара отвечала «Word не запущен», хотя дело было в другом.
+        _log.info("tasklist не ответил (%s) — пусть решает COM", e.__class__.__name__)
+        return True
     return name.lower() in out.lower()
 
 
@@ -195,10 +205,35 @@ def _read_temp(out: str) -> str:
 
 # --- Word -------------------------------------------------------------------
 
+#: Надёжное получение объекта ЗАПУЩЕННОГО приложения.
+#:
+#: Почему не просто GetActiveObject: в PowerShell 7 метода
+#: [Runtime.InteropServices.Marshal]::GetActiveObject НЕТ ВООБЩЕ (его убрали в
+#: .NET Core) — вызов падает с «Marshal не содержит метод GetActiveObject», а мой
+#: прежний код любую ошибку выдавал за «приложение не запущено». Живой случай
+#: 03.12.2026: Word открыт, а Кара отвечала «Word не запущен».
+#:
+#: Поэтому: сначала GetActiveObject (Windows PowerShell 5.1), при его отсутствии —
+#: New-Object -ComObject. Второй безопасен именно потому, что вызывается ТОЛЬКО
+#: когда процесс приложения уже найден: COM отдаст работающий экземпляр, а не
+#: создаст новый пустой.
+_GET_APP = (
+    "function Get-KaraApp([string]$id) {"
+    "  try { return [Runtime.InteropServices.Marshal]::GetActiveObject($id) }"
+    "  catch {"
+    "    $m=$_.Exception.Message;"
+    "    if ($m -like '*GetActiveObject*') { return (New-Object -ComObject $id) }"
+    "    throw"
+    "  }"
+    "};"
+)
+
+
 _WORD_INFO = (
-    "$ErrorActionPreference='Stop';"
-    "try {$word=[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')}"
-    " catch {'NORUNNING|'; exit 0};"
+    _GET_APP
+    + "$ErrorActionPreference='Stop';"
+    "try {$word=Get-KaraApp 'Word.Application'}"
+    " catch {'FAIL|' + ($_.Exception.Message -replace \"`r|`n\",' '); exit 0};"
     "foreach ($doc in $word.Documents) {'DOC|' + $doc.Name + '|' + $doc.FullName};"
     "try {$act=$word.ActiveDocument; 'ACTIVE|' + $act.Name + '|' + $act.FullName} catch {};"
     "try {"
@@ -211,7 +246,7 @@ _WORD_INFO = (
 
 _WORD_READ = (
     "$ErrorActionPreference='Stop';"
-    "$word=[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application');"
+    "$word=Get-KaraApp 'Word.Application';"
     "$doc=$word.ActiveDocument;"
     "if ($env:KARA_LIVE_TARGET -ne '') {"
     "  $p=$doc.Paragraphs.Item([int]$env:KARA_LIVE_TARGET); $t=$p.Range.Text"
@@ -237,7 +272,7 @@ def _word_write_script(kind: str) -> str:
     return (
         "$ErrorActionPreference='Stop';"
         "$text=[IO.File]::ReadAllText($env:KARA_LIVE_TEXT,[Text.Encoding]::UTF8);"
-        "$word=[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application');"
+        "$word=Get-KaraApp 'Word.Application';"
         "$doc=$word.ActiveDocument;"
         "$before=$doc.Content.Text.Length;"
         + place + ";"
@@ -252,8 +287,11 @@ def word_info() -> dict:
     if not running("word"):
         return {"running": False}
     data = _lines(_run(_WORD_INFO))
-    if data.get("NORUNNING"):
-        return {"running": False}
+    failure = _first(data, "FAIL", 0)
+    if failure:
+        # Настоящую причину показываем, а не прячем за «не запущен»: именно
+        # так потерялся случай 03.12.2026 (в PowerShell 7 нет GetActiveObject).
+        raise LiveError("Word не отдал документ: %s" % failure)
     documents = [{"name": row[0], "path": row[1] if len(row) > 1 else ""}
                  for row in (data.get("DOC") or []) if row]
     return {
@@ -269,9 +307,10 @@ def word_info() -> dict:
 # --- Excel ------------------------------------------------------------------
 
 _EXCEL_INFO = (
-    "$ErrorActionPreference='Stop';"
-    "try {$excel=[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')}"
-    " catch {'NORUNNING|'; exit 0};"
+    _GET_APP
+    + "$ErrorActionPreference='Stop';"
+    "try {$excel=Get-KaraApp 'Excel.Application'}"
+    " catch {'FAIL|' + ($_.Exception.Message -replace \"`r|`n\",' '); exit 0};"
     "foreach ($book in $excel.Workbooks) {'BOOK|' + $book.Name + '|' + $book.FullName};"
     "try {$act=$excel.ActiveWorkbook; 'ACTIVE|' + $act.Name + '|' + $act.FullName} catch {};"
     "try {'SHEET|' + $excel.ActiveSheet.Name} catch {};"
@@ -280,7 +319,7 @@ _EXCEL_INFO = (
 
 _EXCEL_READ = (
     "$ErrorActionPreference='Stop';"
-    "$excel=[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application');"
+    "$excel=Get-KaraApp 'Excel.Application';"
     "$range=$excel.ActiveSheet.Range($env:KARA_LIVE_TARGET);"
     "$text='';"
     "foreach ($cell in $range.Cells) {"
@@ -297,7 +336,7 @@ def _excel_write_script(as_formula: bool) -> str:
         return (
             "$ErrorActionPreference='Stop';"
             "$text=[IO.File]::ReadAllText($env:KARA_LIVE_TEXT,[Text.Encoding]::UTF8);"
-            "$excel=[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application');"
+            "$excel=Get-KaraApp 'Excel.Application';"
             "$range=$excel.ActiveSheet.Range($env:KARA_LIVE_TARGET);"
             "$range.Value2=$text;"
             "try {'WROTE|' + $env:KARA_LIVE_TARGET + '|' + $range.Text}"
@@ -312,7 +351,7 @@ def _excel_write_script(as_formula: bool) -> str:
     return (
         "$ErrorActionPreference='Stop';"
         "$text=[IO.File]::ReadAllText($env:KARA_LIVE_TEXT,[Text.Encoding]::UTF8);"
-        "$excel=[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application');"
+        "$excel=Get-KaraApp 'Excel.Application';"
         "$range=$excel.ActiveSheet.Range($env:KARA_LIVE_TARGET);"
         "$mode='formula';"
         "try { $range.Formula=$text } catch {"
@@ -329,8 +368,11 @@ def excel_info() -> dict:
     if not running("excel"):
         return {"running": False}
     data = _lines(_run(_EXCEL_INFO))
-    if data.get("NORUNNING"):
-        return {"running": False}
+    failure = _first(data, "FAIL", 0)
+    if failure:
+        # Настоящую причину показываем, а не прячем за «не запущен»: именно
+        # так потерялся случай 03.12.2026 (в PowerShell 7 нет GetActiveObject).
+        raise LiveError("Excel не отдал документ: %s" % failure)
     books = [{"name": row[0], "path": row[1] if len(row) > 1 else ""}
              for row in (data.get("BOOK") or []) if row]
     return {

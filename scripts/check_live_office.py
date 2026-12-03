@@ -98,6 +98,14 @@ def check_excel(workdir: pathlib.Path) -> bool:
 
 
 def main() -> int:
+    # НИКОГДА не запускаем проверку поверх открытых у владельца приложений: она
+    # поднимает свой экземпляр и в уборке ЗАКРЫВАЕТ документы — а если Word уже
+    # открыт, COM отдаст именно его, и уборка закрыла бы несохранённую работу.
+    for app, title in (("word", "Word"), ("excel", "Excel")):
+        if live.running(app):
+            print("  %s уже запущен у владельца — проверку не запускаю, "
+                  "чтобы не закрыть его документы. Закрой %s и повтори." % (title, title))
+            return 2
     workdir = pathlib.Path(tempfile.mkdtemp(prefix="kara_live_files_"))
     print("Стенд: %s" % workdir)
     results = {}

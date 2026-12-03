@@ -94,3 +94,18 @@ if ($left.Count -gt 0) {
 } else {
   Write-Output 'Kara остановлена'
 }
+
+# 4. Служба локального голоса — ОТДЕЛЬНЫЙ процесс со своим кодом.
+# Обновление копирует новые server.py/normalize.py в компонент, но работающая
+# служба держит старый код в памяти: правки вступают в силу только после
+# перезапуска (так 03.12.2026 исправление числительных не доехало до владельца).
+# Гасим её здесь; следующий запуск Кары поднимет службу с новым кодом.
+$voiceStop = Join-Path $env:LOCALAPPDATA 'Kara\voice-local\stop.ps1'
+if (Test-Path -LiteralPath $voiceStop) {
+  try {
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $voiceStop *> $null
+    Write-Output 'Служба локального голоса остановлена (код обновится при следующем запуске)'
+  } catch {
+    Write-Warning "Службу локального голоса остановить не удалось: $($_.Exception.Message)"
+  }
+}

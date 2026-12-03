@@ -6,6 +6,7 @@ received», и Кара молчала — распознавание и отв�
 """
 
 import asyncio
+import base64
 import sys
 import threading
 import time
@@ -1706,13 +1707,38 @@ class EmotionTimbreTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(tts_mod.emotion_timbre("Ура, наконец-то выходные! 😄"), "energetic")
         self.assertEqual(tts_mod.emotion_timbre("Мне очень жаль, это грустно 😔"), "calm")
         self.assertEqual(tts_mod.emotion_timbre("Я подумаю..."), "calm")
-        self.assertEqual(tts_mod.emotion_timbre("Ты хочешь, чтобы я напомнила?"), "question")
+
+    def test_question_alone_does_not_switch_timbre(self):
+        """Вопрос в конце тембр не меняет: Кара спрашивает постоянно.
+
+        Разбор 03.12.2026: эталоны разной длины меняют темп речи (3,9 с против
+        4,4 с), и переключение на каждый вопрос звучало как «тараторит».
+        """
+        self.assertEqual(tts_mod.emotion_timbre("Ты хочешь, чтобы я напомнила?"), "")
 
     def test_neutral_phrase_keeps_owner_choice(self):
         for text in ("Сегодня вторник.", "Готово.", "Я проверила обновления системы."):
             self.assertEqual(tts_mod.emotion_timbre(text), "", "нейтральная: %r" % text)
 
-    def test_switch_happens_once_and_returns_to_owner_choice(self):
+    def test_timbre_is_chosen_once_per_answer(self):
+        """Решение принимает ПЕРВОЕ предложение, дальше голос не меняется."""
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        engine._local_timbre = "moderate"
+        engine._applied_timbre = "moderate"
+        engine.begin_utterance()
+        calls = []
+
+        class FakeClient:
+            def reference(self, name):
+                calls.append(name)
+                return True
+
+        client = FakeClient()
+        engine._apply_emotion_timbre(client, "Сегодня я проверила обновления.")
+        engine._apply_emotion_timbre(client, "Ура! Всё получилось! 😄")
+        self.assertEqual(calls, [], "голос не должен меняться посреди ответа")
+
+    def test_begin_utterance_allows_a_new_choice(self):
         engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
         engine._local_timbre = "moderate"
         engine._applied_timbre = "moderate"
@@ -1724,10 +1750,11 @@ class EmotionTimbreTests(_kara_testbase.KaraTestCase, unittest.TestCase):
                 return True
 
         client = FakeClient()
+        engine.begin_utterance()
         engine._apply_emotion_timbre(client, "Ура! 😄")
-        engine._apply_emotion_timbre(client, "Ура! 😄")  # повтор — без запроса
-        engine._apply_emotion_timbre(client, "Сегодня вторник.")
-        self.assertEqual(calls, ["energetic", "moderate"])
+        engine.begin_utterance()
+        engine._apply_emotion_timbre(client, "Мне грустно... 😔")
+        self.assertEqual(calls, ["energetic", "calm"], "новый ответ — новый выбор")
 
     def test_dead_service_does_not_break_speech(self):
         engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
@@ -1738,6 +1765,54 @@ class EmotionTimbreTests(_kara_testbase.KaraTestCase, unittest.TestCase):
                 raise RuntimeError("служба недоступна")
 
         engine._apply_emotion_timbre(BadClient(), "Ура! 😄")  # не должно бросать
+
+
+class SpokenTextTests(_kara_testbase.KaraTestCase, unittest.TestCase):
+    """Метки липсинка берём из текста, который РЕАЛЬНО прозвучал.
+
+    Живая жалоба 03.12.2026: «липсинк иногда сбивается на локальном голосе, на
+    числительных особенно заметно». Причина: служба разворачивает «1 250» в
+    «тысяча двести пятьдесят», а метки строились по исходному тексту с цифрами —
+    одно слово вместо четырёх.
+    """
+
+    def _client(self):
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        client = engine._local_client()
+        return engine, client
+
+    def test_spoken_text_is_taken_from_the_header(self):
+        engine, client = self._client()
+        spoken = "Заказ на тысяча двести пятьдесят рублей"
+        encoded = base64.b64encode(spoken.encode("utf-8")).decode("ascii")
+        pcm = numpy.zeros(2400, dtype="<f4").tobytes()
+
+        def fake_request(path, payload, timeout=None):
+            return 200, {"X-Audio-Rate": "24000", "X-Spoken-B64": encoded}, pcm
+
+        client._request = fake_request
+        result = client.say_pcm("Заказ на 1 250 рублей")
+        self.assertIsNotNone(result)
+        self.assertEqual(client.last_spoken_text, spoken)
+
+    def test_broken_header_does_not_break_synthesis(self):
+        engine, client = self._client()
+        pcm = numpy.zeros(2400, dtype="<f4").tobytes()
+
+        def fake_request(path, payload, timeout=None):
+            return 200, {"X-Audio-Rate": "24000", "X-Spoken-B64": "!!!не base64!!!"}, pcm
+
+        client._request = fake_request
+        self.assertIsNotNone(client.say_pcm("текст"))
+        self.assertEqual(client.last_spoken_text, "")
+
+    def test_marks_use_spoken_text(self):
+        """В метках должны быть слова из прозвучавшего текста, а не цифры."""
+        engine = tts_mod.Tts("ru-RU-SvetlanaNeural")
+        marks = tts_mod.approximate_word_marks("тысяча двести пятьдесят рублей", 4.0)
+        self.assertEqual(len(marks), 4, "числительное должно дать четыре метки")
+        with_digits = tts_mod.approximate_word_marks("1 250 рублей", 4.0)
+        self.assertLess(len(with_digits), len(marks), "по цифрам меток меньше")
 
 
 if __name__ == "__main__":

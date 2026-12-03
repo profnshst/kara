@@ -40,6 +40,7 @@ KARA_LOCAL_VOICE_IDLE и на ходу — через POST /idle).
 Запуск: python server.py [--selftest]
 """
 import argparse
+import base64
 import gc
 import hmac
 import io
@@ -87,6 +88,16 @@ IDLE_MIN = 30.0
 IDLE_MAX = 3600.0
 #: Границы темпа речи для POST /speed. Меньше 0.5 — речь «жуёт» и синтез очень
 #: долгий, больше 1.5 — F5 захлёбывается и глотает окончания.
+#: Сколько знаков в секунду читает клон при обычном темпе (замер 03.12.2026:
+#: 146 знаков ≈ 14–15 с). Нужно, чтобы поймать «тараторящую» выборку модели.
+CHARS_PER_SECOND = 10.0
+#: Короче этого текста темп не проверяем: на коротких фразах доля случайности выше.
+PACING_MIN_SECONDS = 4.0
+#: Если звук короче ожидаемого во столько раз — синтез повторяем.
+PACING_MIN_RATIO = 0.8
+#: Сколько раз повторяем (больше — только дольше ждать).
+PACING_RETRIES = 1
+
 SPEED_MIN = 0.5
 SPEED_MAX = 1.5
 #: Как часто проверяем простой.
@@ -349,6 +360,7 @@ class XttsEngine:
             "model": MODEL_ID,
             "nfe": self.nfe,
             "reference_seconds": self.reference_seconds,
+            "spoken": getattr(self, "last_spoken_text", "") or "",
             "voice": self.voice_name,
             "device": self._device,
             "loaded": self.loaded,
@@ -429,6 +441,8 @@ class F5Engine:
             self.reference_text = str(config["reference_text"])
             self.reference_name = "default"
         self.nfe = int(config.get("nfe", 16))
+        #: Текст, который прозвучал (после нормализации и ударений) — для липсинка.
+        self.last_spoken_text = ""
         #: Темп речи. F5 при speed=1.0 «спешит» и глотает окончания коротких фраз
         #: (замер: «На двери висит замок.» — 1,15 с против 2,52 с у облака, конец
         #: фразы пропадал). 0,8 возвращает целые фразы и остаётся быстрым.
@@ -685,8 +699,32 @@ class F5Engine:
             )
             self.last_synth_seconds = round(time.perf_counter() - started, 2)
             audio = numpy.asarray(wav, dtype="float32")
+            #: Темп F5 выбирает случайно: один и тот же текст то звучит ровно, то
+            #: «тараторит» (замер 03.12.2026: 13,4–17,2 с на одном и том же
+            #: тексте, ±12 %). Если выборка вышла заметно быстрее обычного —
+            #: пробуем ещё раз: у модели другое зерно, и темп обычно нормальный.
+            expected = len(text) / float(CHARS_PER_SECOND)
+            tries = 0
+            while (
+                expected > PACING_MIN_SECONDS
+                and len(audio) / float(rate) < expected * PACING_MIN_RATIO
+                and tries < PACING_RETRIES
+            ):
+                tries += 1
+                log("F5: темп вышел быстрым (%.2f с вместо ~%.2f) — синтез заново (%d)"
+                    % (len(audio) / float(rate), expected, tries))
+                wav, rate, _spec = self._f5.infer(
+                    ref_file=str(self.reference_audio), ref_text=self.reference_text,
+                    gen_text=text, show_info=lambda *a, **k: None, nfe_step=self.nfe,
+                    speed=self.speed,
+                )
+                audio = numpy.asarray(wav, dtype="float32")
             self.last_audio_seconds = round(len(audio) / float(rate), 2)
             self.last_text_chars = len(text)
+            #: Текст, который РЕАЛЬНО прозвучал (после нормализации и ударений).
+            #: Каре он нужен для липсинка: по исходному тексту с цифрами метки
+            #: расходятся — «1 250» проговаривается четырьмя словами, а метка одна.
+            self.last_spoken_text = text
             return audio, int(rate)
 
     def state(self) -> dict:
@@ -745,6 +783,17 @@ class VoiceService:
         self.idle_seconds = IDLE_SECONDS
         self.last_used = 0.0
         self.apply_idle_from_config(config)
+
+    @property
+    def last_spoken_text(self) -> str:
+        """Текст, который РЕАЛЬНО прозвучал (развёрнутые цифры, ударения).
+
+        Знает его движок — служба лишь делегирует синтез. Без этого свойства
+        заголовок X-Spoken-B64 уходил пустым: атрибут ставился движку, а
+        читался у службы (разбор 03.12.2026).
+        """
+        engine = self._engines.get(self.current)
+        return str(getattr(engine, "last_spoken_text", "") or "")
 
     def apply_idle_from_config(self, config: dict) -> None:
         """Берёт idle_seconds из конфига, если он там есть и корректен."""
@@ -1160,6 +1209,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Audio-Format", "f32le" if fmt == "pcm" else "pcm_s16le")
             self.send_header("X-Audio-Seconds", "%.2f" % (len(audio) / float(rate)))
             self.send_header("X-Synth-Seconds", "%.2f" % (SERVICE.last_synth_seconds or 0))
+            #: Текст, который РЕАЛЬНО прозвучал (цифры развёрнуты словами и т.д.).
+            #: Кириллица в заголовок не влезает, поэтому base64. Каре он нужен для
+            #: липсинка: по исходному тексту с числительными метки расходятся.
+            spoken = getattr(SERVICE, "last_spoken_text", "") or ""
+            if spoken:
+                self.send_header(
+                    "X-Spoken-B64",
+                    base64.b64encode(spoken.encode("utf-8")).decode("ascii"),
+                )
             if not left_whole:
                 # Клиент обязан узнать, что услышал только начало текста.
                 self.send_header("X-Truncated", "1")

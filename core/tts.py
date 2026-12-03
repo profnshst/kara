@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import http.client
 import inspect
@@ -399,16 +400,18 @@ EMOTION_QUESTION_RE = re.compile(r"\?\s*$")
 
 
 def emotion_timbre(text: str) -> str:
-    """Какой тембр просит сама фраза: эмодзи, многоточие или вопрос в конце.
+    """Какой тембр просит сама фраза: радость или грусть в эмодзи, многоточие.
 
     Пусто — «как выбрал владелец»: нейтральные фразы не трогаем вовсе.
+
+    Правило «вопрос в конце» убрано 03.12.2026: Кара задаёт вопросы постоянно, и
+    эталон менялся по нескольку раз за ответ. А эталоны разной длины меняют ТЕМП
+    речи (3,9 с против 4,4 с) — владелец слышал это как «тараторит».
     """
     value = str(text or "")
     for pattern, name in EMOTION_TIMBRES:
         if pattern.search(value):
             return name
-    if EMOTION_QUESTION_RE.search(value.strip()):
-        return "question"
     return ""
 
 
@@ -491,6 +494,8 @@ class LocalVoice:
         env_port = str(os.environ.get("KARA_LOCAL_VOICE_PORT") or "").strip()
         self.port = int(port or env_port or LOCAL_VOICE_PORT)
         self._token = None
+        #: Текст, который прозвучал в последнем синтезе (для меток липсинка).
+        self.last_spoken_text = ""
         #: Ответы службы «в полёте»: их закрывает abort() (таймаут фрагмента).
         self._responses = set()
         self._abort_lock = threading.Lock()
@@ -634,6 +639,15 @@ class LocalVoice:
             rate = int(headers.get("X-Audio-Rate") or LOCAL_VOICE_RATE)
         except (TypeError, ValueError):
             rate = LOCAL_VOICE_RATE
+        #: Текст, который РЕАЛЬНО прозвучал (служба развернула цифры словами).
+        #: Нужен для меток липсинка: по исходному тексту они расходятся.
+        self.last_spoken_text = ""
+        encoded = str(headers.get("X-Spoken-B64") or "").strip()
+        if encoded:
+            try:
+                self.last_spoken_text = base64.b64decode(encoded).decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001 — метки не важнее звука
+                self.last_spoken_text = ""
         return numpy.ascontiguousarray(raw, dtype="float32"), rate
 
     def engine(self, name: str, timeout=LOCAL_VOICE_PROBE_TIMEOUT) -> bool:
@@ -825,6 +839,8 @@ class Tts:
         #: владельца (просьба 01.12.2026: «здорово, если клон реагирует на эмодзи»).
         self._local_timbre = ""
         self._applied_timbre = ""
+        #: Тембр, выбранный для ТЕКУЩЕГО ответа (None — ещё не решали).
+        self._turn_timbre = None
         #: Когда последний раз спрашивали /health «загружена ли модель».
         self._local_checked_at = 0.0
         #: Идёт ли фоновый прогрев прямо сейчас (второй не запускаем).
@@ -1021,14 +1037,27 @@ class Tts:
             self._applied_timbre = self._local_timbre
         return sent
 
-    def _apply_emotion_timbre(self, client, text: str) -> None:
-        """Подбирает эталон под эмоцию фразы — по эмодзи и знакам в тексте.
+    def begin_utterance(self) -> None:
+        """Новый ответ: тембр выбираем заново (см. _apply_emotion_timbre).
 
-        Компонент меняет тембр на ходу (модель не перезагружается), поэтому это
-        дёшево: радостная фраза звучит живее, грустная — мягче, вопрос — с
-        подъёмом в конце. Нейтральную фразу возвращаем к выбору владельца.
+        Зовётся из speak()/speak_pieces() перед озвучкой ответа. Без этого
+        решение осталось бы от прошлого ответа.
         """
+        self._turn_timbre = None
+
+    def _apply_emotion_timbre(self, client, text: str) -> None:
+        """Подбирает эталон под эмоцию — ОДИН РАЗ на ответ.
+
+        Компонент меняет тембр на ходу (модель не перезагружается), но эталоны
+        разной длины меняют и ТЕМП речи: 3,9 с против 4,4 с. Пока решение
+        принималось на каждое предложение, голос метался по нескольку раз за
+        ответ, и на длинных ответах это звучало как «тараторит» (живая жалоба
+        03.12.2026). Теперь решает ПЕРВОЕ предложение ответа, дальше — стабильно.
+        """
+        if self._turn_timbre is not None:
+            return
         wanted = emotion_timbre(text) or str(self._local_timbre or "")
+        self._turn_timbre = wanted
         if not wanted or wanted == self._applied_timbre:
             return
         try:
@@ -1766,9 +1795,15 @@ class Tts:
                 # приблизительные (см. approximate_word_marks) — иначе губы двигались
                 # бы случайной «болтовнёй». Смещения копим от НАЧАЛА ОТВЕТА: окно
                 # дописывает порции через append и точку отсчёта не сбрасывает.
+                #
+                # Берём текст, который РЕАЛЬНО прозвучал (служба возвращает его в
+                # заголовке): она разворачивает «1 250» в «тысяча двести пятьдесят»,
+                # и по исходному тексту метки расходились — на числительных это
+                # особенно заметно (живая жалоба 03.12.2026: «липсинк сбивается»).
                 seconds = len(pcm) / float(rate or LOCAL_VOICE_RATE)
+                mark_text = getattr(client, "last_spoken_text", "") or fragment
                 self.last_stream_words.extend(
-                    approximate_word_marks(fragment, seconds, self._local_word_offset)
+                    approximate_word_marks(mark_text, seconds, self._local_word_offset)
                 )
                 self._local_word_offset += seconds
                 yield pcm, rate

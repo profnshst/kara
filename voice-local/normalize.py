@@ -64,8 +64,11 @@ def _under_thousand(number: int, feminine: bool) -> list:
     return words
 
 
-def num_to_words(value) -> str:
-    """Целое число в слова: 0 → «ноль», 1000 → «одна тысяча», 2500 → «две тысячи пятьсот»."""
+def num_to_words(value, feminine: bool = False) -> str:
+    """Целое число в слова: 0 → «ноль», 1000 → «одна тысяча», 2500 → «две тысячи пятьсот».
+
+    ``feminine`` нужен для дробной части: «две десятых», а не «два десятых».
+    """
     number = int(value)
     if number == 0:
         return "ноль"
@@ -80,7 +83,7 @@ def num_to_words(value) -> str:
             words.extend(_under_thousand(count, feminine=(scale == 10 ** 3)))
             words.append(plural_form(count, forms))
     if number:
-        words.extend(_under_thousand(number, feminine=False))
+        words.extend(_under_thousand(number, feminine=feminine))
     return sign + " ".join(words)
 
 
@@ -95,14 +98,24 @@ def _number_phrase(raw: str) -> str:
     text = text.replace(" ", "").replace("\u00a0", "")
     if "," in text or "." in text:
         whole, _, frac = re.split(r"[,.]", text, maxsplit=1)[0], None, re.split(r"[,.]", text, maxsplit=1)[1]
-        whole_words = num_to_words(int(whole or 0))
+        #: Целая часть при «целая/целых» — женского рода: «одна целая».
+        whole_words = num_to_words(int(whole or 0), feminine=True)
         frac = re.sub(r"\D", "", frac)
         if frac:
-            scale = {1: ("десятая", "десятых"), 2: ("сотая", "сотых"),
-                     3: ("тысячная", "тысячных")}.get(len(frac))
-            tail = num_to_words(int(frac))
+            #: Три формы, а не две: plural_form ждёт «одна / две / пять».
+            #: С двумя формами любое дробное число («12,7 %», «325,40 ₽») валило
+            #: нормализацию IndexError, и текст уходил в синтез с цифрами —
+            #: владелец слышал «тараторенье» и сбитый липсинк (разбор 03.12.2026).
+            scale = {1: ("десятая", "десятых", "десятых"),
+                     2: ("сотая", "сотых", "сотых"),
+                     3: ("тысячная", "тысячных", "тысячных")}.get(len(frac))
+            #: Дробная часть — женского рода: «две десятых», а не «два десятых».
+            tail = num_to_words(int(frac), feminine=True)
             if scale:
-                form = "целая" if int(frac) % 10 == 1 and int(frac) != 11 else "целых"
+                #: Согласуем с ЦЕЛОЙ частью: «одна целая пять десятых»,
+                #: «двенадцать целых семь десятых», «ноль целых одна десятая».
+                form = ("целая" if int(whole or 0) % 10 == 1
+                        and int(whole or 0) % 100 != 11 else "целых")
                 return "%s%s %s %s %s" % (sign, whole_words, form, tail,
                                           plural_form(int(frac), scale))
             return "%s%s запятая %s" % (sign, whole_words, tail)
@@ -113,9 +126,9 @@ def _number_phrase(raw: str) -> str:
 # --- единицы и сокращения ----------------------------------------------------
 _UNITS = (
     # порядок важен: сначала составные, потом одиночные
-    (re.compile(r"км\s*/\s*ч", re.IGNORECASE), "километров в час", False),
-    (re.compile(r"м\s*/\s*с", re.IGNORECASE), "метров в секунду", False),
-    (re.compile(r"км\s*/\s*ч\b", re.IGNORECASE), "километров в час", False),
+    #: «км/ч» и «м/с» здесь НЕ перечисляем: их обрабатывают _KM и _MS, где число
+    #: превращается в слова и согласуется падеж («четыре метра в секунду», а не
+    #: «четыре метров в секунду»). Фиксированная строка это ломала.
 )
 
 _ABBREV = (
@@ -128,12 +141,19 @@ _ABBREV = (
 )
 
 #: «°C» с латинской C и «°С» с кириллической С — это РАЗНЫЕ символы, нужны оба.
-_DEGREE = re.compile(r"(?P<num>[+\-\u2212]?\d+(?:[.,]\d+)?)\s*°\s*(?P<unit>[CFСс])?")
-_PERCENT = re.compile(r"(?P<num>[+\-\u2212]?\d+(?:[.,]\d+)?)\s*%")
-_RUBLES = re.compile(r"(?P<num>[+\-\u2212]?\d+(?:[.,]\d+)?)\s*(?:₽|руб\.|руб\b)")
-_KM = re.compile(r"(?P<num>[+\-\u2212]?\d+(?:[.,]\d+)?)\s*км\b(?!\s*/)")
-_MS = re.compile(r"(?P<num>[+\-\u2212]?\d+(?:[.,]\d+)?)\s*м/с\b")
-_ANY_NUMBER = re.compile(r"[+\-\u2212]?\d+(?:[.,]\d+)?")
+#: Число целиком: «1 250» — одно число (пробел разделяет тысячи), «12,7» —
+#: дробное. Без этого «1 250 рублей» звучало как «один двести пятьдесят».
+_NUMBER = r"[+\-\u2212]?(?:\d{1,3}(?:[ \u00a0]\d{3})+|\d+)(?:[.,]\d+)?"
+#: Правила единиц подставляют образец ЧЕРЕЗ КОНКАТЕНАЦИЮ: знак «%» внутри
+#: шаблона сломал бы форматирование через «%».
+_DEGREE = re.compile(r"(?P<num>" + _NUMBER + r")\s*°\s*(?P<unit>[CFСс])?")
+_PERCENT = re.compile(r"(?P<num>" + _NUMBER + r")\s*%")
+_RUBLES = re.compile(r"(?P<num>" + _NUMBER + r")\s*(?:₽|руб\.|руб\b)")
+#: «км/ч» и «км» — РАЗНЫЕ единицы: «пять километров» и «пять километров в час».
+_KMH = re.compile(r"(?P<num>" + _NUMBER + r")\s*км\s*/\s*ч\b")
+_KM = re.compile(r"(?P<num>" + _NUMBER + r")\s*км\b")
+_MS = re.compile(r"(?P<num>" + _NUMBER + r")\s*м/с\b")
+_ANY_NUMBER = re.compile(_NUMBER)
 
 #: Порядковые числительные 1…31 в среднем роде — для дат: «двадцать второе ноября».
 #: Перед названием месяца число в русском всегда порядковое, а не количественное.
@@ -200,14 +220,20 @@ def normalize_text(text: str) -> str:
         return "%s %s" % (phrase, plural_form(_leading_number(match.group("num")),
                                               ("километр", "километра", "километров")))
 
+    def kilometres_hour(match):
+        phrase = _number_phrase(match.group("num"))
+        return "%s %s в час" % (phrase, plural_form(_leading_number(match.group("num")),
+                                                  ("километр", "километра", "километров")))
+
     def metres(match):
         phrase = _number_phrase(match.group("num"))
-        return "%s %s" % (phrase, plural_form(_leading_number(match.group("num")),
-                                              ("метр", "метра", "метров")))
+        return "%s %s в секунду" % (phrase, plural_form(_leading_number(match.group("num")),
+                                                      ("метр", "метра", "метров")))
 
     result = _DEGREE.sub(degree, result)
     result = _PERCENT.sub(percent, result)
     result = _RUBLES.sub(roubles, result)
+    result = _KMH.sub(kilometres_hour, result)
     result = _KM.sub(kilometres, result)
     result = _MS.sub(metres, result)
 

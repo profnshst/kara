@@ -2313,6 +2313,10 @@ class Kara:
             await self._idle()
             return
         timer = getattr(self, "_turn_timer", None)
+        # Новый ответ: тембр клона выбираем заново (см. Tts.begin_utterance).
+        begin = getattr(self.tts, "begin_utterance", None)
+        if callable(begin):
+            begin()
         mp3 = None
         try:
             # Метки вокруг озвучки: если процесс убьёт нативный крах, по логу будет
@@ -2423,6 +2427,9 @@ class Kara:
                     return
                 yield item
 
+        begin = getattr(self.tts, "begin_utterance", None)
+        if callable(begin):
+            begin()
         producer = asyncio.create_task(splitter())
         try:
             outcome, played = await self._stream_speak(texts(), timer)

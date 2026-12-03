@@ -434,8 +434,10 @@ class SingleSourceTests(unittest.TestCase):
                          "синтез зовут не только из main.py: %s" % sites)
         source = (CORE / "main.py").read_text(encoding="utf-8")
         line = re.search(r"\.synth_cued\(", source).start()
-        self.assertIn("async def speak", source[max(0, line - 2500):line],
-                      "синтез вызывается вне speak()")
+        # Ищем ФУНКЦИЮ, внутри которой стоит вызов, а не окно в знаках: раньше
+        # проверка считала символы и ломалась от любой правки выше по файлу.
+        owners = re.findall(r"\n    (?:async )?def (\w+)\(", source[:line])
+        self.assertEqual(owners[-1] if owners else "", "speak", "синтез вызывается вне speak()")
 
     def test_audio_play_only_in_speak(self):
         sites = []

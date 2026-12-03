@@ -99,5 +99,34 @@ class VoiceTorchChoiceTests(unittest.TestCase):
         self.assertIn("Подготовить распознавание речи", text, "нет понятной подписи задачи")
 
 
+class VoicePacingTests(unittest.TestCase):
+    """Компонент ловит «тараторящую» выборку модели и повторяет синтез.
+
+    Замер 03.12.2026: один и тот же текст F5 озвучивает то 13,4 с, то 17,2 с
+    (±12 %) — темп выбирается случайно. Владелец слышит это как «иногда
+    тараторит на длинных ответах».
+    """
+
+    def read(self, rel: str) -> str:
+        return (ROOT / rel).read_text(encoding="utf-8-sig")
+
+    def test_component_retries_fast_samples(self):
+        text = self.read("voice-local/server.py")
+        self.assertIn("CHARS_PER_SECOND", text, "нет оценки обычного темпа")
+        self.assertIn("PACING_RETRIES", text, "нет ограничения на повторы")
+        self.assertIn("темп вышел быстрым", text, "повтор не логируется")
+        self.assertIn("while (", text, "нет цикла повторного синтеза")
+
+    def test_component_returns_spoken_text(self):
+        text = self.read("voice-local/server.py")
+        self.assertIn("last_spoken_text", text, "служба не отдаёт прозвучавший текст")
+        self.assertIn("X-Spoken-B64", text, "нет заголовка с прозвучавшим текстом")
+
+    def test_core_reads_spoken_text(self):
+        text = self.read("core/tts.py")
+        self.assertIn("X-Spoken-B64", text, "ядро не читает прозвучавший текст")
+        self.assertIn("mark_text = getattr(client, \"last_spoken_text\"", text)
+
+
 if __name__ == "__main__":
     unittest.main()

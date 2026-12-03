@@ -12,6 +12,7 @@ config/features=PackedStringArray("4.7", "GL Compatibility")
 enabled=PackedStringArray("res://addons/godot_mcp/plugin.cfg")
 
 [display]
+window/subwindows/embed_subwindows=false
 
 window/per_pixel_transparency/allowed=true
 window/size/viewport_width=600

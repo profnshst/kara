@@ -293,6 +293,13 @@ var confirm_win: Window
 #: Сколько кадров ещё подправлять позицию окна вопроса (менеджеры окон
 #: применяют своё размещение уже после показа).
 var confirm_recenter_left := 0
+#: Страховка: если отдельное окно вопроса не вышло вперёд за это время,
+#: показываем вопрос ПОВЕРХ АВАТАРА (он всегда наверху — владелец точно увидит).
+var confirm_fallback_left := 0
+#: Слой внутри главного окна для такого показа.
+var confirm_layer: CanvasLayer
+#: Куда пишем, что случилось с окном вопроса (для разбора живых случаев).
+var confirm_log_path := ""
 
 var confirm_panel: PanelContainer
 var confirm_label: Label
@@ -2793,6 +2800,44 @@ func _confirm_wake_main() -> void:
 		DisplayServer.window_move_to_foreground()
 
 
+func _confirm_note(message: String) -> void:
+	# Запись о том, что произошло с окном вопроса: по ней видно, доходит ли
+	# сообщение до окна и удаётся ли его показать (живой случай 03.12.2026 —
+	# владелец слышал звук, но окна не видел, а следов не оставалось).
+	if confirm_log_path.is_empty():
+		confirm_log_path = OS.get_user_data_dir().path_join("kara_confirm.log")
+	var line := "%s  %s\n" % [Time.get_datetime_string_from_system(), message]
+	var file := FileAccess.open(confirm_log_path, FileAccess.READ_WRITE)
+	if file == null:
+		file = FileAccess.open(confirm_log_path, FileAccess.WRITE)
+	if file == null:
+		return
+	file.seek_end()
+	file.store_string(line)
+	file.close()
+
+
+func _confirm_show_over_avatar() -> void:
+	# Вопрос поверх аватара: главное окно всегда «поверх всех» и его видно
+	# (прозрачность снимается в _confirm_show), поэтому владелец гарантированно
+	# увидит кнопки, даже если отдельное окно почему-то не вышло вперёд.
+	if confirm_panel == null:
+		return
+	if confirm_layer == null:
+		confirm_layer = CanvasLayer.new()
+		confirm_layer.layer = 128
+		add_child(confirm_layer)
+	confirm_panel.reparent(confirm_layer)
+	confirm_panel.visible = true
+	var view := get_viewport().get_visible_rect()
+	var width: float = minf(view.size.x - 40.0, 520.0)
+	var height: float = 234.0
+	confirm_panel.position = Vector2((view.size.x - width) / 2.0, (view.size.y - height) / 2.0)
+	confirm_panel.size = Vector2(width, height)
+	confirm_win.hide()
+	_confirm_note("вопрос показан ПОВЕРХ АВАТАРА: id моста окна=%d" % confirm_win.get_window_id())
+
+
 func _confirm_popup_center() -> void:
 	# Центр ЭКРАНА, а не окна аватара: аватар может стоять в углу, а решение
 	# должно быть там, где владелец его увидит.
@@ -2851,12 +2896,20 @@ func _confirm_show(msg: Dictionary) -> void:
 	# Показываем всплывающее окно. Окно чата НЕ открываем: вопрос задаётся
 	# здесь, а чат можно открыть и потом — он в этом не участвует.
 	_confirm_wake_main()
+	# Отдельное окно вопроса оставлено как запасной путь, но основным стал показ
+	# поверх аватара: живая проверка 03.12.2026 показала «окно в фокусе=false» —
+	# отдельное окно не выходило вперёд, владелец слышал только звук.
 	_confirm_popup_center()
+	_confirm_show_over_avatar()
 	# Клавиатуру отдаём безопасной кнопке «Отмена»: случайный Enter ничего не
 	# разрешит, а «взведение» первых CONFIRM_ARM_S секунд гасит клик, летевший
 	# в это место экрана, пока окно поднималось.
 	if confirm_no_btn != null:
 		confirm_no_btn.grab_focus()
+	confirm_fallback_left = 36
+	_confirm_note("вопрос показан: окно видимо=%s режим главного=%d поз=%s размер=%s" % [
+		confirm_win.visible, DisplayServer.window_get_mode(),
+		confirm_win.position, confirm_win.size])
 	confirm_deadline = Time.get_ticks_msec() / 1000.0 + CONFIRM_UI_TIMEOUT
 
 
@@ -2904,6 +2957,8 @@ func _confirm_tick() -> void:
 		# Пока вопрос не отвечен, он обязан оставаться на экране: если окно
 		# свернули (Win+D, панель задач, автозапуск) — поднимаем обратно.
 		_confirm_wake_main()
+	if confirm_fallback_left > 0:
+		confirm_fallback_left -= 1
 	if confirm_recenter_left > 0 and confirm_win != null and confirm_win.visible:
 		confirm_recenter_left -= 1
 		_confirm_recenter()

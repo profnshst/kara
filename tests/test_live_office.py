@@ -53,6 +53,27 @@ class AppAndRangeTests(KaraTestCase, unittest.TestCase):
 
 
 class RefusalTests(KaraTestCase, unittest.TestCase):
+    """Отказы. ВАЖНО: движок подменён целиком — тесты не смеют трогать живые
+    Word и Excel.
+
+    Живой случай 03.12.2026: тест проверки отказа дошёл до настоящего COM и
+    дописал слово «текст» в открытый документ владельца («Документ1» стало
+    «тексттекст »). Тесты обязаны работать на заглушках.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._real_run = live_mod._run
+
+        def no_app(*args, **kwargs):
+            raise live.LiveError("живое приложение в тестах не трогаем")
+
+        live_mod._run = no_app
+
+    def tearDown(self):
+        live_mod._run = self._real_run
+        super().tearDown()
+
     def test_unknown_app_is_refused(self):
         with self.assertRaises(live.LiveError):
             live.info("блокнот")

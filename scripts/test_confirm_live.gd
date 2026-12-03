@@ -29,6 +29,8 @@ func _process(_delta: float) -> bool:
 		scene.reconnect_wait = 3600.0
 		# Что происходит с ГЛАВНЫМ окном, когда показываем вопрос: в живом случае
 		# 03.12.2026 оно оказалось свёрнутым, и дочернее окно ушло вместе с ним.
+		print("ВСТРАИВАНИЕ подокон: %s" % ProjectSettings.get_setting(
+			"display/window/subwindows/embed_subwindows"))
 		print("ГЛАВНОЕ ОКНО до вопроса: режим=%d видимо=%s" % [
 			DisplayServer.window_get_mode(), scene.win_visible])
 		# Сворачиваем главное окно ПЕРЕД вопросом: именно так и было у владельца
@@ -52,8 +54,11 @@ func _process(_delta: float) -> bool:
 			and win.position.x + win.size.x <= area.position.x + area.size.x
 			and win.position.y + win.size.y <= area.position.y + area.size.y))
 	if frames == 30:
-		print("ПОСЛЕ вопроса: режим главного=%d | вопрос видно=%s" % [
-			DisplayServer.window_get_mode(), scene.confirm_win.visible])
+		print("ПОСЛЕ вопроса: режим главного=%d | панель вопроса видна=%s" % [
+			DisplayServer.window_get_mode(), scene.confirm_panel.visible])
+	if frames == 30:
+		print("ID окон: главное=%d, вопрос=%d (разные — значит окно настоящее)" % [
+			scene.get_window().get_window_id(), scene.confirm_win.get_window_id()])
 	if frames == 60:
 		print("ГЛАВНОЕ ОКНО после вопроса: режим=%d видимо=%s | вопрос видно=%s" % [
 			DisplayServer.window_get_mode(), scene.win_visible, scene.confirm_win.visible])

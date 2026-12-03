@@ -310,7 +310,8 @@ _WORD_INFO = (
 )
 
 _WORD_READ = (
-    "$ErrorActionPreference='Stop';"
+    _GET_APP
+    + "$ErrorActionPreference='Stop';"
     "$word=Get-KaraApp 'Word.Application';"
     "$doc=$word.ActiveDocument;"
     "if ($env:KARA_LIVE_TARGET -ne '') {"
@@ -335,7 +336,8 @@ def _word_write_script(kind: str) -> str:
     else:
         place = "$doc.Content.InsertAfter($text); 'WROTE|end|'"
     return (
-        "$ErrorActionPreference='Stop';"
+        _GET_APP
+        + "$ErrorActionPreference='Stop';"
         "$text=[IO.File]::ReadAllText($env:KARA_LIVE_TEXT,[Text.Encoding]::UTF8);"
         "$word=Get-KaraApp 'Word.Application';"
         "$doc=$word.ActiveDocument;"
@@ -381,7 +383,8 @@ _EXCEL_INFO = (
 )
 
 _EXCEL_READ = (
-    "$ErrorActionPreference='Stop';"
+    _GET_APP
+    + "$ErrorActionPreference='Stop';"
     "$excel=Get-KaraApp 'Excel.Application';"
     "$range=$excel.ActiveSheet.Range($env:KARA_LIVE_TARGET);"
     "$text='';"
@@ -397,7 +400,8 @@ _EXCEL_READ = (
 def _excel_write_script(as_formula: bool) -> str:
     if not as_formula:
         return (
-            "$ErrorActionPreference='Stop';"
+            _GET_APP
+            + "$ErrorActionPreference='Stop';"
             "$text=[IO.File]::ReadAllText($env:KARA_LIVE_TEXT,[Text.Encoding]::UTF8);"
             "$excel=Get-KaraApp 'Excel.Application';"
             "$range=$excel.ActiveSheet.Range($env:KARA_LIVE_TARGET);"

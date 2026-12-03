@@ -377,6 +377,11 @@ class Dispatcher:
                 return True
             if isinstance(command, str) and not guard.looks_read_only(command):
                 return True
+        # getattr: часть проверок подставляет лёгкую заглушку вместо ToolSpec.
+        setting = getattr(spec, "confirm_setting", "")
+        if setting and not bool(self.ctx.extra.get(setting, True)):
+            # Владелец разрешил это действие заранее (галочка в настройках).
+            return False
         if spec.destructive:
             return True
         if isinstance(command, str):

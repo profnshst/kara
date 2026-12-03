@@ -139,6 +139,9 @@ class ToolTests(KaraTestCase, unittest.TestCase):
     def setUp(self):
         super().setUp()
         office_live.register_live_office()
+        from core.tools.builtin import register_builtin
+
+        register_builtin()
 
     def test_tools_are_registered(self):
         self.assertIsNotNone(REGISTRY.get("live_document"))
@@ -330,7 +333,50 @@ class ErrorMessageTests(KaraTestCase, unittest.TestCase):
         self.assertIn("Искала: %s (названо: %s)", text, "не видно, какой путь искали")
 
 
+class ConfirmSettingTests(KaraTestCase, unittest.TestCase):
+    """Настройка «не спрашивать»: владелец разрешает запись заранее.
+
+    Просьба 03.12.2026: «делай (не спрашивать) в настройках». Настройка снимает
+    вопрос ТОЛЬКО у того, кто её включил: по умолчанию предохранитель на месте.
+    """
+
+    def setUp(self):
+        super().setUp()
+        office_live.register_live_office()
+
+    def test_tool_declares_its_setting(self):
+        spec = REGISTRY.get("edit_live_document")
+        self.assertEqual(spec.confirm_setting, "confirm_live_edit")
+        self.assertTrue(spec.requires_confirm, "без настройки вопрос обязан остаться")
+
+    def test_setting_off_removes_the_question(self):
+        from core.tools.dispatch import Dispatcher, ToolContext
+
+        def make(turn_on: bool):
+            ctx = ToolContext(
+                workdir=ROOT, mode="workdir",
+                extra={"confirm_live_edit": turn_on},
+            )
+            return Dispatcher(ctx)
+
+        spec = REGISTRY.get("edit_live_document")
+        args = {"app": "word", "target": "end", "text": "проверка"}
+        self.assertTrue(make(True)._destructive(spec, args), "вопрос пропал зря")
+        self.assertFalse(make(False)._destructive(spec, args), "настройка не сработала")
+
+    def test_other_tools_are_unaffected(self):
+        """Настройка касается только записи в открытый документ."""
+        from core.tools.registry import ToolSpec
+
+        plain = ToolSpec(
+            name="probe", description="проверка", parameters={}, handler=lambda a, c: ""
+        )
+        self.assertEqual(plain.confirm_setting, "", "настройка протекла на другие инструменты")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

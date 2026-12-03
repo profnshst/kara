@@ -3106,7 +3106,11 @@ class Kara:
             user_asked=False,
             allow_outside=bool(self.settings.get("allow_outside_paths")),
             cancelled=cancelled,
-            extra={},
+            extra={
+                "confirm_live_edit": bool(
+                    self.settings.get("confirm_live_edit", True)
+                ),
+            },
         )
 
     def _background_notify(self, text: str, state: str) -> None:
@@ -4090,7 +4094,13 @@ class Kara:
                 cancelled=lambda: self._tools_stopped,
                 register_process=self._register_tool_process,
                 unregister_process=self._unregister_tool_process,
-                extra={},
+                extra={
+                    # Разрешение на запись в открытый документ заранее
+                    # (галочка в настройках): без него спрашиваем.
+                    "confirm_live_edit": bool(
+                        self.settings.get("confirm_live_edit", True)
+                    ),
+                },
             )
         )
         return self._dispatcher

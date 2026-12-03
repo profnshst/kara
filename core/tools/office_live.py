@@ -152,6 +152,9 @@ def register_live_office() -> None:
             handler=edit_live_document,
             mode=MODE_SANDBOX,
             requires_confirm=True,
+            #: Галочка «не спрашивать» в настройках снимает вопрос (просьба
+            #: владельца 03.12.2026: «делай (не спрашивать) в настройках»).
+            confirm_setting="confirm_live_edit",
             max_output=TOOL_OUTPUT_LIMIT,
             category="office",
             examples=('word, target "end", text "Итог: всё проверила"',

@@ -52,6 +52,9 @@ class ToolSpec:
     handler: Callable
     mode: str = MODE_READ
     requires_confirm: bool = False
+    #: Имя настройки, которая может отключить вопрос (False — не спрашивать).
+    #: Нужно для «разрешать сразу»: у одного человека вопрос есть, у другого нет.
+    confirm_setting: str = ""
     destructive: bool = False
     timeout: float = 30.0
     max_output: int = 4000

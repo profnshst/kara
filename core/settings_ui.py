@@ -1023,6 +1023,38 @@ def _build_general_tab(frame, kara, loop):
     )
 
     cur = dict(kara.settings)
+
+    # Галочка «не спрашивать разрешение»: владелец разрешает запись в открытый
+    # документ заранее, и Кара пишет сразу (просьба 03.12.2026). Сохраняем сразу
+    # при щелчке — как пороги голоса, без общей кнопки «Сохранить».
+    ask_var = tk.BooleanVar(value=bool(cur.get("confirm_live_edit", True)))
+
+    def on_ask_toggle() -> None:
+        from .config import apply_settings, save_settings
+
+        merged, errors = apply_settings(
+            {"confirm_live_edit": bool(ask_var.get())}, kara.settings
+        )
+        if errors:
+            _log.warning("Настройка подтверждения не сохранилась: %s", errors)
+            return
+        kara.settings = merged
+        try:
+            save_settings(merged)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Настройка подтверждения не сохранилась: %s", e.__class__.__name__)
+        _log.info(
+            "Спрашивать разрешение на запись в открытый документ: %s",
+            "да" if ask_var.get() else "нет",
+        )
+
+    ttk.Checkbutton(
+        frame,
+        text="Спрашивать разрешение на запись в открытый документ",
+        variable=ask_var,
+        command=on_ask_toggle,
+    ).grid(row=99, column=0, columnspan=2, sticky="w", pady=(10, 2))
+
     fkeys = ["F%d" % i for i in range(1, 13)]
     letters = [c.upper() for c in CHAT_KEY_LETTERS]
     mouse_labels = [MOUSE_PTT_LABELS[4], MOUSE_PTT_LABELS[5], MOUSE_PTT_LABELS[0]]

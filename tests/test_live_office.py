@@ -227,7 +227,7 @@ class RegistrationTests(KaraTestCase, unittest.TestCase):
         self.assertIn("live_document", prompt, "инструкция не знает про инструмент чтения")
         self.assertIn("edit_live_document", prompt, "инструкция не знает про инструмент записи")
         self.assertIn(
-            "в чужой документ не умею",
+            "«не умею» — вызови инструмент",
             prompt,
             "нет прямого запрета отговариваться «не умею»",
         )

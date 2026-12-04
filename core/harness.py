@@ -19,6 +19,7 @@
   словами, а не молчит и не падает.
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -131,20 +132,116 @@ def _environment(key: str) -> dict:
     return env
 
 
-def build_command(task: str) -> list:
+def build_command(task: str, session: str = "") -> list:
     """Команда запуска по проверенному рецепту (см. patch_text).
 
     Флагов каталога и таймаута у headless нет: рабочий каталог — это cwd процесса
     (его задаёт subprocess), а таймаут держим свой.
+
+    `--json` даёт поток событий: по нему видно, что движок делает, а не только
+    финальный ответ (живой замер 04.12.2026: 12 событий за 5,7 с). `--session-id`
+    продолжает ТУ ЖЕ сессию — для уточнений вида «теперь добавь столбец».
     """
     exe = executable()
     if not exe:
         raise HarnessError("движок Harness (dsh) не установлен")
-    return [exe, "--profile", PROFILE, "--patch", patch_path(), task]
+    command = [exe, "--profile", PROFILE, "--patch", patch_path(), "--json"]
+    if session:
+        command += ["--session-id", str(session)]
+    return command + [task]
 
 
-def run(task: str, workdir: str = "", timeout: float = DEFAULT_TIMEOUT) -> str:
-    """Отдаёт задачу Harness и возвращает его ответ. Бросает HarnessError."""
+class Report:
+    """Что делал движок: шаги, файлы, токены, время и ответ.
+
+    Собирается из потока событий (`--json`), а не из одного финального текста —
+    иначе Кара «отдаёт задачу и не понимает, что происходит» (жалоба 04.12.2026).
+    """
+
+    def __init__(self) -> None:
+        self.session = ""
+        self.steps = 0
+        self.tools: list = []
+        self.files: list = []
+        self.texts: list = []
+        self.answer = ""
+        self.tokens = 0
+        self.reason = ""
+        self.failed: list = []
+        self.raw: list = []
+        self.seconds = 0.0
+
+    def feed(self, line: str) -> None:
+        """Одно событие потока. Незнакомые строки не теряем — кладём в raw."""
+        body = str(line or "").strip()
+        if not body:
+            return
+        try:
+            event = json.loads(body)
+        except ValueError:
+            self.raw.append(body)
+            return
+        if not isinstance(event, dict):
+            self.raw.append(body)
+            return
+        kind = str(event.get("type") or "")
+        if kind == "session":
+            self.session = str(event.get("sessionId") or self.session)
+        elif kind == "tool_call":
+            self.steps += 1
+            name = str(event.get("tool") or "")
+            self.tools.append(name)
+            target = _target_of(event.get("input"))
+            if target and name in ("write", "edit", "create", "patch"):
+                self.files.append(target)
+        elif kind == "tool_result":
+            if str(event.get("status") or "") not in ("", "ok", "success"):
+                self.failed.append(str(event.get("result") or "")[:200])
+        elif kind == "text":
+            self.texts.append(str(event.get("text") or ""))
+        elif kind == "final":
+            self.answer = str(event.get("text") or self.answer)
+        elif kind == "status":
+            usage = event.get("usage") or {}
+            if isinstance(usage, dict) and usage.get("totalTokens"):
+                self.tokens = max(self.tokens, int(usage.get("totalTokens") or 0))
+            reason = event.get("reason") or {}
+            if isinstance(reason, dict) and reason.get("kind"):
+                self.reason = str(reason.get("kind"))
+
+    def summary(self) -> str:
+        """Короткая сводка для Кары: что сделано и чем продолжить."""
+        parts = ["шагов: %d" % self.steps]
+        if self.files:
+            names = ", ".join(dict.fromkeys(self.files))[:200]
+            parts.append("файлов затронуто: %d (%s)" % (len(set(self.files)), names))
+        if self.tokens:
+            parts.append("токенов: %d" % self.tokens)
+        parts.append("время: %.1f с" % self.seconds)
+        if self.reason and self.reason != "completed":
+            parts.append("итог движка: %s" % self.reason)
+        if self.session:
+            parts.append("продолжить можно так: session=%s" % self.session)
+        return "; ".join(parts)
+
+
+def _target_of(payload) -> str:
+    """Путь из аргументов вызова инструмента — для отчёта «что затронуто»."""
+    if isinstance(payload, dict):
+        for key in ("path", "file", "file_path", "target", "filename"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def run(task: str, workdir: str = "", timeout: float = DEFAULT_TIMEOUT,
+        session: str = "", on_start=None, on_done=None) -> Report:
+    """Отдаёт задачу Harness, читает поток событий и возвращает отчёт.
+
+    `on_start(process)` / `on_done(process)` нужны ядру: по ним процесс попадает
+    в список «останавливаемых», и «стоп» владельца убивает прогон, а не ждёт его.
+    """
     body = str(task or "").strip()
     if not body:
         raise HarnessError("Пустая задача — Harness нечего делать.")
@@ -158,36 +255,69 @@ def run(task: str, workdir: str = "", timeout: float = DEFAULT_TIMEOUT) -> str:
         key = secret.load_key() or ""
     except Exception as e:  # noqa: BLE001 — без ключа движок просто откажет
         _log.warning("Ключ для Harness не прочитался: %s", e.__class__.__name__)
-    command = build_command(body)
+    command = build_command(body, session=session)
     folder = str(workdir or "").strip() or os.getcwd()
+    report = Report()
     started = time.monotonic()
+    process = None
     try:
-        done = subprocess.run(
+        process = subprocess.Popen(
             command,
             cwd=folder,
             env=_environment(key),
-            capture_output=True,
-            timeout=timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except subprocess.TimeoutExpired:
-        raise HarnessError(
-            "Harness не уложился в %.0f с — задача слишком большая для одного прогона."
-            % timeout
         )
     except OSError as e:
         raise HarnessError("Harness не запустился: %s" % e.__class__.__name__)
-    spent = time.monotonic() - started
-    out = (done.stdout or b"").decode("utf-8", "replace").strip()
-    err = (done.stderr or b"").decode("utf-8", "replace").strip()
-    _log.info("Harness: код %s за %.1f с, ответ %d знаков", done.returncode, spent, len(out))
-    if done.returncode != 0 and not out:
-        raise HarnessError(_friendly(err or out))
-    if not out:
-        raise HarnessError("Harness ответил пусто. Причина: %s" % (_friendly(err) or "неизвестна"))
-    if len(out) > MAX_ANSWER_CHARS:
-        out = out[:MAX_ANSWER_CHARS] + "\n… (ответ обрезан)"
-    return out
+    if on_start is not None:
+        try:
+            on_start(process)
+        except Exception:  # noqa: BLE001 — учёт процесса не важнее прогона
+            pass
+    errors: list = []
+    try:
+        #: Читаем построчно: каждое событие — отдельная строка JSON.
+        for raw_line in process.stdout or []:
+            line = raw_line.decode("utf-8", "replace")
+            report.feed(line)
+            if time.monotonic() - started > timeout:
+                process.kill()
+                raise HarnessError(
+                    "Harness не уложился в %.0f с — задача слишком большая для одного прогона."
+                    % timeout
+                )
+        errors = [
+            part.decode("utf-8", "replace").strip()
+            for part in (process.stderr.read() or b"").splitlines()
+            if part.strip()
+        ]
+        process.wait(timeout=30)
+    except HarnessError:
+        raise
+    except Exception as e:  # noqa: BLE001 — прогон важнее подробностей
+        raise HarnessError("Harness оборвался: %s" % e.__class__.__name__)
+    finally:
+        if on_done is not None:
+            try:
+                on_done(process)
+            except Exception:  # noqa: BLE001
+                pass
+    report.seconds = time.monotonic() - started
+    _log.info(
+        "Harness: код %s за %.1f с, шагов %d, файлов %d, токенов %d",
+        process.returncode, report.seconds, report.steps, len(set(report.files)), report.tokens,
+    )
+    answer = report.answer or "\n".join(report.texts).strip() or "\n".join(report.raw).strip()
+    if process.returncode != 0 and not answer:
+        raise HarnessError(_friendly("\n".join(errors)))
+    if not answer:
+        raise HarnessError("Harness ответил пусто. Причина: %s" % (_friendly("\n".join(errors)) or "неизвестна"))
+    report.answer = answer
+    if len(report.answer) > MAX_ANSWER_CHARS:
+        report.answer = report.answer[:MAX_ANSWER_CHARS] + "\n… (ответ обрезан)"
+    return report
 
 
 def _friendly(text: str) -> str:

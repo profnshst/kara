@@ -34,13 +34,24 @@ def harness_task(args: dict, ctx) -> str:
     if not task:
         raise harness.HarnessError("Опиши задачу для Harness — что именно сделать.")
     workdir = str(args.get("workdir") or "").strip() or str(ctx.workdir)
+    session = str(args.get("session") or "").strip()
     try:
         timeout = float(args.get("timeout") or harness.DEFAULT_TIMEOUT)
     except (TypeError, ValueError):
         timeout = harness.DEFAULT_TIMEOUT
     timeout = max(30.0, min(timeout, MAX_TIMEOUT))
-    answer = harness.run(task, workdir=workdir, timeout=timeout)
-    return "Harness закончил:\n\n%s" % answer
+    #: Процесс отдаём ядру: тогда «стоп» владельца убивает прогон, а не ждёт его.
+    register = getattr(ctx, "register_process", None)
+    unregister = getattr(ctx, "unregister_process", None)
+    report = harness.run(
+        task,
+        workdir=workdir,
+        timeout=timeout,
+        session=session,
+        on_start=register,
+        on_done=unregister,
+    )
+    return "Harness закончил.\n\n%s\n\nЧто делал: %s" % (report.answer, report.summary())
 
 
 def register_harness() -> None:
@@ -60,7 +71,9 @@ def register_harness() -> None:
                 "пройти по дереву папок, починить скрипт). Для простого чтения или одной "
                 "записи он не нужен — хватает своих инструментов. Работает, только если "
                 "владелец включил «Подключить Harness» в настройках. Прогон идёт минутами: "
-                "ставь его фоновой задачей и скажи владельцу, что взялась."
+                "ставь его фоновой задачей и скажи владельцу, что взялась. В ответе приходит "
+                "отчёт: сколько шагов сделал движок, какие файлы затронул и как продолжить "
+                "(session=…). Прогон можно остановить «стопом» — процесс убивается."
             ),
             parameters={
                 "type": "object",
@@ -79,6 +92,14 @@ def register_harness() -> None:
                     "timeout": {
                         "type": "number",
                         "description": "Потолок времени в секундах (по умолчанию 900, максимум 3600)",
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": (
+                            "Идентификатор прошлого прогона, чтобы ПРОДОЛЖИТЬ ту же работу "
+                            "(он приходит в ответе: «продолжить можно так: session=…»). "
+                            "Нужен для уточнений вида «теперь добавь столбец»"
+                        ),
                     },
                 },
                 "required": ["task"],

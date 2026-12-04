@@ -248,7 +248,73 @@ class NudgeTests(KaraTestCase, unittest.TestCase):
         self.assertFalse(llm_mod.Llm({"harness_enabled": False})._harness_ready())
 
 
+class StreamReportTests(KaraTestCase, unittest.TestCase):
+    """Поток событий Harness: Кара должна видеть шаги, а не только финал.
+
+    Живой замер 04.12.2026: `--json` даёт события session/tool_call/tool_result/
+    status/text/final — по ним и собирается отчёт «что делал движок».
+    """
+
+    STREAM = [
+        '{"type": "session", "cwd": "C:/tmp", "sessionId": "s-42"}',
+        '{"type": "status", "phase": "step_start", "turn": 1, "step": 1}',
+        '{"type": "tool_call", "callId": "c1", "tool": "write", "input": {"path": "отчёт.txt"}}',
+        '{"type": "tool_result", "callId": "c1", "status": "ok", "result": "готово"}',
+        '{"type": "status", "phase": "step_end", "turn": 1, "step": 1, "usage": {"totalTokens": 8125}}',
+        '{"type": "text", "text": "работаю"}',
+        '{"type": "status", "phase": "turn_end", "turn": 1, "reason": {"kind": "completed"}}',
+        '{"type": "final", "text": "готово — файл создан"}',
+    ]
+
+    def report(self):
+        report = harness.Report()
+        for line in self.STREAM:
+            report.feed(line)
+        report.seconds = 5.7
+        return report
+
+    def test_stream_is_parsed(self):
+        report = self.report()
+        self.assertEqual(report.session, "s-42", "не запомнил сессию для продолжения")
+        self.assertEqual(report.steps, 1, "шаги не посчитаны")
+        self.assertEqual(report.files, ["отчёт.txt"], "файлы не собраны")
+        self.assertEqual(report.tokens, 8125)
+        self.assertEqual(report.answer, "готово — файл создан")
+        self.assertEqual(report.reason, "completed")
+
+    def test_summary_is_human(self):
+        text = self.report().summary()
+        self.assertIn("шагов: 1", text)
+        self.assertIn("отчёт.txt", text)
+        self.assertIn("session=s-42", text, "нет подсказки, как продолжить")
+
+    def test_non_json_lines_are_kept(self):
+        report = harness.Report()
+        report.feed("просто строка без json")
+        self.assertEqual(report.raw, ["просто строка без json"])
+
+    def test_broken_tool_result_is_noted(self):
+        report = harness.Report()
+        report.feed('{"type": "tool_result", "callId": "c1", "status": "error", "result": "нет файла"}')
+        self.assertTrue(report.failed, "ошибка инструмента не отмечена")
+
+    def test_command_asks_for_stream_and_resume(self):
+        original = harness.executable
+        harness.executable = lambda: "dsh"
+        try:
+            plain = harness.build_command("задача")
+            resumed = harness.build_command("задача", session="s-42")
+        finally:
+            harness.executable = original
+        self.assertIn("--json", plain, "без --json не видно шагов")
+        self.assertNotIn("--session-id", plain)
+        self.assertIn("--session-id", resumed)
+        self.assertEqual(resumed[resumed.index("--session-id") + 1], "s-42")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

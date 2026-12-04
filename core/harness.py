@@ -126,17 +126,23 @@ def mcp_patch_text() -> str:
     """
     python = sys.executable or "python"
     folder = str(pathlib.Path(__file__).resolve().parents[1])
+    #: ВАЖНО: `insert:` обязателен. Патч без него только ПРАВИТ существующую
+    #: запись профиля, а запись, которой в профиле нет, «warned about and skipped»
+    #: (справочник по диалекту патчей). Плагина MCP-клиента в профиле headless нет —
+    #: поэтому мы его ДОБАВЛЯЕМ. Живой случай 04.12.2026: без `insert:` движок
+    #: отвечал «23 инструмента», и ни одного mcp__…
     return (
-        "- id: mcp-kara-office\n"
-        "  name: '@deepseek-ai/dsh-mcp-client'\n"
-        "  config:\n"
-        "    serverName: %s\n"
-        "    transport: stdio\n"
-        "    command: %s\n"
-        "    args: ['-B', '-m', 'core.office_mcp']\n"
-        "    cwd: %s\n"
-        "    toolCallTimeoutMs: 120000\n"
-        "    failOnStartupError: false\n"
+        "- insert:\n"
+        "    - id: mcp-kara-office\n"
+        "      name: '@deepseek-ai/dsh-mcp-client'\n"
+        "      config:\n"
+        "        serverName: %s\n"
+        "        transport: stdio\n"
+        "        command: %s\n"
+        "        args: ['-B', '-m', 'core.office_mcp']\n"
+        "        cwd: %s\n"
+        "        toolCallTimeoutMs: 120000\n"
+        "        failOnStartupError: false\n"
         % (MCP_SERVER_NAME, python, folder)
     )
 

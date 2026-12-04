@@ -387,6 +387,34 @@ class OfficeMcpTests(KaraTestCase, unittest.TestCase):
         self.assertIn("core.office_mcp", text, "не тот модуль сервера")
         self.assertIn("serverName: kara-office", text)
 
+    def test_mcp_row_is_inserted_not_patched(self):
+        """Запись MUST вставляться через `insert:`.
+
+        Живой случай 04.12.2026: без `insert:` патч только правит существующие
+        записи профиля, а запись, которой в профиле нет, «warned about and skipped»
+        (справочник по диалекту патчей DSH). Плагина MCP-клиента в профиле headless
+        нет — движок отвечал «23 инструмента», и ни одного mcp__…
+        """
+        text = harness.patch_text()
+        self.assertIn("- insert:", text, "нет вставки — MCP-плагин будет пропущен")
+        #: Строка MCP должна быть ВНУТРИ вставки (с отступом), а не отдельным патчем.
+        lines = text.splitlines()
+        start = lines.index("- insert:")
+        block = [line for line in lines[start + 1:] if line.startswith("    - id:")]
+        self.assertTrue(block, "внутри insert: нет записи MCP-плагина")
+
+    def test_llm_rows_still_target_existing_entries(self):
+        """Правки маршрута и модели остаются правками: они есть в профиле."""
+        text = harness.patch_text()
+        self.assertIn("- id: llm-pi-ai", text)
+        self.assertIn("- id: agent-default-model", text)
+        for row in ("- id: llm-pi-ai", "- id: agent-default-model"):
+            index = text.splitlines().index(row)
+            self.assertFalse(
+                text.splitlines()[index].startswith("    -"),
+                "%s оказался внутри вставки" % row,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

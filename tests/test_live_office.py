@@ -475,7 +475,39 @@ class NoHiddenInstanceTests(KaraTestCase, unittest.TestCase):
         self.assertLess(absolute, by_name, "PATH проверяется раньше абсолютного пути")
 
 
+class BusyRetryTests(KaraTestCase, unittest.TestCase):
+    """Excel «занят» — обычное состояние, а не сбой.
+
+    Совет старшей модели 04.12.2026: владелец, стоящий в ячейке в режиме правки или
+    с открытым модальным диалогом, заставляет COM отвечать RPC_E_CALL_REJECTED
+    (0x80010001) или RPC_E_RETRYLATER (0x8001010A). Без повтора Кара «не смогла» бы
+    на ровном месте.
+    """
+
+    def test_prelude_has_retry_helper(self):
+        text = live_mod._GET_APP
+        self.assertIn("function Invoke-KaraBusy", text, "нет повтора при занятости")
+        self.assertIn("0x80010001", text, "не обрабатывается RPC_E_CALL_REJECTED")
+        self.assertIn("0x8001010A", text, "не обрабатывается RPC_E_RETRYLATER")
+
+    def test_excel_read_and_write_use_it(self):
+        self.assertIn("Invoke-KaraBusy", live_mod._EXCEL_READ, "чтение без повтора")
+        self.assertIn("Invoke-KaraBusy", live_mod._excel_write_script(False), "запись без повтора")
+
+    def test_formula_branch_has_the_app_prelude(self):
+        """В ветке формул не хватало определения Get-KaraApp — это была живая поломка."""
+        script = live_mod._excel_write_script(True)
+        self.assertIn("function Get-KaraApp", script, "формулы упадут с «не опознано»")
+        self.assertIn("Invoke-KaraBusy", script, "формула без повтора при занятости")
+
+    def test_com_objects_are_released(self):
+        self.assertIn("ReleaseComObject", live_mod._EXCEL_READ)
+        self.assertIn("ReleaseComObject", live_mod._excel_write_script(False))
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

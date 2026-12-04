@@ -120,6 +120,21 @@ function Get-KaraWordByWindow {
   return $null
 }
 
+
+# Excel «занят», когда владелец стоит в ячейке в режиме правки или открыт модальный
+# диалог: COM отвечает RPC_E_CALL_REJECTED (0x80010001) или RPC_E_RETRYLATER
+# (0x8001010A). Без повтора Кара «не смогла» бы на ровном месте (совет старшей модели).
+function Invoke-KaraBusy([scriptblock]$block) {
+  for ($i = 0; $i -lt 12; $i++) {
+    try { return (& $block) }
+    catch {
+      $hr = $_.Exception.HResult -band 0xFFFFFFFF
+      if ($hr -eq 0x80010001 -or $hr -eq 0x8001010A) { Start-Sleep -Milliseconds 250; continue }
+      throw
+    }
+  }
+  throw 'Excel занят: не дождался освобождения. Выйди из режима правки ячейки и повтори.'
+}
 function Get-KaraApp([string]$id) {
   # Порядок: сначала ОКНО (канон для Excel и надёжно для Word), затем ROT.
   $found = $null

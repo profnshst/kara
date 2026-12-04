@@ -445,9 +445,12 @@ _EXCEL_READ = (
     "$excel=Get-KaraApp 'Excel.Application';"
     "$range=$excel.ActiveSheet.Range($env:KARA_LIVE_TARGET);"
     "$text='';"
-    "foreach ($cell in $range.Cells) {"
+    # Чтение тоже упирается в «занят» (модальный диалог, режим правки ячейки):
+    # повторяем, а потом отпускаем COM-объекты — гигиена для короткого процесса.
+    "Invoke-KaraBusy { foreach ($cell in $range.Cells) {"
     "  $text += ($cell.Address($false,$false) + \"`t\" + $cell.Text + \"`n\")"
-    "};"
+    "} } | Out-Null;"
+    "[void][Runtime.InteropServices.Marshal]::ReleaseComObject($range);"
     "$out=Join-Path $env:TEMP ('kara_cell_' + [Guid]::NewGuid().ToString('N') + '.txt');"
     "[IO.File]::WriteAllText($out,$text,[Text.UTF8Encoding]::new($false));"
     "'TEXTFILE|' + $out;"
@@ -462,9 +465,12 @@ def _excel_write_script(as_formula: bool) -> str:
             "$text=[IO.File]::ReadAllText($env:KARA_LIVE_TEXT,[Text.Encoding]::UTF8);"
             "$excel=Get-KaraApp 'Excel.Application';"
             "$range=$excel.ActiveSheet.Range($env:KARA_LIVE_TARGET);"
-            "$range.Value2=$text;"
+            # Excel «занят», когда владелец стоит в ячейке в режиме правки или
+            # открыт диалог: COM отвечает 0x80010001/0x8001010A. Повторяем.
+            "Invoke-KaraBusy { $range.Value2=$text } | Out-Null;"
             "try {'WROTE|' + $env:KARA_LIVE_TARGET + '|' + $range.Text}"
             " catch {'WROTE|' + $env:KARA_LIVE_TARGET + '|'};"
+            "[void][Runtime.InteropServices.Marshal]::ReleaseComObject($range);"
             "'SAVED|0';"
         )
     # Формула: сначала пробуем как есть (английский синтаксис, .Formula), и только
@@ -473,7 +479,11 @@ def _excel_write_script(as_formula: bool) -> str:
     # ждёт «=SUM(A1:A3)» с запятой: без отката владелец получал бы отказ на
     # совершенно правильной записи (живая проверка 03.12.2026).
     return (
-        "$ErrorActionPreference='Stop';"
+        #: Определение Get-KaraApp обязательно и здесь: без него скрипт падает с
+        #: «Имя "Get-KaraApp" не опознано как имя командлета» (нашёл 04.12.2026 —
+        #: та же ошибка, что была в других четырёх скриптах).
+        _GET_APP
+        + "$ErrorActionPreference='Stop';"
         "$text=[IO.File]::ReadAllText($env:KARA_LIVE_TEXT,[Text.Encoding]::UTF8);"
         "$excel=Get-KaraApp 'Excel.Application';"
         "$range=$excel.ActiveSheet.Range($env:KARA_LIVE_TARGET);"

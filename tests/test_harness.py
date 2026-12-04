@@ -416,7 +416,51 @@ class OfficeMcpTests(KaraTestCase, unittest.TestCase):
             )
 
 
+class ToolThinningTests(KaraTestCase, unittest.TestCase):
+    """Прореживание офисных инструментов: девять → три, но МЯГКО.
+
+    Владелец 04.12.2026: «проредить её офисные инструменты: девять → три». Девять
+    пересекающихся инструментов на офис — источник ошибок выбора. Прячем только из
+    списка для модели и только когда подключён Harness: без движка (у людей, где
+    его нет) офисная работа обязана работать «из коробки».
+    """
+
+    def engine(self, enabled: bool):
+        from core import llm as llm_mod
+        from core.tools import harness_tool, office_live
+
+        office_live.register_live_office()
+        harness_tool.register_harness()
+        return llm_mod.Llm({"harness_enabled": enabled})
+
+    def names(self, engine):
+        return [item["function"]["name"] for item in engine._tool_schemas()]
+
+    def test_harness_on_keeps_only_three_office_paths(self):
+        names = self.names(self.engine(True))
+        self.assertIn("harness_task", names)
+        self.assertIn("live_document", names, "нечем посмотреть открытый документ")
+        self.assertIn("read_document", names, "нечем прочитать файл")
+        for hidden in ("create_document", "edit_document", "format_document",
+                       "excel", "office", "edit_live_document"):
+            self.assertNotIn(hidden, names, "инструмент %s всё ещё виден модели" % hidden)
+
+    def test_harness_off_keeps_everything(self):
+        """Без движка офисные инструменты обязаны остаться — иначе «из коробки» беда."""
+        names = self.names(self.engine(False))
+        for kept in ("create_document", "edit_document", "excel", "office",
+                     "edit_live_document"):
+            self.assertIn(kept, names, "без Harness инструмент %s пропал" % kept)
+
+    def test_prompt_explains_why_they_are_gone(self):
+        from core import llm as llm_mod
+
+        self.assertIn("harness_task", llm_mod.SYSTEM_PROMPT)
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

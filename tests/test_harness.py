@@ -130,5 +130,35 @@ class ToolTests(KaraTestCase, unittest.TestCase):
             harness.available = original
 
 
+class PromptTests(KaraTestCase, unittest.TestCase):
+    """Кара должна ЗНАТЬ про Harness — иначе она его просто не позовёт.
+
+    Живой случай 04.12.2026: инструмент был зарегистрирован, галочка включена, а
+    Кара звала свои инструменты по одному. Причина — правило в инструкции не
+    доехало (скрипт правки упал на несовпадении строки), и модель про инструмент
+    не знала. Здесь это проверяется прямо.
+    """
+
+    def test_prompt_tells_her_to_use_harness_for_hard_tasks(self):
+        from core import llm
+
+        text = llm.SYSTEM_PROMPT
+        self.assertIn("harness_task", text, "в инструкции нет упоминания инструмента")
+        self.assertIn("СЛОЖНУЮ", text, "нет указания, когда именно его звать")
+        self.assertIn("фоновой задачей", text, "не сказано, что прогон долгий")
+
+    def test_tool_schema_is_offered_to_the_model(self):
+        """Инструмент должен попадать в схемы, которые видит модель."""
+        from core.tools import harness_tool, office_live
+        from core.tools.registry import REGISTRY
+
+        office_live.register_live_office()
+        harness_tool.register_harness()
+        names = [item["function"]["name"] for item in REGISTRY.schemas()]
+        self.assertIn("harness_task", names)
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()

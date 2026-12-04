@@ -171,6 +171,11 @@ class NudgeTests(KaraTestCase, unittest.TestCase):
 
         from core import llm as llm_mod
 
+        #: Инструменты обязаны быть в реестре: иначе «Harness подключён» — ложь,
+        #: и напоминание не сработает (этим и был сломан первый вариант теста).
+        office_live.register_live_office()
+        harness_tool.register_harness()
+
         requests = []
 
         def make_response(calls):
@@ -195,9 +200,16 @@ class NudgeTests(KaraTestCase, unittest.TestCase):
         engine._save_history = lambda: None
         return engine, requests
 
-    def test_nudge_appears_after_six_steps(self):
-        engine, requests = self._engine([True] * 6)
-        engine.ask("собери сводку по папке")
+    def test_nudge_appears_after_several_steps(self):
+        from core import llm as llm_mod
+
+        original_turns = llm_mod.SEARCH_MAX_TURNS
+        llm_mod.SEARCH_MAX_TURNS = 8
+        try:
+            engine, requests = self._engine([True] * 6)
+            engine.ask("собери сводку по папке")
+        finally:
+            llm_mod.SEARCH_MAX_TURNS = original_turns
         nudged = [
             item
             for request in requests
@@ -207,9 +219,16 @@ class NudgeTests(KaraTestCase, unittest.TestCase):
         self.assertTrue(nudged, "ядро не напомнило про Harness")
 
     def test_no_nudge_when_harness_is_off(self):
-        engine, requests = self._engine([True] * 6)
-        engine._settings = {"harness_enabled": False}
-        engine.ask("собери сводку по папке")
+        from core import llm as llm_mod
+
+        original_turns = llm_mod.SEARCH_MAX_TURNS
+        llm_mod.SEARCH_MAX_TURNS = 8
+        try:
+            engine, requests = self._engine([True] * 6)
+            engine._settings = {"harness_enabled": False}
+            engine.ask("собери сводку по папке")
+        finally:
+            llm_mod.SEARCH_MAX_TURNS = original_turns
         nudged = [
             item
             for request in requests

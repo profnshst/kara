@@ -45,11 +45,46 @@ class HarnessError(Exception):
     """Понятная человеку причина, по которой Harness не отработал."""
 
 
+def app_dir() -> str:
+    """Папка приложения Кары: там же лежит Harness, поставленный установщиком."""
+    return str(pathlib.Path(__file__).resolve().parents[1])
+
+
+def local_node_home() -> str:
+    """Портативный Node из установки Кары (нужен, чтобы работал dsh.cmd)."""
+    base = os.path.join(app_dir(), "harness")
+    try:
+        for name in sorted(os.listdir(base)):
+            candidate = os.path.join(base, name)
+            if name.startswith("node-") and os.path.isfile(os.path.join(candidate, "node.exe")):
+                return candidate
+    except OSError:
+        return ""
+    return ""
+
+
+def status() -> dict:
+    """Что сказал установщик: ставился ли движок и чем кончилось.
+
+    Нужно, чтобы Кара честно объясняла «движок не установился: причина», а не
+    молчала. Файл пишет installer/app_scripts/install_harness.ps1.
+    """
+    try:
+        with open(paths.resolve("harness-status.json"), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def executable() -> str:
-    """Путь к `dsh`, если он есть в системе. Пусто — движка нет."""
+    """Путь к `dsh`, если он есть. Ищем и системный, и поставленный установщиком."""
     found = shutil.which("dsh")
     if found:
         return found
+    local = os.path.join(app_dir(), "harness", "dsh.cmd")
+    if os.path.isfile(local):
+        return local
     #: npm-обёртка бывает без расширения — ищем привычные варианты рядом.
     for name in ("dsh.cmd", "dsh.ps1", "dsh.exe"):
         found = shutil.which(name)
@@ -66,6 +101,9 @@ def available() -> bool:
 def missing_reason() -> str:
     """Что именно мешает, если движка нет."""
     if not executable():
+        info = status()
+        if info and not info.get("ok"):
+            return "движок Harness не установился: %s" % (info.get("message") or "причина не записана")
         return "движок Harness (dsh) не установлен"
     if not shutil.which("node"):
         return "не найден Node.js, без него Harness не запускается"
@@ -168,6 +206,10 @@ def _environment(key: str) -> dict:
     if key:
         env["ZVENOAI_API_KEY"] = key
     env["DSH_PERMISSION_MODE"] = PERMISSION_MODE
+    #: Портативный Node из нашей установки: dsh.cmd без него не запустится.
+    node_home = local_node_home()
+    if node_home:
+        env["PATH"] = node_home + os.pathsep + env.get("PATH", "")
     env.setdefault("NO_COLOR", "1")
     return env
 

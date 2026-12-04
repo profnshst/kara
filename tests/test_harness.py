@@ -22,6 +22,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _kara_testbase  # noqa: E402
 from _kara_testbase import KaraTestCase  # noqa: E402
 
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
 from core import harness  # noqa: E402
 from core import live_office as live_mod  # noqa: E402
 from core.tools import harness_tool, office_live  # noqa: E402
@@ -452,13 +454,99 @@ class ToolThinningTests(KaraTestCase, unittest.TestCase):
                      "edit_live_document"):
             self.assertIn(kept, names, "без Harness инструмент %s пропал" % kept)
 
+    def test_harness_off_hides_the_task_itself(self):
+        """И сам harness_task прячем: иначе Кара зовёт его и получает «не подключён».
+
+        Живой замер 04.12.2026: без этой ветки человек без Harness видел инструмент,
+        звал его вместо своих шести рабочих и отказывался от офисной работы.
+        """
+        names = self.names(self.engine(False))
+        self.assertNotIn("harness_task", names, "человек без Harness видит harness_task")
+
     def test_prompt_explains_why_they_are_gone(self):
         from core import llm as llm_mod
 
         self.assertIn("harness_task", llm_mod.SYSTEM_PROMPT)
 
 
+class InstallerTaskTests(KaraTestCase, unittest.TestCase):
+    """Установщик ставит Harness сам: портативный Node + прибитый пакет.
+
+    Владелец 04.12.2026: «установщик может скачивать Harness и настраивать его?» —
+    да. Скачивание из официальных источников (вкладывать чужой продукт в свой
+    установщик нельзя), Node портативно в папку Кары (без прав администратора), а
+    настройку Кара делает сама: маршрут шлюза, модель и MCP-сервер генерирует она.
+    """
+
+    def script(self) -> str:
+        path = ROOT / "installer" / "app_scripts" / "install_harness.ps1"
+        self.assertTrue(path.is_file(), "задачи установки нет")
+        return path.read_text(encoding="utf-8-sig")
+
+    def test_task_pins_the_version(self):
+        text = self.script()
+        self.assertIn("@deepseek-ai/dsh@$Version", text, "версия не прибита")
+        self.assertIn("0.2.0-rc.2", text, "не та версия, что проверена")
+        self.assertNotIn("latest", text.lower(), "нельзя ставить «последнюю»")
+
+    def test_task_never_breaks_the_install(self):
+        """Не вышло — код 0 и причина в файл, а не падение установки Кары."""
+        text = self.script()
+        self.assertIn("harness-status.json", text, "нет файла состояния")
+        self.assertNotIn("exit 1", text, "задача не имеет права ронять установку")
+        self.assertIn("не удалось скачать Node", text)
+
+    def test_task_uses_portable_node(self):
+        text = self.script()
+        self.assertIn("nodejs.org/dist", text, "Node берётся не из официального источника")
+        self.assertIn("--prefix", text, "пакет ставится не в папку Кары")
+
+    def test_installer_calls_the_task(self):
+        iss = (ROOT / "installer" / "kara.iss").read_text(encoding="utf-8-sig")
+        self.assertIn("install_harness.ps1", iss, "установщик не запускает задачу")
+
+    def test_kara_finds_the_installed_engine(self):
+        """Кара должна находить движок, поставленный её же установщиком."""
+        import tempfile
+
+        from core import harness
+
+        import shutil as shutil_mod
+
+        original_dir = harness.app_dir
+        original_which = shutil_mod.which
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="kara_harness_lookup_"))
+        self.addCleanup(lambda: shutil_mod.rmtree(folder, ignore_errors=True))
+        (folder / "harness").mkdir()
+        (folder / "harness" / "dsh.cmd").write_text("@echo off", encoding="utf-8")
+        harness.app_dir = lambda: str(folder)
+        # Системного движка в этом тесте нет: проверяем именно поставленный.
+        shutil_mod.which = lambda name: None
+        try:
+            found = harness.executable()
+            self.assertTrue(found.lower().endswith("dsh.cmd"), "не нашёл поставленный движок: %s" % found)
+        finally:
+            harness.app_dir = original_dir
+            shutil_mod.which = original_which
+
+    def test_missing_reason_quotes_the_installer(self):
+        from core import harness
+
+        original_status = harness.status
+        original_exe = harness.executable
+        harness.status = lambda: {"ok": False, "message": "не удалось скачать Node: нет сети"}
+        # Движка нет: иначе первая ветка не сработает и подсказка установщика не видна.
+        harness.executable = lambda: ""
+        try:
+            self.assertIn("не удалось скачать Node", harness.missing_reason())
+        finally:
+            harness.status = original_status
+            harness.executable = original_exe
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

@@ -505,7 +505,94 @@ class BusyRetryTests(KaraTestCase, unittest.TestCase):
         self.assertIn("ReleaseComObject", live_mod._excel_write_script(False))
 
 
+class OpenDocumentsTests(KaraTestCase, unittest.TestCase):
+    """Предпроверка по заголовкам окон: «файл не открыт» — ответ, а не сбой.
+
+    Совет старшей модели 04.12.2026: земная правда до COM — заголовок окна
+    («ИмяФайла.xlsx - Excel»). Дёшево, без C#, и позволяет различить ветки:
+    документ не открыт (нормально) против «не удалось привязаться» (сбой).
+    """
+
+    def test_parses_window_titles(self):
+        original = live_mod._run
+        live_mod._run = lambda *a, **k: (
+            "TITLE|XLMAIN|1234|Отчёт.xlsx - Excel\n"
+            "TITLE|OpusApp|55|Документ1 - Word\n"
+        )
+        try:
+            found = live_mod.open_documents("")
+        finally:
+            live_mod._run = original
+        self.assertEqual(found[0], ("XLMAIN", "1234", "Отчёт.xlsx - Excel"))
+        self.assertEqual(found[1][1], "55")
+        self.assertEqual(len(found), 2)
+
+    def test_garbage_output_gives_nothing(self):
+        original = live_mod._run
+        live_mod._run = lambda *a, **k: "какой-то мусор\nи ещё строка"
+        try:
+            self.assertEqual(live_mod.open_documents("excel"), [])
+        finally:
+            live_mod._run = original
+
+    def test_check_failure_is_not_fatal(self):
+        """Предпроверка не имеет права ломать сам отказ."""
+        original = live_mod._run
+        live_mod._run = lambda *a, **k: (_ for _ in ()).throw(live.LiveError("нет PowerShell"))
+        try:
+            self.assertEqual(live_mod.open_documents("word"), [])
+        finally:
+            live_mod._run = original
+
+    def test_prelude_declares_the_check(self):
+        self.assertIn("Get-KaraOfficeTitles", live_mod._GET_APP)
+
+    def test_refusal_names_the_open_windows(self):
+        """В отказе видно, какие окна открыты, — это снимает половину догадок."""
+
+        def action():
+            raise live.LiveError("Excel не отдал документ")
+
+        original_running = live_mod.running
+        original_count = live_mod.process_count
+        original_docs = live_mod.open_documents
+        live_mod.running = lambda key: True
+        live_mod.process_count = lambda key: 1
+        live_mod.open_documents = lambda key="": [("XLMAIN", "9", "Отчёт.xlsx - Excel")]
+        try:
+            with self.assertRaises(live.LiveError) as caught:
+                live.with_app("excel", action)
+        finally:
+            live_mod.running = original_running
+            live_mod.process_count = original_count
+            live_mod.open_documents = original_docs
+        text = str(caught.exception)
+        self.assertIn("Отчёт.xlsx - Excel", text)
+        self.assertIn("Открытые окна", text)
+
+    def test_refusal_says_when_nothing_is_open(self):
+        def action():
+            raise live.LiveError("Excel не отдал документ")
+
+        original_running = live_mod.running
+        original_count = live_mod.process_count
+        original_docs = live_mod.open_documents
+        live_mod.running = lambda key: True
+        live_mod.process_count = lambda key: 1
+        live_mod.open_documents = lambda key="": []
+        try:
+            with self.assertRaises(live.LiveError) as caught:
+                live.with_app("excel", action)
+        finally:
+            live_mod.running = original_running
+            live_mod.process_count = original_count
+            live_mod.open_documents = original_docs
+        self.assertIn("не открыт", str(caught.exception))
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

@@ -135,6 +135,31 @@ function Invoke-KaraBusy([scriptblock]$block) {
   }
   throw 'Excel занят: не дождался освобождения. Выйди из режима правки ячейки и повтори.'
 }
+
+# Заголовки открытых окон Office — самая дешёвая предпроверка, без COM и без C#.
+# Заголовок SDI-окна Excel: «ИмяФайла.xlsx - Excel», у Word — «Документ1 - Word».
+# По нему видно, ОТКРЫТ ли документ, ДО попытки привязки: тогда «файл не открыт» —
+# нормальный ответ, а не сбой (совет старшей модели 04.12.2026).
+function Get-KaraOfficeTitles([string]$kind) {
+  if (-not (Get-KaraOleReady)) { return }
+  $classes = @()
+  if ($kind -eq 'excel') { $classes = @('XLMAIN') }
+  elseif ($kind -eq 'word') { $classes = @('OpusApp') }
+  else { $classes = @('XLMAIN', 'OpusApp') }
+  foreach ($cls in $classes) {
+    $prev = [IntPtr]::Zero
+    while ($true) {
+      $hwnd = [KaraOle]::FindWindowEx([IntPtr]::Zero, $prev, $cls, $null)
+      if ($hwnd.ToInt64() -eq 0) { break }
+      $prev = $hwnd
+      $text = New-Object Text.StringBuilder 512
+      [void][KaraOle]::GetWindowText($hwnd, $text, 512)
+      $procId = [uint32]0
+      [void][KaraOle]::GetWindowThreadProcessId($hwnd, [ref]$procId)
+      'TITLE|' + $cls + '|' + $procId + '|' + $text.ToString()
+    }
+  }
+}
 function Get-KaraApp([string]$id) {
   # Порядок: сначала ОКНО (канон для Excel и надёжно для Word), затем ROT.
   $found = $null

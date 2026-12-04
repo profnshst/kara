@@ -102,6 +102,33 @@ def process_count(key: str) -> int:
     return sum(1 for line in text.splitlines() if exe.lower() in line.lower())
 
 
+def open_documents(key: str = "") -> list:
+    """Заголовки открытых окон Office: список (класс, pid, заголовок).
+
+    Самая дешёвая предпроверка: без COM и без C# (совет старшей модели 04.12.2026).
+    Заголовок SDI-окна Excel — «ИмяФайла.xlsx - Excel», у Word — «Документ1 - Word».
+    Нужна, чтобы отличить «документ не открыт» (нормальный ответ) от «не удалось
+    привязаться» (сбой): это разные ветки, и путать их нельзя.
+    """
+    kind = str(key or "").strip().lower()
+    if kind not in ("word", "excel"):
+        kind = ""
+    script = (
+        _GET_APP
+        + ("Get-KaraOfficeTitles '%s';" % kind)
+    )
+    try:
+        text = _run(script, timeout=25.0)
+    except LiveError:
+        return []
+    found = []
+    for line in str(text or "").splitlines():
+        parts = line.strip().split("|")
+        if len(parts) >= 4 and parts[0] == "TITLE":
+            found.append((parts[1], parts[2], "|".join(parts[3:])))
+    return found
+
+
 def with_app(key: str, action):
     """Выполняет действие с приложением; отказ объясняет ЧЕСТНО.
 
@@ -132,9 +159,18 @@ def with_app(key: str, action):
         processes = process_count(key)
         hint = ""
         if processes > 1:
-            hint = (" Вижу процессов %s: %d — похоже, остался скрытый экземпляр от "
-                    "прежнего запуска. Закрой лишние окна %s и повтори."
-                    % (title(key), processes, title(key)))
+            hint += (" Вижу процессов %s: %d — похоже, остался скрытый экземпляр от "
+                     "прежнего запуска. Закрой лишние окна %s и повтори."
+                     % (title(key), processes, title(key)))
+        # Заголовки окон — дешёвая правда: видно, открыт ли документ вообще и какой.
+        try:
+            titles = [item[2] for item in open_documents(key) if item[2].strip()]
+        except Exception:  # noqa: BLE001 — подсказка не важнее самого отказа
+            titles = []
+        if titles:
+            hint += " Открытые окна: %s." % ", ".join(titles[:3])
+        else:
+            hint += " Окна %s не вижу — похоже, документ не открыт." % title(key)
         raise LiveError(
             "%s запущено, но подключиться не удалось: %s.%s" % (title(key), error, hint)
         ) from error

@@ -115,11 +115,46 @@ function Find-Python {
     return ''
 }
 
+function Get-Uv {
+    <# Скачивает uv, если его нет ни в поставке, ни в системе.
+
+    Зачем: без uv установка требует СВОЙ Python 3.12 на машине, а у комплектного
+    Python Кары вырезан модуль venv. Живой случай 04.12.2026: владелец на другом
+    компьютере ставил Python руками — «из коробки» так быть не должно. uv — один
+    бинарник (~40 МБ), он сам скачает нужный CPython.
+    #>
+    param([string]$Into)
+    $target = Join-Path $Into 'uv.exe'
+    if (Test-Path -LiteralPath $target) { return $target }
+    $zip = Join-Path $env:TEMP 'kara-uv-windows.zip'
+    $url = 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip'
+    Write-Host "Скачиваю uv (один файл, ~40 МБ): $url" -ForegroundColor Cyan
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+        Expand-Archive -LiteralPath $zip -DestinationPath $Into -Force
+    } catch {
+        Write-Host "uv скачать не удалось: $($_.Exception.Message)" -ForegroundColor Red
+        return ''
+    } finally {
+        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
+    }
+    $found = Get-ChildItem -LiteralPath $Into -Recurse -Filter 'uv.exe' -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $found) { return '' }
+    if ($found.FullName -ne $target) { Move-Item -LiteralPath $found.FullName -Destination $target -Force }
+    Write-Host "uv готов: $target" -ForegroundColor Green
+    return $target
+}
+
 $script:Uv = Find-Uv -Hint $UvPath
 if ($script:Uv) {
     Write-Host "uv: $script:Uv" -ForegroundColor Cyan
 } else {
-    Write-Host 'uv не найден — ищу Python на этой машине.' -ForegroundColor Yellow
+    Write-Host 'uv не найден рядом — скачаю его сам, чтобы не требовать Python.' -ForegroundColor Yellow
+    $script:Uv = Get-Uv -Into $Dir
+    if (-not $script:Uv) {
+        Write-Host 'uv скачать не удалось — ищу Python на этой машине.' -ForegroundColor Yellow
+    }
 }
 
 $python = Find-Python -Hint $Python -Bundled $BundledPython

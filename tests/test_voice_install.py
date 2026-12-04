@@ -128,5 +128,38 @@ class VoicePacingTests(unittest.TestCase):
         self.assertIn("mark_text = getattr(client, \"last_spoken_text\"", text)
 
 
+class UvSelfDownloadTests(unittest.TestCase):
+    """uv должен СКАЧИВАТЬСЯ, если его нет: иначе нужен свой Python.
+
+    Живой случай 04.12.2026: владелец на другом компьютере ставил компоненты
+    Python руками, чтобы заработал локальный голос. Значит цепочка «uv нет →
+    нужен Python» — это и есть та поломка «из коробки».
+    """
+
+    def read(self, rel: str) -> str:
+        return (ROOT / rel).read_text(encoding="utf-8-sig")
+
+    def test_installer_downloads_uv_when_missing(self):
+        text = self.read("voice-local/install.ps1")
+        self.assertIn("function Get-Uv", text, "нет скачивания uv")
+        self.assertIn("uv-x86_64-pc-windows-msvc.zip", text, "не тот источник uv")
+        self.assertIn("$script:Uv = Get-Uv -Into $Dir", text, "скачивание не подключено")
+
+    def test_uv_is_tried_before_python(self):
+        text = self.read("voice-local/install.ps1")
+        uv_at = text.find("$script:Uv = Find-Uv -Hint $UvPath")
+        py_at = text.find("$python = Find-Python -Hint $Python -Bundled $BundledPython")
+        self.assertGreater(uv_at, 0)
+        self.assertGreater(py_at, 0)
+        self.assertLess(uv_at, py_at, "Python ищется раньше uv — снова потребуется свой Python")
+
+    def test_download_failure_does_not_break_install(self):
+        """Не скачалось — просто идём дальше искать Python, а не падаем."""
+        text = self.read("voice-local/install.ps1")
+        self.assertIn("uv скачать не удалось", text)
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()

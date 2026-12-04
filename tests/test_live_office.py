@@ -418,7 +418,66 @@ class ComplexTaskTests(KaraTestCase, unittest.TestCase):
         self.assertIn("read_document", text)
 
 
+class NoHiddenInstanceTests(KaraTestCase, unittest.TestCase):
+    """Скрытый экземпляр Office создавать НЕЛЬЗЯ.
+
+    Живой случай 04.12.2026: Harness через MCP писал в пустой НЕВИДИМЫЙ Excel —
+    его создавал мой же повтор с `New-Object -ComObject`, он перехватывал привязку,
+    и открытая владельцем книга оставалась нетронутой, а движок получал «книга не
+    открыта». Теперь повтора нет: честная причина вместо нового экземпляра.
+    """
+
+    def test_action_is_attempted_exactly_once(self):
+        calls = []
+
+        def action():
+            calls.append(1)
+            raise live.LiveError("Excel не отдал документ")
+
+        original_running = live_mod.running
+        live_mod.running = lambda key: True
+        try:
+            with self.assertRaises(live.LiveError) as caught:
+                live.with_app("excel", action)
+        finally:
+            live_mod.running = original_running
+        self.assertEqual(len(calls), 1, "была вторая попытка — она создаёт скрытый экземпляр")
+        self.assertIn("подключиться не удалось", str(caught.exception))
+
+    def test_hidden_instance_hint_when_several_processes(self):
+        """Несколько процессов — подсказываем про скрытый экземпляр."""
+
+        def action():
+            raise live.LiveError("Excel не отдал документ")
+
+        original_running = live_mod.running
+        original_count = live_mod.process_count
+        live_mod.running = lambda key: True
+        live_mod.process_count = lambda key: 3
+        try:
+            with self.assertRaises(live.LiveError) as caught:
+                live.with_app("excel", action)
+        finally:
+            live_mod.running = original_running
+            live_mod.process_count = original_count
+        text = str(caught.exception)
+        self.assertIn("3", text)
+        self.assertIn("скрытый экземпляр", text)
+
+    def test_powershell_is_taken_by_absolute_path_first(self):
+        """Имя из PATH может оказаться седьмой версией без GetActiveObject."""
+        text = (ROOT / "core" / "live_office.py").read_text(encoding="utf-8")
+        self.assertIn("WindowsPowerShell", text, "нет абсолютного пути к PowerShell 5.1")
+        absolute = text.find("system_51")
+        by_name = text.find('"powershell.exe", "pwsh.exe"')
+        self.assertGreater(absolute, 0)
+        self.assertGreater(by_name, 0)
+        self.assertLess(absolute, by_name, "PATH проверяется раньше абсолютного пути")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

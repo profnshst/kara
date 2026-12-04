@@ -51,11 +51,20 @@ class LiveError(Exception):
 
 
 def _powershell_exe():
-    """Windows PowerShell первым: GetActiveObject живёт именно там."""
+    """Windows PowerShell 5.1 СНАЧАЛА и по абсолютному пути: там GetActiveObject.
+
+    Живой случай 04.12.2026: у процесса с урезанным окружением (MCP-сервер Кары,
+    запущенный движком Harness) имя `powershell.exe` из PATH разрешалось в седьмую
+    версию, где `Marshal.GetActiveObject` нет — и офисные операции отказывали с
+    «GetActiveObject недоступен в этом PowerShell (pwsh 7)», хотя документ был
+    открыт. Поэтому сначала пробуем системный путь, а поиск по PATH — уже потом.
+    """
     global _POWERSHELL_CACHED
     if _POWERSHELL_CACHED is not None:
         return _POWERSHELL_CACHED or None
-    for candidate in ("powershell.exe", "pwsh.exe"):
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    system_51 = os.path.join(system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    for candidate in (system_51, "powershell.exe", "pwsh.exe"):
         try:
             subprocess.run(
                 [candidate, "-NoProfile", "-Command", "exit 0"],
@@ -67,6 +76,30 @@ def _powershell_exe():
             continue
     _POWERSHELL_CACHED = ""
     return None
+
+
+def process_count(key: str) -> int:
+    """Сколько процессов приложения запущено. Не смогли посчитать — 1.
+
+    Нужно, чтобы отличить «приложение не открыто» от «остался скрытый экземпляр»:
+    во втором случае виноват прежний запуск, и это надо сказать человеку.
+    """
+    exe = PROCESS_NAMES.get(key) or ""
+    if not exe:
+        return 1
+    try:
+        done = subprocess.run(
+            [_tasklist_exe(), "/NH", "/FO", "CSV"],
+            capture_output=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 1
+    if done.returncode != 0:
+        return 1
+    text = done.stdout.decode("cp866", "replace")
+    return sum(1 for line in text.splitlines() if exe.lower() in line.lower())
 
 
 def with_app(key: str, action):
@@ -89,17 +122,22 @@ def with_app(key: str, action):
                 "%s не запущен (процесса нет: %s) — открой документ и повтори."
                 % (title(key), _LAST_CHECK or "проверка не дала ответа")
             ) from error
-        # Процесс есть, а приложение не ответило: значит PowerShell без
-        # GetActiveObject. Второй попытке разрешаем подключиться через
-        # New-Object — при живом процессе он даёт работающий экземпляр, а не новый.
-        try:
-            _ALLOW_CREATE = True
-            return action()
-        except LiveError:
-            _log.info("Повтор с New-Object не помог (%s)", key)
-            raise error
-        finally:
-            _ALLOW_CREATE = False
+        # Процесс есть, а подключиться не вышло. СОЗДАВАТЬ экземпляр нельзя:
+        # `New-Object -ComObject` даёт НЕВИДИМОЕ приложение, оно перехватывает
+        # привязку, и все следующие вызовы видят пустой документ, а открытый
+        # остаётся нетронутым. Живой случай 04.12.2026: Harness через MCP писал
+        # в скрытый пустой Excel и получал «книга не открыта», хотя книга была
+        # открыта у владельца. Поэтому честно говорим причину и подсказываем,
+        # что делать, если экземпляров несколько.
+        processes = process_count(key)
+        hint = ""
+        if processes > 1:
+            hint = (" Вижу процессов %s: %d — похоже, остался скрытый экземпляр от "
+                    "прежнего запуска. Закрой лишние окна %s и повтори."
+                    % (title(key), processes, title(key)))
+        raise LiveError(
+            "%s запущено, но подключиться не удалось: %s.%s" % (title(key), error, hint)
+        ) from error
 
 
 def app_key(app: str) -> str:

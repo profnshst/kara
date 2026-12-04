@@ -225,10 +225,19 @@ def _run(script: str, target: str = "", payload: str = "",
     #: Excel (живой случай 03.12.2026: Excel закрыт, а info отдал running=True
     #: из ниоткуда). Создание разрешаем лишь когда процесс подтверждён.
     env["KARA_LIVE_ALLOW_CREATE"] = "1" if _ALLOW_CREATE else "0"
+    #: Скрипт запускаем ФАЙЛОМ (-File), а не текстом через -Command: внутри есть
+    #: здесь-строки с C# (привязка через окно), и в -Command PowerShell разбирает
+    #: их иначе. Живой случай 04.12.2026: тот же скрипт работал из файла и НЕ
+    #: работал из -Command. Файл — в UTF-8 с BOM (5.1 иначе читает cp1251).
+    script_handle, script_path = tempfile.mkstemp(prefix="kara_live_", suffix=".ps1")
+    os.close(script_handle)
+    with open(script_path, "w", encoding="utf-8-sig") as stream:
+        stream.write(script)
     started = time.monotonic()
     try:
         process = subprocess.Popen(
-            [exe, "-NoProfile", "-NonInteractive", "-Command", script],
+            [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", script_path],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
         )
         try:
@@ -316,20 +325,30 @@ def _read_temp(out: str) -> str:
 #: New-Object -ComObject. Второй безопасен именно потому, что вызывается ТОЛЬКО
 #: когда процесс приложения уже найден: COM отдаст работающий экземпляр, а не
 #: создаст новый пустой.
-_GET_APP = (
-    "function Get-KaraApp([string]$id) {"
-    "  try { return [Runtime.InteropServices.Marshal]::GetActiveObject($id) }"
-    "  catch {"
-    "    $m=$_.Exception.Message;"
-    "    if ($m -notlike '*GetActiveObject*') { throw }"
-    "    if ($env:KARA_LIVE_ALLOW_CREATE -ne '1') {"
-    "      throw ('Приложение запущено, но не отдаёт себя (' + $m + '). ' +"
-    "             'Так бывает у Excel, открытого из проводника: разверни окно Excel и повтори.')"
-    "    }"
-    "    return (New-Object -ComObject $id)"
-    "  }"
-    "};"
-)
+def _read_window_prelude() -> str:
+    """Привязка к запущенному Office: файл `window_attach.ps1` рядом с модулем.
+
+    Держим скрипт отдельным файлом, а не строкой в Python: его можно проверить
+    разбором PowerShell и он идёт в UTF-8 с BOM (иначе 5.1 читает cp1251, и
+    кириллица ломает строки — живой случай 04.12.2026). Если файла нет — работаем
+    простым `GetActiveObject`, чтобы модуль не отказал целиком.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "window_attach.ps1")
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            text = handle.read()
+    except OSError:
+        _log.warning("Файл привязки к Office не найден: %s", path)
+        return (
+            "function Get-KaraApp([string]$id) {"
+            "  try { return [Runtime.InteropServices.Marshal]::GetActiveObject($id) }"
+            "  catch { throw ('Приложение запущено, но не отдаёт себя: ' + $_.Exception.Message) }"
+            "};"
+        )
+    return text
+
+
+_GET_APP = _read_window_prelude()
 
 
 _WORD_INFO = (

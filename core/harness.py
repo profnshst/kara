@@ -21,7 +21,9 @@
 
 import json
 import os
+import pathlib
 import shutil
+import sys
 import subprocess
 import time
 
@@ -75,6 +77,8 @@ PROFILE = "headless"
 #: Полный доступ: движок работает без песочницы и без подтверждений (решение
 #: владельца 04.12.2026). Границы держим свои — рабочая папка и потолок времени.
 PERMISSION_MODE = "danger-full-access"
+#: Имя MCP-сервера офисных операций (инструменты станут mcp__kara-office__*).
+MCP_SERVER_NAME = "kara-office"
 
 
 def patch_text() -> str:
@@ -104,6 +108,36 @@ def patch_text() -> str:
         "  config:\n"
         "    provider: zvenoai\n"
         "    model: %s\n" % (BASE_URL, MODEL, MODEL)
+        + mcp_patch_text()
+    )
+
+
+def mcp_patch_text() -> str:
+    """Строка патча для MCP-сервера офисных операций Кары.
+
+    Зачем (шаг 2 плана владельца 04.12.2026): Harness правит ФАЙЛЫ, но не умеет
+    работать с ОТКРЫТЫМ документом — для этого нужен COM, а pywin32 в его Python
+    нет. У Кары же есть проверенный COM-слой (`core/live_office.py`), и мы
+    выставляем его наружу MCP-сервером (`core/office_mcp.py`). Инструменты у
+    движка появятся как `mcp__kara-office__office_write` и подобные.
+
+    Запускаем тем же Python, что у Кары, и из её же папки — тогда ничего не нужно
+    ни прописывать, ни доставлять: всё уже в поставке.
+    """
+    python = sys.executable or "python"
+    folder = str(pathlib.Path(__file__).resolve().parents[1])
+    return (
+        "- id: mcp-kara-office\n"
+        "  name: '@deepseek-ai/dsh-mcp-client'\n"
+        "  config:\n"
+        "    serverName: %s\n"
+        "    transport: stdio\n"
+        "    command: %s\n"
+        "    args: ['-B', '-m', 'core.office_mcp']\n"
+        "    cwd: %s\n"
+        "    toolCallTimeoutMs: 120000\n"
+        "    failOnStartupError: false\n"
+        % (MCP_SERVER_NAME, python, folder)
     )
 
 

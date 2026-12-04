@@ -23,6 +23,7 @@ import _kara_testbase  # noqa: E402
 from _kara_testbase import KaraTestCase  # noqa: E402
 
 from core import harness  # noqa: E402
+from core import live_office as live_mod  # noqa: E402
 from core.tools import harness_tool, office_live  # noqa: E402
 from core.tools.registry import REGISTRY  # noqa: E402
 
@@ -312,7 +313,84 @@ class StreamReportTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(resumed[resumed.index("--session-id") + 1], "s-42")
 
 
+class OfficeMcpTests(KaraTestCase, unittest.TestCase):
+    """MCP-сервер офисных операций: рукопожатие, список инструментов, честные отказы.
+
+    Шаг 2 плана владельца 04.12.2026: Harness правит файлы, но не умеет работать с
+    ОТКРЫТЫМ документом (нет pywin32), а у Кары есть проверенный COM-слой. Этот
+    сервер выставляет его наружу по протоколу MCP.
+    """
+
+    def run_server(self, requests):
+        import io
+        import json as json_mod
+
+        from core import office_mcp
+
+        payload = "\n".join(json_mod.dumps(item) for item in requests) + "\n"
+        out = io.StringIO()
+        office_mcp.serve(stdin=io.StringIO(payload), stdout=out)
+        return [json_mod.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_handshake_and_tool_list(self):
+        events = self.run_server([
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                        "clientInfo": {"name": "probe", "version": "1"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        ])
+        self.assertEqual(len(events), 2, "уведомлению отвечать не нужно")
+        self.assertEqual(events[0]["result"]["serverInfo"]["name"], "kara-office")
+        self.assertEqual(events[0]["result"]["protocolVersion"], "2024-11-05")
+        names = [tool["name"] for tool in events[1]["result"]["tools"]]
+        self.assertEqual(names, ["office_status", "office_read", "office_write"])
+
+    def test_write_without_app_is_an_honest_error(self):
+        """Нет Word — движок должен увидеть причину словами, а не пустоту."""
+        original = live_mod.running
+        live_mod.running = lambda app: False
+        try:
+            events = self.run_server([
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "office_write",
+                            "arguments": {"app": "word", "target": "end", "text": "проба"}}},
+            ])
+        finally:
+            live_mod.running = original
+        result = events[0]["result"]
+        self.assertTrue(result.get("isError"), "ошибка не помечена")
+        self.assertIn("не запущен", result["content"][0]["text"])
+
+    def test_unknown_tool_is_reported(self):
+        events = self.run_server([
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "нет_такого", "arguments": {}}},
+        ])
+        self.assertTrue(events[0]["result"].get("isError"))
+
+    def test_broken_line_does_not_kill_the_server(self):
+        import io
+        import json as json_mod
+
+        from core import office_mcp
+
+        payload = "не json\n" + json_mod.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}) + "\n"
+        out = io.StringIO()
+        office_mcp.serve(stdin=io.StringIO(payload), stdout=out)
+        events = [json_mod.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(events[0]["id"], 7, "сервер не пережил мусорную строку")
+
+    def test_patch_connects_the_server(self):
+        text = harness.patch_text()
+        self.assertIn("mcp-kara-office", text, "MCP-сервер не подключён к Harness")
+        self.assertIn("core.office_mcp", text, "не тот модуль сервера")
+        self.assertIn("serverName: kara-office", text)
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

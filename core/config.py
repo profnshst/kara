@@ -211,6 +211,7 @@ FIELD_NAMES = {
     "workdir": "Рабочая папка",
     "allow_outside_paths": "Выход из папки",
     "confirm_live_edit": "Спрашивать разрешение на запись в открытый документ",
+    "harness_enabled": "Подключить Harness (сложные задачи)",
     "model_complex": "Модель для сложных задач",
     "confirm_sound": "Звук при запросе разрешения",
     "cursor_mode": "Управление курсором",
@@ -340,6 +341,8 @@ DEFAULTS = {
     #: Спрашивать разрешение перед записью в ОТКРЫТЫЙ документ. Владелец
     #: может выключить (галочка в «Общих»), тогда Кара пишет сразу.
     "confirm_live_edit": True,
+    #: Подключён ли движок Harness для сложных задач (галочка в «Общих»).
+    "harness_enabled": False,
     #: Модель для многошаговых задач (со второго витка). Пусто — как основная.
     "model_complex": "moonshotai/kimi-k3",
     # Короткий системный сигнал, когда Кара показывает панель подтверждения:
@@ -568,7 +571,7 @@ def apply_settings(patch, base=None):
                 # Пустая строка — это «папка по умолчанию», а не ошибка;
                 # а вот число или список в файле настроек — уже мусор.
                 _log.warning("Рабочая папка в настройках не строка — оставляю прежнюю")
-        elif field in ("allow_outside_paths", "confirm_live_edit"):
+        elif field in ("allow_outside_paths", "confirm_live_edit", "harness_enabled"):
             v = _as_flag(raw)
             if v is None:
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]

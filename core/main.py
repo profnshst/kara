@@ -882,6 +882,11 @@ class Kara:
             from .tools import office_live as live_tools
 
             live_tools.register_live_office()
+            # Сложные многошаговые задачи — движку Harness (скрытое окружение,
+            # включается галочкой «Подключить Harness» в настройках).
+            from .tools import harness_tool
+
+            harness_tool.register_harness()
             # Скрипты (Code Mode): один сценарий вместо десятка вызовов модели.
             # Мост уже создан — передаём ему адрес и токен для дочернего процесса.
             from .tools import script as script_tools
@@ -3112,6 +3117,7 @@ class Kara:
                 "confirm_live_edit": bool(
                     self.settings.get("confirm_live_edit", True)
                 ),
+                "harness_enabled": bool(self.settings.get("harness_enabled", False)),
             },
         )
 
@@ -4102,6 +4108,7 @@ class Kara:
                     "confirm_live_edit": bool(
                         self.settings.get("confirm_live_edit", True)
                     ),
+                    "harness_enabled": bool(self.settings.get("harness_enabled", False)),
                 },
             )
         )

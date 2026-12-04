@@ -1055,6 +1055,39 @@ def _build_general_tab(frame, kara, loop):
         command=on_ask_toggle,
     ).grid(row=99, column=0, columnspan=2, sticky="w", pady=(10, 2))
 
+    # Подключение Harness: сложные многошаговые задачи уходят скрытому движку.
+    harness_var = tk.BooleanVar(value=bool(cur.get("harness_enabled", False)))
+
+    def on_harness_toggle() -> None:
+        from .config import apply_settings, save_settings
+
+        merged, errors = apply_settings(
+            {"harness_enabled": bool(harness_var.get())}, kara.settings
+        )
+        if errors:
+            _log.warning("Настройка Harness не сохранилась: %s", errors)
+            return
+        kara.settings = merged
+        try:
+            save_settings(merged)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Настройка Harness не сохранилась: %s", e.__class__.__name__)
+        from . import harness as harness_mod
+
+        if not harness_var.get():
+            note(kara, loop, "Harness отключён.")
+        elif harness_mod.available():
+            note(kara, loop, "Harness подключён.")
+        else:
+            note(kara, loop, "Harness включён, но движок не найден: %s." % harness_mod.missing_reason())
+
+    ttk.Checkbutton(
+        frame,
+        text="Подключить Harness (сложные задачи)",
+        variable=harness_var,
+        command=on_harness_toggle,
+    ).grid(row=100, column=0, columnspan=2, sticky="w", pady=(2, 2))
+
     fkeys = ["F%d" % i for i in range(1, 13)]
     letters = [c.upper() for c in CHAT_KEY_LETTERS]
     mouse_labels = [MOUSE_PTT_LABELS[4], MOUSE_PTT_LABELS[5], MOUSE_PTT_LABELS[0]]

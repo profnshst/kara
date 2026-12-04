@@ -15,6 +15,7 @@
 from .builtin import register_builtin  # noqa: F401,E402 — регистрация инструментов этапа 1
 from .sources import register_sources  # noqa: F401,E402 — «где это написано?» (task-118)
 from .office_live import register_live_office  # noqa: F401,E402 — работа в открытом Word/Excel
+from .harness_tool import register_harness  # noqa: F401,E402 — сложные задачи движку Harness
 from .registry import (  # noqa: F401
     MODE_ORDER,
     MODE_READ,

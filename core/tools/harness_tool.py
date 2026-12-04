@@ -10,9 +10,11 @@ Harness». Включается галочкой «Подключить Harness�
 скажет «взялась», а результат отдаст, когда движок закончит.
 """
 
-from .. import harness
+from .. import harness, log
 from .limits import READ_OUTPUT_LIMIT
 from .registry import MODE_SANDBOX, REGISTRY, ToolSpec, register
+
+_log = log.get("kara.tools.harness")
 
 #: Потолок времени прогона, который разрешаем запросить из инструмента.
 MAX_TIMEOUT = 3600.0
@@ -45,6 +47,9 @@ def register_harness() -> None:
     """Регистрирует инструмент (повторный вызов безопасен)."""
     if REGISTRY.get("harness_task") is not None:
         return
+    #: Пишем в журнал: без этой строки нельзя было понять, дошла ли регистрация
+    #: до живой Кары (живой случай 04.12.2026 — искали вслепую).
+    _log.info("Инструмент Harness зарегистрирован")
     register(
         ToolSpec(
             name="harness_task",

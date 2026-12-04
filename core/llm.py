@@ -600,6 +600,11 @@ DELEGATED_TOOLS = {
     "list_capabilities",
 }
 
+#: После скольких вызовов инструментов в ОДНОМ ходу напоминаем про Harness.
+#: Живой случай 04.12.2026: правило в инструкции не помогло — Кара продолжала
+#: делать всё своими инструментами по одному, поэтому напоминаем из ядра.
+HARNESS_NUDGE_AFTER = 6
+
 SEARCH_PROMPT = (
     "Ты — поисковый модуль голосового ассистента. Найди в интернете актуальную "
     "информацию по запросу. Ответь на русском, кратко (до 5 предложений), только "
@@ -1077,6 +1082,7 @@ class Llm:
         ]
         answer = ""
         asked_again = False
+        nudged = False
         # Витков на один больше, чем вызовов инструментов: переспрос («ответь
         # обычным текстом») — ОТДЕЛЬНЫЙ запрос, он не должен отнимать последний
         # виток. Иначе на последнем витке переспрос уходит в пустоту, цикл
@@ -1145,6 +1151,26 @@ class Llm:
                 draft = draft + [
                     {"role": "tool", "tool_call_id": call.id, "content": result}
                 ]
+            #: Работа затянулась своими инструментами — один раз за ход напоминаем
+            #: про Harness. На дешёвой модели правило в инструкции не срабатывало
+            #: (живой случай 04.12.2026: «пытается сама работать»), поэтому зовём
+            #: не уговором, а сообщением в переписке.
+            if not nudged and self._harness_ready():
+                used = sum(1 for item in draft if item.get("role") == "tool")
+                if used >= HARNESS_NUDGE_AFTER:
+                    nudged = True
+                    draft = draft + [
+                        {
+                            "role": "user",
+                            "content": (
+                                "Это уже %d шагов своими инструментами. Многошаговую задачу "
+                                "отдай harness_task — у него движок Harness, он планирует сам "
+                                "и работает с файлами целиком. Если он не подошёл, скажи "
+                                "владельцу, почему, и продолжай сама." % used
+                            ),
+                        }
+                    ]
+                    _log.info("Напоминаю про Harness после %d шагов", used)
             if self.tool_images:
                 # Инструмент может приложить картинку (скриншот страницы): отдаём
                 # её отдельным сообщением, чтобы модель действительно посмотрела.
@@ -1422,6 +1448,21 @@ class Llm:
             return str(provider() or "").strip()
         except Exception:  # noqa: BLE001 — папка не важнее ответа
             return ""
+
+    def _harness_ready(self) -> bool:
+        """Подключён ли Harness: галочка владельца и живой инструмент.
+
+        Настройку читаем через getattr: часть проверок собирает Llm без __init__.
+        """
+        settings = getattr(self, "_settings", None) or {}
+        if not settings.get("harness_enabled"):
+            return False
+        try:
+            from .tools import REGISTRY
+
+            return REGISTRY.get("harness_task") is not None
+        except Exception:  # noqa: BLE001 — без реестра просто не напоминаем
+            return False
 
     def _exec_tool(self, call) -> str:
         name = getattr(getattr(call, "function", None), "name", "")

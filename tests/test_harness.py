@@ -158,7 +158,80 @@ class PromptTests(KaraTestCase, unittest.TestCase):
         self.assertIn("harness_task", names)
 
 
+class NudgeTests(KaraTestCase, unittest.TestCase):
+    """Ядро само напоминает про Harness, если ход затянулся своими инструментами.
+
+    Живой случай 04.12.2026: правило в инструкции было, а Кара всё равно делала
+    сама («пытается сама работать») — на дешёвой модели уговор не сработал.
+    Поэтому напоминание идёт сообщением в переписке после нескольких шагов.
+    """
+
+    def _engine(self, responses):
+        from types import SimpleNamespace
+
+        from core import llm as llm_mod
+
+        requests = []
+
+        def make_response(calls):
+            call = SimpleNamespace(
+                id="c1",
+                function=SimpleNamespace(name="list_dir", arguments="{}"),
+            )
+            message = SimpleNamespace(content=None, tool_calls=[call] if calls else [])
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+        class Completions:
+            def create(self, **kwargs):
+                requests.append(kwargs)
+                if not responses:
+                    return make_response(False)
+                return make_response(responses.pop(0))
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+        engine = llm_mod.Llm({"harness_enabled": True})
+        engine._client = client
+        engine._exec_tool = lambda call: "ок"
+        engine._save_history = lambda: None
+        return engine, requests
+
+    def test_nudge_appears_after_six_steps(self):
+        engine, requests = self._engine([True] * 6)
+        engine.ask("собери сводку по папке")
+        nudged = [
+            item
+            for request in requests
+            for item in request.get("messages", [])
+            if item.get("role") == "user" and "harness_task" in str(item.get("content") or "")
+        ]
+        self.assertTrue(nudged, "ядро не напомнило про Harness")
+
+    def test_no_nudge_when_harness_is_off(self):
+        engine, requests = self._engine([True] * 6)
+        engine._settings = {"harness_enabled": False}
+        engine.ask("собери сводку по папке")
+        nudged = [
+            item
+            for request in requests
+            for item in request.get("messages", [])
+            if item.get("role") == "user" and "harness_task" in str(item.get("content") or "")
+        ]
+        self.assertEqual(nudged, [], "напоминание пришло при выключенной галочке")
+
+    def test_ready_requires_both_setting_and_tool(self):
+        from core import llm as llm_mod
+        from core.tools import harness_tool, office_live
+
+        office_live.register_live_office()
+        harness_tool.register_harness()
+        engine = llm_mod.Llm({"harness_enabled": True})
+        self.assertTrue(engine._harness_ready())
+        self.assertFalse(llm_mod.Llm({"harness_enabled": False})._harness_ready())
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

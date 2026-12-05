@@ -296,6 +296,10 @@ var confirm_recenter_left := 0
 #: Страховка: если отдельное окно вопроса не вышло вперёд за это время,
 #: показываем вопрос ПОВЕРХ АВАТАРА (он всегда наверху — владелец точно увидит).
 var confirm_fallback_left := 0
+#: Когда снова можно поднимать главное окно при открытом вопросе.
+#: Раньше подъём шёл КАЖДЫЙ КАДР: окно владельца выталкивалось наверх ~60 раз в
+#: секунду, и работать в других окнах было нельзя (аудит 05.12.2026).
+var confirm_wake_at := 0.0
 #: Слой внутри главного окна для такого показа.
 var confirm_layer: CanvasLayer
 #: Куда пишем, что случилось с окном вопроса (для разбора живых случаев).
@@ -459,6 +463,8 @@ func _exit_tree() -> void:
 	ws.close()
 
 func _unhandled_input(event: InputEvent) -> void:
+	if _confirm_escape_pressed(event):
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		var ev := event as InputEventKey
 		# Невидимое окно не должно ловить клавиши: иначе «спящая» Кара
@@ -2772,6 +2778,19 @@ func _confirm_fit(area: Rect2i) -> void:
 		confirm_win.size = Vector2i(width, height)
 
 
+func _confirm_escape_pressed(event: InputEvent) -> bool:
+	# Esc обязан отменять вопрос — безопасное действие. Раньше за это отвечал класс
+	# ConfirmEsc, который нигде не подключался (мёртвый код, аудит 05.12.2026),
+	# и клавиша не работала: помогала только кнопка «Отмена».
+	if confirm_panel == null or not confirm_panel.visible:
+		return false
+	if event is InputEventKey and event.pressed and not event.echo \
+			and event.keycode == KEY_ESCAPE:
+		_confirm_answer(false)
+		return true
+	return false
+
+
 func _confirm_wake_main() -> void:
 	# Вопрос нельзя показывать на свёрнутом окне: окно вопроса — ДОЧЕРНЕЕ окно
 	# аватара, и Windows убирает его вместе с родителем. Живой случай 03.12.2026:
@@ -2978,9 +2997,13 @@ func _confirm_tick() -> void:
 	# Ядро снимет ожидание по своему таймауту; панель убираем сами, чтобы она
 	# не висела с уже недействительным вопросом.
 	if confirm_panel != null and confirm_panel.visible:
-		# Пока вопрос не отвечен, он обязан оставаться на экране: если окно
-		# свернули (Win+D, панель задач, автозапуск) — поднимаем обратно.
-		_confirm_wake_main()
+		# Пока вопрос не отвечен, он обязан оставаться на экране: если окно свернули
+		# (Win+D, панель задач, автозапуск) — поднимаем обратно. Но НЕ каждый кадр:
+		# иначе окно владельца выталкивалось наверх ~60 раз в секунду.
+		var now := Time.get_ticks_msec() / 1000.0
+		if confirm_wake_at <= 0.0 or now >= confirm_wake_at:
+			confirm_wake_at = now + 2.0
+			_confirm_wake_main()
 	if confirm_fallback_left > 0:
 		confirm_fallback_left -= 1
 	if confirm_recenter_left > 0 and confirm_win != null and confirm_win.visible:

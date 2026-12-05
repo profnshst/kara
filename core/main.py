@@ -2181,6 +2181,11 @@ class Kara:
                     _log.warning("Озвучка не удалась: %s", e)
                     await self._send({"type": "chat_note", "text": answer})
         except asyncio.CancelledError:
+            #: Прерывание (barge-in) обязано ОТМЕНИТЬ озвучку, а не только
+            #: заглушить устройство: иначе поток продолжает кормить плеер и
+            #: досчитывается до конца (аудит 05.12.2026).
+            if speaking is not None and not speaking.done():
+                speaking.cancel()
             _log.info("Голосовой ход прерван")
             raise
         except asyncio.TimeoutError:
@@ -2327,7 +2332,10 @@ class Kara:
             return ("partial", audible)
         return ("ok", audible)
 
-    async def speak(self, text: str) -> None:
+    async def speak(self, text: str, only_file: bool = False) -> None:
+        #: only_file — пропустить поток и сразу синтезировать файлом. Нужно
+        #: speak_pieces, когда поток оборвался: добрать хвост, не повторяя уже
+        #: сказанное (аудит 05.12.2026: хвост ответа пропадал молча).
         """Озвучивает текст; всегда глушит звук, чистит mp3 и гасит состояние."""
         # Технический вывод инструментов вслух не читаем: синтез произносит
         # «h t t p s двоеточие слэш», а нужен короткий итог простыми словами.
@@ -2359,7 +2367,7 @@ class Kara:
             # Метод ищем через getattr: пути озвучки зовут и на лёгкой заглушке
             # Кары (проверки приёмки), где своих методов нет.
             stream_speak = getattr(self, "_stream_speak", None)
-            if stream_speak is not None:
+            if stream_speak is not None and not only_file:
                 outcome, played = await stream_speak(spoken, timer)
             else:
                 outcome, played = ("none", 0.0)
@@ -2468,6 +2476,16 @@ class Kara:
                 producer.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await producer
+        if outcome == "partial":
+            #: Поток оборвался внутри куска: хвост ответа нельзя терять молча —
+            #: добираем его файловым путём, как это делает speak (аудит 05.12.2026).
+            tail = (getattr(self.tts, "last_stream_remainder", "") or "").strip()
+            if tail:
+                _log.info("Озвучка: добираю остаток после обрыва (%d знаков)", len(tail))
+                try:
+                    await self.speak(tail, only_file=True)
+                except Exception as e:  # noqa: BLE001 — ответ важнее озвучки
+                    _log.warning("Остаток не озвучился: %s", e.__class__.__name__)
         return outcome in ("ok", "partial") and played > 0
 
     async def _queue_sentence(self, queue, sentence: str, details_seen: dict) -> None:

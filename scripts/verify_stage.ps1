@@ -17,7 +17,7 @@ if (-not (Test-Path -LiteralPath $stage)) {
 }
 
 # 1. Ядро: хеши файлов
-$srcFiles = Get-ChildItem (Join-Path $root 'core') -Filter '*.py' -File
+$srcFiles = Get-ChildItem (Join-Path $root 'core') -File | Where-Object { $_.Extension -in '.py', '.ps1' }
 foreach ($f in $srcFiles) {
   $dst = Join-Path $stage ('core\' + $f.Name)
   if (-not (Test-Path -LiteralPath $dst)) {
@@ -30,7 +30,7 @@ foreach ($f in $srcFiles) {
 }
 
 # 2. Лишние файлы ядра в стенде (старьё)
-foreach ($f in (Get-ChildItem (Join-Path $stage 'core') -Filter '*.py' -File -ErrorAction SilentlyContinue)) {
+foreach ($f in (Get-ChildItem (Join-Path $stage 'core') -File | Where-Object { $_.Extension -in '.py', '.ps1' } -ErrorAction SilentlyContinue)) {
   if (-not (Test-Path -LiteralPath (Join-Path $root ('core\' + $f.Name)))) {
     $problems += "лишний файл в стенде: core\$($f.Name)"
   }

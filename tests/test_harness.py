@@ -591,7 +591,48 @@ class AuditFixTests(KaraTestCase, unittest.TestCase):
         self.assertIn("os.unlink(script_path)", text, "временный скрипт не убирается")
 
 
+class DeferredAuditTests(KaraTestCase, unittest.TestCase):
+    """Отложенная очередь аудита 05.12.2026: хвост озвучки, окно вопроса, Esc, мелочи."""
+
+    def test_speech_tail_is_finished_after_a_break(self):
+        """2.5: хвост ответа не должен пропадать молча при обрыве потока."""
+        text = (ROOT / "core" / "main.py").read_text(encoding="utf-8")
+        self.assertIn("only_file: bool = False", text, "у speak нет режима «только файлом»")
+        self.assertIn("and not only_file", text, "поток всё ещё запускается при only_file")
+        self.assertIn('await self.speak(tail, only_file=True)', text,
+                      "остаток после обрыва не досинтезируется")
+
+    def test_confirm_window_is_not_raised_every_frame(self):
+        """2.6: окно владельца выталкивалось наверх ~60 раз в секунду."""
+        text = (ROOT / "preview" / "preview.gd").read_text(encoding="utf-8")
+        self.assertIn("confirm_wake_at", text, "нет троттлинга подъёма")
+        self.assertIn("now >= confirm_wake_at", text, "подъём не ограничен по времени")
+
+    def test_escape_cancels_the_question(self):
+        """Мёртвый ConfirmEsc не подключался, поэтому Esc не отменял вопрос."""
+        text = (ROOT / "preview" / "preview.gd").read_text(encoding="utf-8")
+        self.assertIn("func _confirm_escape_pressed", text, "нет обработчика Esc")
+        self.assertIn("KEY_ESCAPE", text)
+        self.assertIn("_confirm_answer(false)", text, "Esc не отменяет вопрос")
+
+    def test_dead_emotion_regex_is_gone(self):
+        text = (ROOT / "core" / "tts.py").read_text(encoding="utf-8")
+        self.assertNotIn("EMOTION_QUESTION_RE", text, "мёртвая переменная вернулась")
+
+    def test_stage_check_covers_powershell(self):
+        """Сверка стенда должна ловить и .ps1, иначе «файл забыли» не заметить."""
+        text = (ROOT / "scripts" / "verify_stage.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("'.ps1'", text, "verify_stage не сверяет .ps1")
+
+    def test_model_for_complex_tasks_has_a_ui(self):
+        text = (ROOT / "core" / "settings_ui.py").read_text(encoding="utf-8")
+        self.assertIn("model_complex", text, "настройки сложной модели нет в окне")
+        self.assertIn("complex_var", text, "нет выбора модели для сложных задач")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

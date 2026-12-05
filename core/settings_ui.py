@@ -1137,9 +1137,20 @@ def _build_general_tab(frame, kara, loop):
         # теряем — показываем идентификатор отдельным пунктом.
         model_labels.append(current_model)
     model_var = tk.StringVar(value=label_by_value.get(current_model, current_model))
+
+    #: Модель для многошаговых задач (мультивыбор из того же списка): раньше
+    #: настройка менялась только правкой settings.json — аудит 05.12.2026.
+    complex_labels = ["как основная"] + model_labels
+    complex_var = tk.StringVar(
+        value=label_by_value.get(str(cur.get("model_complex") or ""), "как основная")
+    )
     ttk.Combobox(
         frame, textvariable=model_var, values=model_labels, state="readonly", width=30
     ).grid(row=row, column=1, sticky="w", pady=(10, 4))
+    ttk.Label(frame, text="Модель для сложных задач:").grid(row=98, column=0, sticky="w", pady=4)
+    ttk.Combobox(
+        frame, textvariable=complex_var, values=complex_labels, state="readonly", width=30
+    ).grid(row=98, column=1, sticky="e", pady=4)
     ttk.Label(
         frame,
         text="Kimi K3 — дорогая проба: по ответу примерно в 19 раз дороже DeepSeek",
@@ -1401,6 +1412,9 @@ def _build_general_tab(frame, kara, loop):
             # Модель: подпись списка → значение настройки. Незнакомая подпись
             # (модель задана строкой в .env) сохраняется как пусто — «как в .env».
             "model": model_by_label.get(model_var.get(), ""),
+            #: «как основная» — пустое значение: тогда со второго витка берётся основная.
+            "model_complex": ("" if complex_var.get() == "как основная"
+                              else model_by_label.get(complex_var.get(), "")),
             "ptt_mouse": MOUSE_PTT_VALUES.get(vars_["ptt_mouse"].get(), 0),
             # Голос: подпись списка → значение настройки (off/fallback/always).
             # Непонятная подпись не сохраняется как мусор — остаётся «автоматически».

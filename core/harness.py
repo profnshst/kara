@@ -25,6 +25,8 @@ import pathlib
 import shutil
 import sys
 import subprocess
+import tempfile
+import threading
 import time
 
 from . import config, log, paths, secret
@@ -342,13 +344,17 @@ def run(task: str, workdir: str = "", timeout: float = DEFAULT_TIMEOUT,
     report = Report()
     started = time.monotonic()
     process = None
+    #: Ошибки движка пишем в файл: пайп stderr при переполнении блокирует процесс,
+    #: а мы в это время ждём stdout (аудит 05.12.2026).
+    errors_handle, errors_path = tempfile.mkstemp(prefix="kara_harness_err_", suffix=".log")
+    os.close(errors_handle)
     try:
         process = subprocess.Popen(
             command,
             cwd=folder,
             env=_environment(key),
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=open(errors_path, "wb"),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as e:
@@ -359,28 +365,43 @@ def run(task: str, workdir: str = "", timeout: float = DEFAULT_TIMEOUT,
         except Exception:  # noqa: BLE001 — учёт процесса не важнее прогона
             pass
     errors: list = []
+    #: Читаем поток событий отдельным потоком, а в основном ждём с ДЕДЛАЙНОМ: так
+    #: ловится и молчаливое зависание (движок ничего не пишет), и обрыв пайпа.
+    done = threading.Event()
+
+    def pump() -> None:
+        try:
+            for raw_line in process.stdout or []:
+                report.feed(raw_line.decode("utf-8", "replace"))
+        finally:
+            done.set()
+
+    threading.Thread(target=pump, daemon=True).start()
     try:
-        #: Читаем построчно: каждое событие — отдельная строка JSON.
-        for raw_line in process.stdout or []:
-            line = raw_line.decode("utf-8", "replace")
-            report.feed(line)
+        while not done.is_set():
             if time.monotonic() - started > timeout:
                 process.kill()
                 raise HarnessError(
-                    "Harness не уложился в %.0f с — задача слишком большая для одного прогона."
-                    % timeout
+                    "Harness не уложился в %.0f с — задача слишком большая для одного прогона "
+                    "(или движок молчит)." % timeout
                 )
-        errors = [
-            part.decode("utf-8", "replace").strip()
-            for part in (process.stderr.read() or b"").splitlines()
-            if part.strip()
-        ]
+            done.wait(0.1)
         process.wait(timeout=30)
+        try:
+            with open(errors_path, "r", encoding="utf-8", errors="replace") as stream:
+                errors = [line.strip() for line in stream if line.strip()]
+        except OSError:
+            errors = []
     except HarnessError:
         raise
     except Exception as e:  # noqa: BLE001 — прогон важнее подробностей
         raise HarnessError("Harness оборвался: %s" % e.__class__.__name__)
     finally:
+        if os.path.exists(errors_path):
+            try:
+                os.unlink(errors_path)
+            except OSError:
+                pass
         if on_done is not None:
             try:
                 on_done(process)

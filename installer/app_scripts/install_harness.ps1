@@ -83,7 +83,9 @@ if (-not $NodeHome -or -not (Test-Path (Join-Path $NodeHome 'node.exe'))) {
         if (-not (Test-Path -LiteralPath $Target)) {
             New-Item -ItemType Directory -Force -Path $Target | Out-Null
         }
-        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+        # -TimeoutSec обязателен: установщик ЖДЁТ эту задачу, и без потолка на
+        # медленной сети визард висел бы неопределённо долго (аудит 05.12.2026).
+        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 600
         Expand-Archive -LiteralPath $zip -DestinationPath $Target -Force
     } catch {
         Write-Host "Harness: Node скачать не удалось: $($_.Exception.Message)" -ForegroundColor Yellow

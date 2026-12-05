@@ -286,6 +286,11 @@ def _run(script: str, target: str = "", payload: str = "",
                 "идёт выделение мышью. Повтори чуть позже." % timeout
             )
     finally:
+        if script_path and os.path.exists(script_path):
+            try:
+                os.unlink(script_path)
+            except OSError:
+                pass
         if temp_path:
             try:
                 os.unlink(temp_path)

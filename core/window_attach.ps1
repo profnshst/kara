@@ -84,11 +84,11 @@ function Get-KaraExcelByWindow {
       # превращало это в «приложение не отдаёт себя» (живой случай 04.12.2026).
       $books = 0
       try { $books = [int]$app.Workbooks.Count } catch { }
-      $pid = [uint32]0
-      [void][KaraOle]::GetWindowThreadProcessId($main, [ref]$pid)
+      $procId = [uint32]0
+      [void][KaraOle]::GetWindowThreadProcessId($main, [ref]$procId)
       $title = New-Object Text.StringBuilder 512
       [void][KaraOle]::GetWindowText($main, $title, 512)
-      return @{ App = $app; Class = $pair.C; Hr = $hr; Pid = $pid; Title = $title.ToString() }
+      return @{ App = $app; Class = $pair.C; Hr = $hr; Pid = $procId; Title = $title.ToString() }
     }
   }
   return $null

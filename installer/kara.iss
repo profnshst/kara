@@ -76,7 +76,7 @@ Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.v
 ; Шелл выбираем в [Code]: pwsh 7, а если его нет — Windows PowerShell.
 Filename: "pwsh.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -UvPath ""{app}\tools\uv.exe"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist; Check: HasPowerShellSeven
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -UvPath ""{app}\tools\uv.exe"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait; Check: HasNoPowerShellSeven
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install_harness.ps1"" -InstallDir ""{app}"" -DataDir ""{localappdata}\Kara"""; StatusMsg: "Ставлю движок Harness..."; Flags: runhidden; Check: not IsTaskSelected('skipvoice')
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install_harness.ps1"" -InstallDir ""{app}"" -DataDir ""{localappdata}\Kara"""; StatusMsg: "Ставлю движок Harness..."; Flags: runhidden
 ; Локальный офисный движок (Word/Excel: формулы, PDF, страницы) скачивается при
 ; ПЕРВОМ обращении, и это выглядело как «Кара зависла» (жалоба владельца
 ; 30.11.2026: «тупит в Word и Excel»). Готовим заранее, отдельной задачей: отказ

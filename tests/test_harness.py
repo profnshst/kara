@@ -544,7 +544,56 @@ class InstallerTaskTests(KaraTestCase, unittest.TestCase):
             harness.executable = original_exe
 
 
+class AuditFixTests(KaraTestCase, unittest.TestCase):
+    """Правки по аудиту 05.12.2026: то, что ломало обещания и вешало установку."""
+
+    def test_call_ceiling_allows_long_tools(self):
+        """Потолок диспетчера не должен резать инструмент по его же таймауту."""
+        from core.tools import limits
+
+        self.assertGreaterEqual(limits.COMMAND_TIMEOUT_MAX, 1800.0,
+                                "долгая делегация снова упрётся в потолок вызова")
+
+    def test_model_wait_is_not_shorter_than_the_turn(self):
+        from core import main
+
+        self.assertGreaterEqual(main.LLM_TIMEOUT, 300.0,
+                                "ожидание модели короче бюджета хода")
+
+    def test_stderr_goes_to_a_file_and_reading_has_a_deadline(self):
+        """Аудит 2.4: пайп stderr переполняется и вешает движок; молчание не ловилось."""
+        text = (ROOT / "core" / "harness.py").read_text(encoding="utf-8")
+        self.assertIn("kara_harness_err_", text, "stderr не уводится в файл")
+        self.assertNotIn("stderr=subprocess.PIPE", text, "stderr всё ещё в пайпе")
+        self.assertIn("threading.Thread", text, "нет потока чтения")
+        self.assertIn("done.wait(", text, "нет дедлайна на молчание движка")
+
+    def test_powershell_prelude_has_no_readonly_pid(self):
+        """Аудит 2.3: $pid в PowerShell только для чтения — вызов COM падал."""
+        text = (ROOT / "core" / "window_attach.ps1").read_text(encoding="utf-8-sig")
+        self.assertNotIn("$pid", text, "$pid остался")
+        self.assertIn("$procId", text)
+
+    def test_installer_has_no_unknown_task_reference(self):
+        """Аудит 2.1: Check ссылался на таск skipvoice, которого нет в [Tasks]."""
+        text = (ROOT / "installer" / "kara.iss").read_text(encoding="utf-8-sig")
+        self.assertNotIn("skipvoice", text, "ссылка на несуществующий таск вернулась")
+        self.assertIn("install_harness.ps1", text)
+
+    def test_download_has_a_timeout(self):
+        text = (ROOT / "installer" / "app_scripts" / "install_harness.ps1").read_text(
+            encoding="utf-8-sig")
+        self.assertIn("-TimeoutSec", text, "скачивание без потолка повесит визард")
+
+    def test_temp_script_is_removed(self):
+        """Аудит 2.9: каждый офисный вызов оставлял .ps1 в %TEMP%."""
+        text = (ROOT / "core" / "live_office.py").read_text(encoding="utf-8")
+        self.assertIn("os.unlink(script_path)", text, "временный скрипт не убирается")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

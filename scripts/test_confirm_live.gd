@@ -40,7 +40,7 @@ func _process(_delta: float) -> bool:
 		scene._confirm_show({
 			"id": "live-check",
 			"text": "Кара просит разрешение выполнить команду: Get-ChildItem -Path C:\\Users\\user\\Documents\\Кара\\отчёты -Recurse -Filter *.docx | Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-30) } | Sort-Object LastWriteTime -Descending | Select-Object -First 20 | Export-Csv -Path C:\\Users\\user\\Documents\\Кара\\отчёты\\список.csv -Encoding UTF8 — записать этот файл в папку отчётов?"})
-		var win: Window = scene.confirm_panel
+		var win: Control = scene.confirm_panel
 		var screen_id: int = scene._confirm_target_screen()
 		var area := DisplayServer.screen_get_usable_rect(screen_id)
 		var want := area.position + Vector2i(
@@ -76,7 +76,7 @@ func _process(_delta: float) -> bool:
 			scene.confirm_ok_btn.text, scene.confirm_ok_btn.get_rect(),
 			scene.confirm_no_btn.text, scene.confirm_no_btn.get_rect()])
 		print("ОКНО аватара: размер=%s | панель внутри окна=%s" % [
-			scene.size, panel.get_global_rect()])
+			scene.get_window().size, panel.get_global_rect()])
 	if frames == 90:
 		print("ГЛАВНОЕ ОКНО после вопроса: режим=%d видимо=%s | вопрос видно=%s" % [
 			DisplayServer.window_get_mode(), scene.win_visible, scene.confirm_panel.visible])

@@ -53,7 +53,6 @@ const MOUTH_HOLD_S := 0.08
 const CONFIRM_ARM_S := 0.3
 #: Размер всплывающего окна вопроса. Достаточно широко, чтобы длинное
 #: описание пути переносилось, а не обрезалось.
-const CONFIRM_WIN_SIZE := Vector2i(520, 200)
 #: Отступ внутри окна вопроса и высота кнопок — из них считается нужная
 #: высота окна по тексту (reset_size() для этого не годится).
 const CONFIRM_MARGIN := 14
@@ -289,20 +288,14 @@ var chat_file_btn: Button
 var chat_file_dialog: FileDialog
 #: Панель подтверждения («Разрешить»/«Отмена») и её состояние.
 #: Всплывающее окно вопроса (отдельное от чата и аватара).
-var confirm_win: Window
 #: Сколько кадров ещё подправлять позицию окна вопроса (менеджеры окон
 #: применяют своё размещение уже после показа).
-var confirm_recenter_left := 0
-#: Страховка: если отдельное окно вопроса не вышло вперёд за это время,
-#: показываем вопрос ПОВЕРХ АВАТАРА (он всегда наверху — владелец точно увидит).
-var confirm_fallback_left := 0
 #: Когда снова можно поднимать главное окно при открытом вопросе.
 #: Раньше подъём шёл КАЖДЫЙ КАДР: окно владельца выталкивалось наверх ~60 раз в
 #: секунду, и работать в других окнах было нельзя (аудит 05.12.2026).
 var confirm_wake_at := 0.0
 #: Слой внутри главного окна для такого показа.
 var confirm_layer: CanvasLayer
-#: Куда пишем, что случилось с окном вопроса (для разбора живых случаев).
 var confirm_log_path := ""
 
 var confirm_panel: Panel
@@ -2673,22 +2666,6 @@ func _chat_files_dropped(files: PackedStringArray) -> void:
 	_chat_refresh_attach()
 
 
-class ConfirmEsc:
-	# Esc внутри всплывающего окна: у него свой Viewport, клавиши туда не
-	# доходят из главного окна — поэтому обработчик живёт здесь.
-	extends Control
-
-	var on_cancel: Callable = Callable()
-
-	func _ready() -> void:
-		set_process_unhandled_input(true)
-		mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-	func _unhandled_input(event: InputEvent) -> void:
-		if event.is_action_pressed("ui_cancel"):
-			accept_event()
-			if on_cancel.is_valid():
-				on_cancel.call()
 
 
 func _build_confirm_panel(parent: Control) -> void:
@@ -2735,47 +2712,10 @@ func _build_confirm_panel(parent: Control) -> void:
 	confirm_panel.add_child(confirm_no_btn)
 
 
-func _build_confirm_esc() -> Control:
-	# Esc = отмена. Отдельное окно получает клавиши САМО (у него свой Viewport),
-	# поэтому обработчик живёт на узле внутри него, а не в главном окне.
-	var handler := ConfirmEsc.new()
-	handler.on_cancel = func() -> void: _confirm_answer(false)
-	return handler
 
 
-func _confirm_target_screen() -> int:
-	# Экран под КУРСОРОМ, а не под аватаром: владелец работает там, где мышь, и
-	# именно там он увидит вопрос. Мониторы бывают разного разрешения и с разной
-	# панелью задач — поэтому у каждого спрашиваем ЕГО рабочую область.
-	# Если курсор не попал ни в один экран (бывает сразу после переключения),
-	# берём экран аватара.
-	var mouse := DisplayServer.mouse_get_position()
-	for id in DisplayServer.get_screen_count():
-		if DisplayServer.screen_get_usable_rect(id).has_point(mouse):
-			return id
-	return DisplayServer.window_get_current_screen()
 
 
-func _confirm_fit(area: Rect2i) -> void:
-	# Размер по содержимому и с оглядкой на экран: длинный путь в вопросе или
-	# крупный системный шрифт не должны обрезаться, а на маленьком мониторе окно
-	# не должно вылезать за рабочую область.
-	#
-	# reset_size() здесь НЕ годится: на PanelContainer он даёт окно 1×1 — высота
-	# считается по тексту вручную (проверено живьём 03.12.2026: окно схлопнулось).
-	var width := mini(CONFIRM_WIN_SIZE.x, maxi(area.size.x - 40, 320))
-	var font := confirm_label.get_theme_font("font")
-	var font_size := confirm_label.get_theme_font_size("font_size")
-	var inner := maxi(width - 2 * CONFIRM_MARGIN, 160)
-	var text_size := font.get_multiline_string_size(
-		confirm_label.text, HORIZONTAL_ALIGNMENT_LEFT, inner, font_size
-	)
-	#: Текст + отступы + ряд кнопок с промежутком.
-	var needed := int(ceil(text_size.y)) + 2 * CONFIRM_MARGIN + 10 + CONFIRM_BUTTON_H + 8
-	var height := clampi(maxi(needed, CONFIRM_WIN_SIZE.y), CONFIRM_WIN_SIZE.y,
-		maxi(area.size.y - 40, CONFIRM_WIN_SIZE.y))
-	if confirm_win.size != Vector2i(width, height):
-		confirm_win.size = Vector2i(width, height)
 
 
 func _confirm_escape_pressed(event: InputEvent) -> bool:
@@ -2866,35 +2806,8 @@ func _confirm_show_over_avatar() -> void:
 		confirm_panel.position, confirm_panel.size])
 
 
-func _confirm_popup_center() -> void:
-	# Центр ЭКРАНА, а не окна аватара: аватар может стоять в углу, а решение
-	# должно быть там, где владелец его увидит.
-	#
-	# Порядок важен: сначала показываем окно, и только ПОТОМ ставим позицию.
-	# Если поставить её до popup(), оконный менеджер (и правило transient —
-	# «дочернее окно рядом с родителем») переставит окно сам: живая проверка
-	# 03.12.2026 показала (40, 350) вместо центра (1020, 589) при экране
-	# 2560×1379.
-	if confirm_win == null:
-		return
-	confirm_win.popup()
-	confirm_recenter_left = 3
-	_confirm_recenter()
 
 
-func _confirm_recenter() -> void:
-	# Пересчитываем место и размер КАЖДЫЙ раз: экран под курсором мог смениться
-	# (владелец перешёл на другой монитор), а размер — измениться от текста.
-	if confirm_win == null or not confirm_win.visible:
-		return
-	var area := DisplayServer.screen_get_usable_rect(_confirm_target_screen())
-	_confirm_fit(area)
-	var target := area.position + Vector2i(
-		maxi((area.size.x - confirm_win.size.x) / 2, 0),
-		maxi((area.size.y - confirm_win.size.y) / 2, 0),
-	)
-	if (confirm_win.position - target).length() > 2.0:
-		confirm_win.position = target
 
 
 func _wrap_question(text: String, limit: int = 58) -> String:
@@ -2950,8 +2863,7 @@ func _confirm_show(msg: Dictionary) -> void:
 	# в это место экрана, пока окно поднималось.
 	if confirm_no_btn != null:
 		confirm_no_btn.grab_focus()
-	confirm_fallback_left = 36
-	_confirm_note("вопрос показан: панель видна=%s режим главного=%d" % [
+		_confirm_note("вопрос показан: панель видна=%s режим главного=%d" % [
 		confirm_panel.visible, DisplayServer.window_get_mode()])
 	confirm_deadline = Time.get_ticks_msec() / 1000.0 + CONFIRM_UI_TIMEOUT
 
@@ -3004,11 +2916,6 @@ func _confirm_tick() -> void:
 		if confirm_wake_at <= 0.0 or now >= confirm_wake_at:
 			confirm_wake_at = now + 2.0
 			_confirm_wake_main()
-	if confirm_fallback_left > 0:
-		confirm_fallback_left -= 1
-	if confirm_recenter_left > 0 and confirm_win != null and confirm_win.visible:
-		confirm_recenter_left -= 1
-		_confirm_recenter()
 	if confirm_panel != null and confirm_panel.visible and confirm_deadline > 0.0:
 		if Time.get_ticks_msec() / 1000.0 > confirm_deadline:
 			_confirm_hide()

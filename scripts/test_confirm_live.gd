@@ -76,7 +76,7 @@ func _process(_delta: float) -> bool:
 			scene.confirm_ok_btn.text, scene.confirm_ok_btn.get_rect(),
 			scene.confirm_no_btn.text, scene.confirm_no_btn.get_rect()])
 		print("ОКНО аватара: размер=%s | панель внутри окна=%s" % [
-			scene.get_window().size, panel.get_global_rect()])
+			Vector2(scene.get_window().size), panel.get_global_rect()])
 	if frames == 90:
 		print("ГЛАВНОЕ ОКНО после вопроса: режим=%d видимо=%s | вопрос видно=%s" % [
 			DisplayServer.window_get_mode(), scene.win_visible, scene.confirm_panel.visible])

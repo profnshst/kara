@@ -41,6 +41,9 @@ func _process(_delta: float) -> bool:
 			"id": "live-check",
 			"text": "Кара просит разрешение выполнить команду: Get-ChildItem -Path C:\\Users\\user\\Documents\\Кара\\отчёты -Recurse -Filter *.docx | Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-30) } | Sort-Object LastWriteTime -Descending | Select-Object -First 20 | Export-Csv -Path C:\\Users\\user\\Documents\\Кара\\отчёты\\список.csv -Encoding UTF8 — записать этот файл в папку отчётов?"})
 		var win: Control = scene.confirm_panel
+		# Вопрос показывается ПОВЕРХ АВАТАРА, поэтому ориентируемся на экран
+		# главного окна, а не на курсор (прежний _confirm_target_screen удалён).
+		var screen_id: int = DisplayServer.window_get_current_screen()
 		var area := DisplayServer.screen_get_usable_rect(screen_id)
 		var want := Vector2(area.position) + Vector2(
 			maxi((area.size.x - win.size.x) / 2, 0), maxi((area.size.y - win.size.y) / 2, 0))

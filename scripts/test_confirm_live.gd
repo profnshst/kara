@@ -43,7 +43,7 @@ func _process(_delta: float) -> bool:
 		var win: Control = scene.confirm_panel
 		var screen_id: int = scene._confirm_target_screen()
 		var area := DisplayServer.screen_get_usable_rect(screen_id)
-		var want := area.position + Vector2i(
+		var want := Vector2(area.position) + Vector2(
 			maxi((area.size.x - win.size.x) / 2, 0), maxi((area.size.y - win.size.y) / 2, 0))
 		print("ЭКРАНОВ %d | курсор %s -> экран %d %s" % [
 			DisplayServer.get_screen_count(), DisplayServer.mouse_get_position(), screen_id, area])

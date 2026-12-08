@@ -247,6 +247,11 @@ class Report:
         self.steps = 0
         self.tools: list = []
         self.files: list = []
+        #: Что именно менялось: (инструмент, путь, размер куска). Нужно, чтобы Кара
+        #: ВИДЕЛА правки, а не узнавала о них задним числом (симптом 2, 08.12.2026).
+        self.changes: list = []
+        #: Ошибки движка (stderr): без них «почему упало» не объяснить (симптом 4).
+        self.errors: list = []
         self.texts: list = []
         self.answer = ""
         self.tokens = 0
@@ -278,6 +283,7 @@ class Report:
             target = _target_of(event.get("input"))
             if target and name in ("write", "edit", "create", "patch"):
                 self.files.append(target)
+                self.changes.append((name, target, _size_of(event.get("input"))))
         elif kind == "tool_result":
             if str(event.get("status") or "") not in ("", "ok", "success"):
                 self.failed.append(str(event.get("result") or "")[:200])
@@ -293,6 +299,36 @@ class Report:
             if isinstance(reason, dict) and reason.get("kind"):
                 self.reason = str(reason.get("kind"))
 
+    def changes_text(self) -> str:
+        """Что именно менялось: по каждой правке инструмент, путь и размер."""
+        if not self.changes:
+            return ""
+        lines = []
+        seen = set()
+        for tool, path, size in self.changes:
+            mark = "%s|%s" % (tool, path)
+            if mark in seen:
+                continue
+            seen.add(mark)
+            tail = (" — %d знаков" % size) if size else ""
+            lines.append("- %s: %s%s" % (tool, path, tail))
+        return "\n".join(lines[:12])
+
+    def failure_text(self) -> str:
+        """Почему не вышло: ошибки инструментов, итог движка и его собственные строки.
+
+        Без этого Кара получала только «не готово» и не могла сформулировать запрос
+        точнее (симптом 4, 08.12.2026).
+        """
+        parts = []
+        if self.reason and self.reason != "completed":
+            parts.append("итог движка: %s" % self.reason)
+        for item in self.failed[:5]:
+            parts.append("ошибка инструмента: %s" % str(item).strip()[:200])
+        for item in self.errors[-5:]:
+            parts.append(str(item).strip()[:200])
+        return "\n".join(part for part in parts if part)
+
     def summary(self) -> str:
         """Короткая сводка для Кары: что сделано и чем продолжить."""
         parts = ["шагов: %d" % self.steps]
@@ -307,6 +343,18 @@ class Report:
         if self.session:
             parts.append("продолжить можно так: session=%s" % self.session)
         return "; ".join(parts)
+
+
+def _size_of(payload) -> int:
+    """Насколько крупная правка: сколько знаков передал движок в вызове."""
+    if not isinstance(payload, dict):
+        return 0
+    total = 0
+    for key in ("content", "text", "new_string", "newText", "patch", "diff"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            total += len(value)
+    return total
 
 
 def _target_of(payload) -> str:
@@ -407,6 +455,7 @@ def run(task: str, workdir: str = "", timeout: float = DEFAULT_TIMEOUT,
                 on_done(process)
             except Exception:  # noqa: BLE001
                 pass
+    report.errors = list(errors)
     report.seconds = time.monotonic() - started
     _log.info(
         "Harness: код %s за %.1f с, шагов %d, файлов %d, токенов %d",

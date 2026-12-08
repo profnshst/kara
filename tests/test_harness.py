@@ -630,7 +630,74 @@ class DeferredAuditTests(KaraTestCase, unittest.TestCase):
         self.assertIn("complex_var", text, "нет выбора модели для сложных задач")
 
 
+class FeedbackTests(KaraTestCase, unittest.TestCase):
+    """Обратная связь Каре: что изменилось и почему не вышло (симптомы 2 и 4).
+
+    Жалобы Кары 08.12.2026: «правки кода чую только задним числом» и «получаю итог,
+    но не понимаю, что пошло не так, — трудно сформулировать запрос точнее».
+    """
+
+    def report(self):
+        from core import harness
+
+        report = harness.Report()
+        report.steps = 3
+        report.answer = "готово"
+        report.reason = "completed"
+        report.changes = [("write", "C:/tmp/a.py", 120), ("edit", "C:/tmp/b.py", 8)]
+        report.seconds = 12.5
+        return report
+
+    def test_changes_are_listed(self):
+        text = self.report().changes_text()
+        self.assertIn("write: C:/tmp/a.py", text)
+        self.assertIn("120 знаков", text, "размер правки не показан")
+        self.assertIn("edit: C:/tmp/b.py", text)
+
+    def test_changes_are_not_duplicated(self):
+        from core import harness
+
+        report = self.report()
+        report.changes.append(("write", "C:/tmp/a.py", 120))
+        self.assertEqual(report.changes_text().count("C:/tmp/a.py"), 1)
+
+    def test_failure_text_explains_why(self):
+        from core import harness
+
+        report = harness.Report()
+        report.reason = "failed"
+        report.failed = ["нет файла probe.txt"]
+        report.errors = ["npm warn: install-scripts"]
+        text = report.failure_text()
+        self.assertIn("failed", text)
+        self.assertIn("нет файла probe.txt", text)
+        self.assertIn("npm warn", text)
+
+    def test_successful_run_has_no_failure_text(self):
+        self.assertEqual(self.report().failure_text(), "")
+
+    def test_report_keeps_engine_errors(self):
+        text = (ROOT / "core" / "harness.py").read_text(encoding="utf-8")
+        self.assertIn("report.errors = list(errors)", text, "ошибки движка теряются")
+
+    def test_tool_answer_has_sections(self):
+        from core.tools import harness_tool
+
+        text = (ROOT / "core" / "tools" / "harness_tool.py").read_text(encoding="utf-8")
+        for section in ("Что изменилось", "Почему могло не выйти", "Что делал"):
+            self.assertIn(section, text, "в ответе нет раздела «%s»" % section)
+
+    def test_prompt_requires_structure_and_retry(self):
+        from core import llm
+
+        text = llm.SYSTEM_PROMPT
+        self.assertIn("СТРУКТУРНО", text, "нет требования к постановке")
+        self.assertIn("НЕ начинай", text, "не сказано, что делать при отклонении")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

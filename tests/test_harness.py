@@ -695,7 +695,32 @@ class FeedbackTests(KaraTestCase, unittest.TestCase):
         self.assertIn("НЕ начинай", text, "не сказано, что делать при отклонении")
 
 
+class EmptyPromiseTests(KaraTestCase, unittest.TestCase):
+    """«Отдаю Харнессу» без вызова — задача не сделана (живой случай 09.12.2026).
+
+    Владелец: «посмотри причину невыполнения последней задачи». Оказалось: Кара
+    объявила делегацию словами, инструмент не вызвала, ход закрылся — и задача
+    осталась невыполненной. Напоминание ядра допускало такое толкование.
+    """
+
+    def test_nudge_demands_a_real_call(self):
+        from core import llm
+
+        text = (ROOT / "core" / "llm.py").read_text(encoding="utf-8")
+        self.assertIn("ВЫЗОВИ harness_task ПРЯМО СЕЙЧАС", text, "напоминание не требует вызова")
+        self.assertIn("без вызова инструмента задачу", text, "не сказано, что обещание бесполезно")
+
+    def test_prompt_says_a_promise_is_not_a_call(self):
+        from core import llm as llm_mod
+
+        text = llm_mod.SYSTEM_PROMPT
+        self.assertIn("Обещание", text, "в инструкции нет правила про обещание")
+        self.assertIn("вызывай инструмент сразу", text)
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

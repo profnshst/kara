@@ -55,6 +55,7 @@ from .config import (
 from .llm import Llm
 from .mic import Mic, remove as remove_wav
 from .mousehook import MousePtt
+from . import stt as stt_mod
 from .stt import Stt
 from .tray import start_tray
 from .tts import Tts, remove as remove_mp3
@@ -1984,13 +1985,15 @@ class Kara:
         lock = getattr(self, "_stt_lock", None)
         if lock is None:
             # Лёгкая заглушка в проверках: замка нет, создаём разово.
-            _log.info("Загружаю Whisper (%s)…", WHISPER_MODEL)
-            self.stt = Stt(WHISPER_MODEL, WHISPER_DEVICE, WHISPER_COMPUTE)
+            model, device, compute = stt_mod.resolve(getattr(self, "settings", None))
+            _log.info("Загружаю Whisper (%s, %s/%s)…", model, device, compute)
+            self.stt = Stt(model, device, compute)
             return self.stt
         with lock:
             if self.stt is None:
-                _log.info("Загружаю Whisper (%s)…", WHISPER_MODEL)
-                self.stt = Stt(WHISPER_MODEL, WHISPER_DEVICE, WHISPER_COMPUTE)
+                model, device, compute = stt_mod.resolve(getattr(self, "settings", None))
+                _log.info("Загружаю Whisper (%s, %s/%s)…", model, device, compute)
+                self.stt = Stt(model, device, compute)
         return self.stt
 
     async def transcribe(self, path: str) -> str:

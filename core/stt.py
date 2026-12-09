@@ -3,6 +3,8 @@ import re
 import threading
 import time
 
+import subprocess
+
 import numpy
 
 #: faster-whisper импортируется ЛЕНИВО (см. Stt.__init__): ctranslate2 и av
@@ -104,6 +106,58 @@ def fix_name(text: str) -> str:
     )
     return _ALWAYS_RE.sub(_name_case, text)
 
+
+
+def _gpu_memory_gb() -> float:
+    """Объём видеопамяти NVIDIA в ГБ; 0.0 — карты нет или nvidia-smi молчит."""
+    try:
+        done = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    if done.returncode != 0:
+        return 0.0
+    text = (done.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+    try:
+        return float(text[0].strip()) / 1024.0
+    except (IndexError, ValueError):
+        return 0.0
+
+
+def resolve(settings=None) -> tuple:
+    """Что использовать для распознавания: (модель, устройство, точность).
+
+    Пусто/auto — подбираем ПО КОМПЬЮТЕРУ. Владелец 09.12.2026: «Кара может
+    оказаться и на слабом компьютере» — поэтому настройка, а не зашитое значение:
+    без видеокарты остаётся small на процессоре, с картой берётся крупная модель.
+
+    Точность на видеокарте — int8_float32: у Pascal (GTX 10xx) fp16 медленный,
+    и «int8_float16» там только вредит.
+    """
+    values = settings or {}
+    device = str(values.get("stt_device") or "auto").strip().lower()
+    model = str(values.get("stt_model") or "").strip().lower()
+    compute = str(values.get("stt_compute") or "auto").strip().lower()
+    if device not in ("cpu", "cuda"):
+        device = "auto"
+    memory = _gpu_memory_gb()
+    if device == "auto":
+        device = "cuda" if memory > 0 else "cpu"
+    if device == "cuda" and memory <= 0:
+        # Просили видеокарту, а её нет: честно падаем на процессор, а не в отказ.
+        _log.warning("Распознавание: просили видеокарту, но её нет — считаю на процессоре")
+        device = "cpu"
+    if not model:
+        if device == "cuda":
+            model = "large-v3" if memory >= 6 else "medium"
+        else:
+            model = "small"
+    if compute not in ("int8", "int8_float16", "int8_float32", "float32"):
+        compute = "int8_float32" if device == "cuda" else "int8"
+    return model, device, compute
 
 class Stt:
     #: Предел ожидания распознавания: экземпляр может переопределить.

@@ -206,6 +206,9 @@ FIELD_NAMES = {
     "voice_id_enabled": "Узнавать хозяина по голосу",
     "ignore_other_voices": "Реагировать только на хозяина",
     "voice_threshold_low": "Порог «чужой»",
+    "stt_model": "Модель распознавания",
+    "stt_device": "Считать распознавание",
+    "stt_compute": "Точность распознавания",
     "voice_threshold_high": "Порог «свой»",
     "access_mode": "Доступ Кары",
     "workdir": "Рабочая папка",
@@ -312,6 +315,15 @@ def workdir_root_problem(value: str) -> str:
     return ""
 
 
+#: Что можно выбрать для распознавания речи. Пусто/auto — подобрать по компьютеру:
+#: видеокарта есть — cuda и модель побольше, нет — процессор и small. Владелец
+#: 09.12.2026: «Кара может оказаться и на слабом компьютере» — поэтому выбор её.
+STT_CHOICES = {
+    "stt_model": ("", "small", "medium", "large-v3"),
+    "stt_device": ("auto", "cpu", "cuda"),
+    "stt_compute": ("auto", "int8", "int8_float16", "float32"),
+}
+
 DEFAULTS = {
     "ptt_key": PTT_KEY,
     "see_hotkey": SEE_HOTKEY,
@@ -326,6 +338,12 @@ DEFAULTS = {
     # Включает ТОЛЬКО пользователь (трей/настройки), модель — нет.
     "ignore_other_voices": False,
     # Границы косинусной близости: ниже нижней — чужой, выше верхней — свой.
+    #: Распознавание речи. Пусто/auto — подобрать по компьютеру (видеокарта и её
+    #: объём). Владелец 09.12.2026: «Кара может оказаться и на слабом компьютере»
+    #: — поэтому это НАСТРОЙКА, а не зашитое под одно железо значение.
+    "stt_model": "",
+    "stt_device": "auto",
+    "stt_compute": "auto",
     "voice_threshold_low": VOICE_THRESHOLD_LOW,
     "voice_threshold_high": VOICE_THRESHOLD_HIGH,
     # Доступ инструментов (команды и файлы). Режим переключает ТОЛЬКО пользователь
@@ -577,6 +595,17 @@ def apply_settings(patch, base=None):
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]
             else:
                 s[field] = v
+        elif field in ("stt_model", "stt_device", "stt_compute"):
+            #: Строка из известного набора. Незнакомое значение — не отказ, а «авто»:
+            #: опечатка в файле настроек не должна лишать человека распознавания.
+            text = str(raw or "").strip()
+            if text and text not in STT_CHOICES.get(field, ()):
+                _log.warning(
+                    "%s: незнакомое значение «%s» — беру авто",
+                    FIELD_NAMES.get(field, field), text,
+                )
+                text = ""
+            s[field] = text
         elif field == "model":
             # Модель из списка MODEL_CHOICES; пусто — «как в .env». Чужое
             # значение не применяем: владелец видит ошибку, а не молча прежнюю

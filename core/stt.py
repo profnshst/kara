@@ -127,6 +127,33 @@ def _gpu_memory_gb() -> float:
         return 0.0
 
 
+def _has_cuda_libs() -> bool:
+    """Есть ли у CTranslate2 библиотеки CUDA (cuBLAS и cuDNN).
+
+    Torch со своей CUDA здесь НЕ помогает: распознавание идёт через CTranslate2, и
+    ему нужны именно эти библиотеки. Их отсутствие — самая частая причина, по
+    которой «карта есть, а считает процессор».
+    """
+    import importlib.util
+
+    for name in ("nvidia.cublas", "nvidia.cudnn"):
+        try:
+            if importlib.util.find_spec(name) is None:
+                return False
+        except (ImportError, ModuleNotFoundError, ValueError):
+            #: Нет даже родительского пакета `nvidia` — значит библиотек нет.
+            #: ВАЖНО: find_spec в этом случае БРОСАЕТ исключение, а не возвращает
+            #: None (поймано живьём 10.12.2026) — без этой ловушки проверка
+            #: уронила бы запуск распознавания целиком.
+            return False
+    return True
+
+
+def _cuda_ready() -> bool:
+    """Готов ли GPU-путь распознавания: есть карта И библиотеки CUDA."""
+    return _gpu_memory_gb() > 0 and _has_cuda_libs()
+
+
 def resolve(settings=None) -> tuple:
     """Что использовать для распознавания: (модель, устройство, точность).
 
@@ -144,12 +171,22 @@ def resolve(settings=None) -> tuple:
     if device not in ("cpu", "cuda"):
         device = "auto"
     memory = _gpu_memory_gb()
+    ready = _cuda_ready()
     if device == "auto":
-        device = "cuda" if memory > 0 else "cpu"
-    if device == "cuda" and memory <= 0:
-        # Просили видеокарту, а её нет: честно падаем на процессор, а не в отказ.
-        _log.warning("Распознавание: просили видеокарту, но её нет — считаю на процессоре")
+        device = "cuda" if ready else "cpu"
+    if device == "cuda" and not ready:
+        #: Просили видеокарту, но GPU-путь не готов (нет карты или нет библиотек
+        #: CUDA для CTranslate2): считаем на процессоре — и тогда берём модель
+        #: поменьше, иначе распознавание становится в разы медленнее и не
+        #: укладывается в предел («не расслышала», живой случай 10.12.2026).
+        _log.warning(
+            "Распознавание: видеокарта недоступна для CTranslate2 "
+            "(карта %.1f ГБ, библиотеки CUDA: %s) — считаю на процессоре",
+            memory, "есть" if _has_cuda_libs() else "нет",
+        )
         device = "cpu"
+        if not model:
+            model = "small"
     if not model:
         if device == "cuda":
             model = "large-v3" if memory >= 6 else "medium"
@@ -191,6 +228,14 @@ class Stt:
                 break
             except Exception as e:
                 if dev != "cpu":
+                    #: Откатываемся на процессор — и берём модель поменьше: с крупной
+                    #: распознавание не укладывается в предел и Кара «не расслышит».
+                    if model_size in ("medium", "large-v2", "large-v3"):
+                        _log.warning(
+                            "Распознавание: %s на процессоре слишком медленная — беру small",
+                            model_size,
+                        )
+                        model_size = "small"
                     # GPU-путь недоступен — это норма, а не поломка: на машине без
                     # тензорных ядер (GTX 1070 Ti, Pascal) он и не заработает.
                     # Раньше здесь был WARNING, и журнал выглядел как сбой.

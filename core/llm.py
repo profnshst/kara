@@ -1,4 +1,5 @@
 import json
+import time
 import os
 import re
 
@@ -712,6 +713,20 @@ class _StreamedMessage:
         self.tool_calls = tool_calls
 
 
+def _is_rate_limit(error) -> bool:
+    """Ограничение скорости ли это: код 429 или слово rate_limit в тексте.
+
+    Шлюз отдаёт это как ошибку провайдера («Provider error (rate_limit, upstream
+    429)»), поэтому смотрим и на код, и на текст: у разных клиентов по-разному.
+    """
+    if getattr(error, "status_code", None) == 429:
+        return True
+    if getattr(error, "code", None) == 429:
+        return True
+    text = str(error).lower()
+    return "rate_limit" in text or "429" in text or "too many requests" in text
+
+
 class Llm:
     def __init__(self, settings=None):
         self._api_key = ZVENOAI_API_KEY
@@ -1055,7 +1070,7 @@ class Llm:
         только у запроса, в котором основная не ответила.
         """
         try:
-            return self._create(**kwargs)
+            return self._create_with_rate_limit_retry(**kwargs)
         except Exception as error:  # noqa: BLE001 — решение о повторе ниже
             fallback = str(ZVENOAI_MODEL_FALLBACK or "").strip()
             if not fallback or fallback == kwargs.get("model"):
@@ -1066,6 +1081,32 @@ class Llm:
                 fallback,
             )
             return self._create(**{**kwargs, "model": fallback})
+
+    #: Сколько раз повторяем и сколько ждём, когда провайдер просит сбавить темп.
+    RATE_LIMIT_RETRIES = 2
+    RATE_LIMIT_PAUSE = 1.5
+
+    def _create_with_rate_limit_retry(self, **kwargs):
+        """Запрос с повтором, если провайдер ответил «слишком часто».
+
+        Живой случай 11.12.2026: vision-запрос со скриншотом получил
+        `rate_limit, upstream 429`, и ход закончился ошибкой — хотя лимит скорости
+        обычно снимается за секунду-две. Повторяем ТОЛЬКО на лимит: прочие ошибки
+        идут дальше без задержки, чтобы не тормозить настоящие поломки.
+        """
+        pause = self.RATE_LIMIT_PAUSE
+        for attempt in range(self.RATE_LIMIT_RETRIES + 1):
+            try:
+                return self._create(**kwargs)
+            except Exception as error:  # noqa: BLE001 — решение о повторе ниже
+                if attempt >= self.RATE_LIMIT_RETRIES or not _is_rate_limit(error):
+                    raise
+                _log.warning(
+                    "Провайдер просит сбавить темп (%s) — повтор %d из %d через %.1f с",
+                    type(error).__name__, attempt + 1, self.RATE_LIMIT_RETRIES, pause,
+                )
+                time.sleep(pause)
+                pause *= 2
 
     def ask(self, text: str, image_b64=None, images=None, extra_text=None, ts=None,
             on_delta=None) -> str:

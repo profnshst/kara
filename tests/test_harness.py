@@ -757,7 +757,69 @@ class ModelChoiceTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(engine.complex_model, "deepseek/deepseek-v4-flash-vision-exp")
 
 
+class RateLimitRetryTests(KaraTestCase, unittest.TestCase):
+    """Лимит скорости провайдера — не повод терять ход (живой случай 11.12.2026).
+
+    Vision-запрос со скриншотом получил `rate_limit, upstream 429`, и ход закончился
+    ошибкой, хотя лимит снимается за секунду-две. Теперь запрос повторяется.
+    """
+
+    def engine(self, calls, fail_times, error):
+        from types import SimpleNamespace
+
+        from core import llm as llm_mod
+
+        state = {"n": 0}
+
+        def create(**kwargs):
+            state["n"] += 1
+            calls.append(kwargs)
+            if state["n"] <= fail_times:
+                raise error
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content="ок", tool_calls=[]))])
+
+        engine = llm_mod.Llm({"model": "deepseek/deepseek-v4.1-flash"})
+        engine._create = create
+        engine.RATE_LIMIT_PAUSE = 0.0        #: в проверке не спим
+        engine._save_history = lambda: None
+        return engine, state
+
+    def test_rate_limit_is_retried(self):
+        error = RuntimeError("Provider error (rate_limit, upstream 429): Provider returned error")
+        engine, state = self.engine([], 2, error)
+        answer = engine._create_with_fallback(model="m", messages=[], stream=False)
+        self.assertTrue(answer)
+        self.assertEqual(state["n"], 3, "повторов не было")
+
+    def test_other_errors_are_not_retried(self):
+        """Прочие ошибки повторяем НЕ мы: их обрабатывает переход на запасную модель.
+
+        Поэтому проверяем именно повтор: у него контракт узкий — только лимит.
+        """
+        engine, state = self.engine([], 5, RuntimeError("нет сети"))
+        with self.assertRaises(RuntimeError):
+            engine._create_with_rate_limit_retry(model="m", messages=[], stream=False)
+        self.assertEqual(state["n"], 1, "повторяем только лимит скорости")
+
+    def test_rate_limit_retry_is_inside_the_fallback_path(self):
+        """Убеждаемся, что общий путь запросов действительно идёт через повтор."""
+        source = (ROOT / "core" / "llm.py").read_text(encoding="utf-8")
+        self.assertIn("return self._create_with_rate_limit_retry(**kwargs)", source,
+                      "повтор не подключён к общему пути")
+
+    def test_rate_limit_detection(self):
+        from core import llm as llm_mod
+
+        self.assertTrue(llm_mod._is_rate_limit(RuntimeError("upstream 429")))
+        self.assertTrue(llm_mod._is_rate_limit(RuntimeError("rate_limit")))
+        self.assertFalse(llm_mod._is_rate_limit(RuntimeError("invalid api key")))
+        self.assertFalse(llm_mod._is_rate_limit(RuntimeError("плохой запрос")))
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

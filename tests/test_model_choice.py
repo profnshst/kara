@@ -22,12 +22,15 @@ from core import llm as llm_mod  # noqa: E402
 
 
 class ModelChoiceConfigTests(KaraTestCase, unittest.TestCase):
-    def test_three_models_are_offered(self):
+    def test_models_are_offered(self):
+        #: 11.12.2026: владелец попросил добавить модель со зрением — Кара смотрит на
+        #: экран, а зрительной в списке не было. Список стал из четырёх.
         values = [value for value, _label in config.MODEL_CHOICES]
         self.assertEqual(
             values,
             [
                 "deepseek/deepseek-v4.1-flash",
+                "deepseek/deepseek-v4-flash-vision-exp",
                 "z-ai/glm-5.3-flash",
                 "moonshotai/kimi-k3",
             ],

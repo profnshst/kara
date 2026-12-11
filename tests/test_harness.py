@@ -718,7 +718,48 @@ class EmptyPromiseTests(KaraTestCase, unittest.TestCase):
         self.assertIn("вызывай инструмент сразу", text)
 
 
+class ModelChoiceTests(KaraTestCase, unittest.TestCase):
+    """Список моделей и «сложная» модель (решение владельца 11.12.2026).
+
+    Владелец: «есть ли смысл держать модель для сложных задач? может, добавить
+    deepseek-v4-flash-vision-exp». Она со зрением (Кара смотрит на экран), из той же
+    семьи, что проверенная основная. А дорогая K3 стояла по умолчанию без
+    доказанной пользы — за неё платили ×6 на каждом многошаговом ходу.
+    """
+
+    def test_the_model_with_vision_is_offered(self):
+        from core import config
+
+        self.assertIn("deepseek/deepseek-v4-flash-vision-exp", config.MODEL_VALUES,
+                      "модели со зрением нет в списке")
+        labels = " ".join(label for _, label in config.MODEL_CHOICES).lower()
+        self.assertIn("зрени", labels, "в подписи не сказано, что модель видит экран")
+
+    def test_complex_model_is_not_expensive_by_default(self):
+        from core import config
+
+        self.assertEqual(config.DEFAULTS.get("model_complex"), "",
+                         "дорогая модель снова оказалась значением по умолчанию")
+
+    def test_empty_complex_means_the_main_model(self):
+        from core import llm
+
+        engine = llm.Llm({"model": "deepseek/deepseek-v4.1-flash", "model_complex": ""})
+        self.assertEqual(engine.complex_model, "")
+        source = (ROOT / "core" / "llm.py").read_text(encoding="utf-8")
+        self.assertIn("complex_model or self.model", source,
+                      "пустое значение не откатывается на основную модель")
+
+    def test_vision_model_can_be_chosen_explicitly(self):
+        from core import llm
+
+        engine = llm.Llm({"model_complex": "deepseek/deepseek-v4-flash-vision-exp"})
+        self.assertEqual(engine.complex_model, "deepseek/deepseek-v4-flash-vision-exp")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

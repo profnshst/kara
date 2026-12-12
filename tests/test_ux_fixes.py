@@ -1244,7 +1244,7 @@ class BridgeSanitizerTests(unittest.TestCase):
 class FileSearchTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     """read_document: полный путь и вложенные папки.
 
-    Живая проверка 04.11.2026: файл «Документы\\Личное\\Иванова_ТН_Портфолио_на_1л.docx»
+    Живая проверка 04.11.2026: файл «Документы\\Личное\\Иванова_АС_Портфолио_на_1л.docx»
     по имени не находился — поиск смотрел только корень известных папок.
     """
 
@@ -1256,10 +1256,10 @@ class FileSearchTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_finds_file_in_nested_folder(self):
         deep = self.tempdir / "Личное"
         deep.mkdir()
-        target = deep / "Иванова_ТН_Портфолио_на_1л.docx"
+        target = deep / "Иванова_АС_Портфолио_на_1л.docx"
         target.write_text("x", encoding="utf-8")
         kara = self.make_kara(self.tempdir)
-        path, err = kara._resolve_file("Иванова_ТН_Портфолио_на_1л.docx", {".docx"})
+        path, err = kara._resolve_file("Иванова_АС_Портфолио_на_1л.docx", {".docx"})
         self.assertIsNotNone(path, err)
         self.assertEqual(Path(path).name, target.name)
 

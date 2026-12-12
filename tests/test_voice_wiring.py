@@ -47,7 +47,7 @@ class FakeVoiceId:
         data_dir=None,
         enabled=True,
         verdict=NONE,
-        name="Хозяин",
+        name="Олег",
         score=0.92,
         delay=0.0,
     ):
@@ -125,7 +125,7 @@ class FakeVoiceId:
         return "Забыла голос: %s" % name
 
 
-def fake_module(verdict=NONE, name="Хозяин", score=0.92, delay=0.0):
+def fake_module(verdict=NONE, name="Олег", score=0.92, delay=0.0):
     """Модуль-заглушка core.voice_id с тем же публичным интерфейсом."""
 
     def make_id(**kwargs):
@@ -290,7 +290,7 @@ class VoiceFlowTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
         """
         kara = await self.run_turn(OWNER)
         text = kara._speaker_text()
-        self.assertIn("Хозяин", text)
+        self.assertIn("Олег", text)
         self.assertNotIn("хозяин", text.lower())
 
     async def test_other_with_ignore_voice_blocked(self):
@@ -382,7 +382,7 @@ class VoiceFlowTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_enrollment_recording_is_not_a_command(self):
         kara = self.make_kara(fake_module(OWNER))
         kara.settings["voice_id_enabled"] = False
-        kara._enroll = {"name": "Хозяин", "samples": [], "deadline": 0.0}
+        kara._enroll = {"name": "Олег", "samples": [], "deadline": 0.0}
         kara.voice_id_instance = lambda: FakeVoiceId()
         with mock.patch.object(main_mod, "remove_wav", lambda path: None):
             await kara.voice_turn(self.wav_path())
@@ -392,7 +392,7 @@ class VoiceFlowTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
 
     async def test_text_turn_clears_speaker(self):
         kara = self.make_kara(fake_module(OWNER))
-        kara._speaker = SimpleNamespace(verdict=OWNER, name="Хозяин", score=0.9)
+        kara._speaker = SimpleNamespace(verdict=OWNER, name="Олег", score=0.9)
         kara._user_asked = False
         kara._tools = lambda: _no_dispatcher()
 
@@ -446,10 +446,10 @@ class PromptBlockTests(VoiceTestCase, unittest.TestCase):
         self.assertNotIn("Кто обращается", llm._system_prompt())
 
     def test_owner_text_has_profile_name(self):
-        kara = self.make_kara(fake_module(OWNER, name="Хозяин"))
-        kara._speaker = SimpleNamespace(verdict=OWNER, name="Хозяин", score=0.88)
+        kara = self.make_kara(fake_module(OWNER, name="Олег"))
+        kara._speaker = SimpleNamespace(verdict=OWNER, name="Олег", score=0.88)
         text = kara._speaker_text()
-        self.assertIn("Хозяин", text)
+        self.assertIn("Олег", text)
         # «Хозяин» тут был бы неправдой: профилей два, и вердикт owner означает
         # лишь «совпал с одним из сохранённых» (жалоба владельца 18.11.2026).
         self.assertNotIn("хозяин", text.lower())
@@ -640,10 +640,10 @@ class VoiceToolTests(VoiceTestCase, unittest.TestCase):
 
     def test_status_with_profiles(self):
         self.instance._profiles = [
-            {"name": "Хозяин", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
+            {"name": "Олег", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
         ]
         text = voice_tools.voice_profile({"action": "status"})
-        self.assertIn("Хозяин", text)
+        self.assertIn("Олег", text)
         self.assertIn("3 зап", text)
 
     def test_status_reports_unavailable_engine(self):
@@ -653,13 +653,13 @@ class VoiceToolTests(VoiceTestCase, unittest.TestCase):
     def test_list_empty_and_filled(self):
         self.assertEqual(voice_tools.voice_profile({"action": "list"}), "Записанных голосов нет.")
         self.instance._profiles = [
-            {"name": "Хозяин", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
+            {"name": "Олег", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
         ]
-        self.assertIn("Хозяин", voice_tools.voice_profile({"action": "list"}))
+        self.assertIn("Олег", voice_tools.voice_profile({"action": "list"}))
 
     def test_forget(self):
         self.instance._profiles = [
-            {"name": "Хозяин", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
+            {"name": voice_tools.DEFAULT_NAME, "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
         ]
         text = voice_tools.voice_profile({"action": "forget"})
         self.assertIn("Забыла голос", text)
@@ -672,10 +672,10 @@ class VoiceToolTests(VoiceTestCase, unittest.TestCase):
     def test_enroll_file_builds_profile(self):
         paths = [str(write_wav(self.tempdir / ("проба%d.wav" % index))) for index in range(3)]
         text = voice_tools.voice_profile(
-            {"action": "enroll_file", "name": "Хозяин", "paths": paths}
+            {"action": "enroll_file", "name": "Олег", "paths": paths}
         )
         self.assertIn("Запомнила голос", text)
-        self.assertEqual(self.instance.enrolled, [("Хозяин", 3)])
+        self.assertEqual(self.instance.enrolled, [("Олег", 3)])
 
     def test_enroll_file_defaults_name(self):
         paths = [str(write_wav(self.tempdir / "проба.wav"))]
@@ -708,9 +708,9 @@ class VoiceToolTests(VoiceTestCase, unittest.TestCase):
                 start_voice_enrollment=lambda name: asked.append(name) or "Начала запись",
             )
         )
-        text = voice_tools.voice_profile({"action": "enroll", "name": "Хозяин"})
+        text = voice_tools.voice_profile({"action": "enroll", "name": "Олег"})
         self.assertIn("Начала запись", text)
-        self.assertEqual(asked, ["Хозяин"])
+        self.assertEqual(asked, ["Олег"])
 
     def test_enroll_without_core(self):
         voice_tools.set_core(None)
@@ -799,13 +799,13 @@ class VoiceSettingsUiTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
 
         kara = self.make_tray_kara()
         kara.voice_instance._profiles = [
-            {"name": "Хозяин", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
+            {"name": "Олег", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
         ]
         settings_ui.do_show_voices(kara, asyncio.get_running_loop())
         await asyncio.sleep(0.1)
         blocks = [item for item in kara.bridge.sent if item.get("type") == "chat_show"]
         self.assertTrue(blocks, "список профилей не ушёл в окно")
-        self.assertIn("Хозяин", blocks[-1]["text"])
+        self.assertIn("Олег", blocks[-1]["text"])
         self.assertIn("voice", blocks[-1]["text"], "нужен путь к каталогу профилей")
 
     async def test_forget_asks_confirmation_and_deletes(self):
@@ -813,20 +813,20 @@ class VoiceSettingsUiTests(VoiceTestCase, unittest.IsolatedAsyncioTestCase):
 
         kara = self.make_tray_kara()
         kara.voice_instance._profiles = [
-            {"name": "Хозяин", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
+            {"name": "Олег", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
         ]
         with mock.patch.object(settings_ui, "ask_yes_no", lambda *a: True), mock.patch(
             "threading.Thread", ImmediateThread
         ):
             settings_ui.do_forget_voices(kara, asyncio.get_running_loop())
-        self.assertEqual(kara.voice_instance.forgotten, ["Хозяин"])
+        self.assertEqual(kara.voice_instance.forgotten, ["Олег"])
 
     async def test_forget_declined_keeps_profile(self):
         from core import settings_ui
 
         kara = self.make_tray_kara()
         kara.voice_instance._profiles = [
-            {"name": "Хозяин", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
+            {"name": "Олег", "samples": 3, "created": "2026-11-06T08:00:00+03:00"}
         ]
         with mock.patch.object(settings_ui, "ask_yes_no", lambda *a: False), mock.patch(
             "threading.Thread", ImmediateThread

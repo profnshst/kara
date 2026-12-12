@@ -2,7 +2,7 @@
 
 Живая жалоба владельца 18.11.2026: «Путает» — Кара принимала жену за него.
 Причина оказалась в вердикте: `owner` означает «голос уверенно совпал с одним из
-СОХРАНЁННЫХ ПРОФИЛЕЙ», а не «говорит хозяин». Профилей два (Хозяин и Анна),
+СОХРАНЁННЫХ ПРОФИЛЕЙ», а не «говорит хозяин». Профилей два (Олег и Анна),
 вердикт считается по абсолютному сходству, поэтому говорящая Анна получала
 вердикт `owner`, и промпт уходил с противоречием:
 
@@ -42,8 +42,8 @@ def kara_with(speaker):
 
 class SpeakerTextTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def test_owner_profile_is_named_by_person(self):
-        text = kara_with(match("owner", "Хозяин", 0.78))._speaker_text()
-        self.assertIn("Хозяин", text)
+        text = kara_with(match("owner", "Олег", 0.78))._speaker_text()
+        self.assertIn("Олег", text)
         self.assertNotIn("хозяин", text.lower(), "нельзя звать хозяином любого опознанного")
 
     def test_wife_is_named_and_not_called_the_owner(self):
@@ -54,7 +54,7 @@ class SpeakerTextTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertIn("не переноси", text, "нужен прямой запрет переносить чужие факты")
 
     def test_facts_of_other_people_are_not_transferred(self):
-        for name in ("Хозяин", "Анна"):
+        for name in ("Олег", "Анна"):
             with self.subTest(name=name):
                 text = kara_with(match("owner", name, 0.80))._speaker_text()
                 self.assertIn(name, text)
@@ -138,8 +138,8 @@ class SpeakerBriefTests(_kara_testbase.KaraTestCase, unittest.TestCase):
 
     def test_owner_brief_names_the_person(self):
         self.assertEqual(
-            kara_with(match("owner", "Хозяин", 0.74))._speaker_brief(),
-            "говорит Хозяин",
+            kara_with(match("owner", "Олег", 0.74))._speaker_brief(),
+            "говорит Олег",
         )
 
     def test_wife_brief_names_her(self):
@@ -149,8 +149,8 @@ class SpeakerBriefTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         )
 
     def test_unsure_brief_is_marked_as_a_guess(self):
-        brief = kara_with(match("unsure", "Хозяин", 0.55))._speaker_brief()
-        self.assertIn("Хозяин", brief)
+        brief = kara_with(match("unsure", "Олег", 0.55))._speaker_brief()
+        self.assertIn("Олег", brief)
         self.assertIn("неуверенно", brief)
 
     def test_silent_cases(self):
@@ -177,9 +177,9 @@ class RequestMarkTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         )["content"]
 
     def test_time_and_speaker_are_both_in_the_mark(self):
-        text = self.message(match("owner", "Хозяин", 0.74))
+        text = self.message(match("owner", "Олег", 0.74))
         self.assertIn("18.11.2026 22:32", text)
-        self.assertIn("говорит Хозяин", text)
+        self.assertIn("говорит Олег", text)
         self.assertTrue(text.endswith("мне тоже понравился третий вариант"))
 
     def test_without_speaker_only_time_stays(self):
@@ -214,8 +214,8 @@ class ClockMarkTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         from core import clock
 
         self.assertEqual(
-            clock.mark("текст", "2026-11-18T22:32:00+03:00", "говорит Хозяин"),
-            "(18.11.2026 22:32, говорит Хозяин) текст",
+            clock.mark("текст", "2026-11-18T22:32:00+03:00", "говорит Олег"),
+            "(18.11.2026 22:32, говорит Олег) текст",
         )
 
     def test_empty_note_is_not_shown(self):

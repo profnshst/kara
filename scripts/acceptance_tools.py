@@ -134,12 +134,12 @@ async def main() -> int:
         # --- 1. память ------------------------------------------------------
         print("\n1. память: прошу запомнить факт")
         before = (data / "memory.md").read_text(encoding="utf-8") if (data / "memory.md").exists() else ""
-        await api.ask("Запомни, пожалуйста: меня зовут Хозяин, и я предпочитаю краткие ответы.")
+        await api.ask("Запомни, пожалуйста: меня зовут Олег, и я предпочитаю краткие ответы.")
         memory = (data / "memory.md").read_text(encoding="utf-8") if (data / "memory.md").exists() else ""
         check(
             "память: факт записан",
-            "Хозяин" in memory and memory != before,
-            preview([line for line in memory.splitlines() if "Хозяин" in line] or memory),
+            "Олег" in memory and memory != before,
+            preview([line for line in memory.splitlines() if "Олег" in line] or memory),
         )
         check(
             "память: в окне видно, что запомнила",

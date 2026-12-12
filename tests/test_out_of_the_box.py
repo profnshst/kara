@@ -56,12 +56,18 @@ TEXT_EXTS = {
     ".cmd", ".tscn", ".godot", ".import", ".example", ".ini", ".yml", ".yaml",
 }
 
+#: Пути нашей машины вычисляются от текущего пользователя и корня проекта:
+#: тест должен ловить утечку и у другого разработчика, а не только здесь.
+_HOME = Path.home().resolve()
+_PROJECT = Path(__file__).resolve().parents[1]
 MACHINE_PATH_PATTERNS = {
-    "наш профиль (C:/Users/user)": b"C:/Users/user",
-    "наш профиль (C:\\Users\\user)": b"C:\\Users\\user",
-    "наш проект (F:\\Кара, utf-8)": "F:\\Кара".encode("utf-8"),
-    "наш проект (F:\\Кара, utf-16)": "F:\\Кара".encode("utf-16-le"),
-    "наш проект (F:/Кара)": b"F:/Kara",
+    "профиль пользователя (C:/Users/<имя>)": str(_HOME).encode("utf-8").replace(b"\\", b"/"),
+    "профиль пользователя (C:\\Users\\<имя>)": str(_HOME).encode("utf-8"),
+    "профиль пользователя (utf-16)": str(_HOME).encode("utf-16-le"),
+    "наш проект (utf-8)": str(_PROJECT).encode("utf-8"),
+    "наш проект (utf-16)": str(_PROJECT).encode("utf-16-le"),
+    "наш проект (косые)": str(_PROJECT).encode("utf-8").replace(b"\\", b"/"),
+    "наш проект (латиницей)": b"F:/Kara",
     "наша папка инструментов (D:\\Tools)": b"D:\\Tools",
 }
 

@@ -33,7 +33,7 @@ from core.tools.registry import MODE_SANDBOX  # noqa: E402
 def _profile_json() -> str:
     return json.dumps(
         {
-            "name": "Хозяин",
+            "name": "Олег",
             "dim": 192,
             "vector": [round(0.01 * i, 4) for i in range(192)],
             "samples": 3,
@@ -47,7 +47,7 @@ def _profile_json() -> str:
 class AttachmentLeakTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     """Профиль не должен попадать в список вложений — это и есть отправка модели."""
 
-    def _voice_file(self, name: str = "Хозяин.json") -> Path:
+    def _voice_file(self, name: str = "Олег.json") -> Path:
         folder = Path(self.data) / "voice"
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / name
@@ -100,7 +100,7 @@ class GuardBiometryTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def _voice_file(self) -> Path:
         folder = Path(self.data) / "voice"
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / "Хозяин.json"
+        target = folder / "Олег.json"
         target.write_text(_profile_json(), encoding="utf-8")
         return target
 

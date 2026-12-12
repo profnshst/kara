@@ -328,7 +328,7 @@ class ServicePathTests(KaraTestCase, unittest.TestCase):
 
     def test_new_service_dirs_are_forbidden(self):
         for relative in ("plugins/evil.py", "edge-profile/Default/Cookies",
-                         "edge-headless/Default/Cookies", "voice/Хозяин.json",
+                         "edge-headless/Default/Cookies", "voice/Олег.json",
                          "logs/core.log", "temp/kara_x.tmp"):
             with self.subTest(path=relative):
                 self.assertTrue(guard.is_forbidden_path(self.touch(relative)), relative)

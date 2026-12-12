@@ -22,6 +22,12 @@ param(
   # Компонент локального голоса (F5-TTS, папка voice-local): чекпойнт 1,3 ГБ.
   # Без него Кара работает, но локальный голос недоступен — остаётся облако.
   [switch]$RequireVoiceTts,
+  # Публичный релиз: из voice-local в поставку НЕ попадает личное — эталоны
+  # голоса (*.wav, биометрия владельца), его личный словарь ударений
+  # (models\stress-dict\personal.tsv) и чекпойнт F5, дообученный на голосе
+  # владельца (model_1800_ema.pt). Компонент работает «из коробки»: без личного
+  # он просто использует общий голос F5 (см. core/tts.py, LocalVoice.available).
+  [switch]$PublicRelease,
   # Откуда взять чекпойнт F5, если он не лежит в репозитории (в git его нет).
   # По умолчанию — из установленного компонента на машине сборки.
   [string]$VoiceTtsModelDir = '',
@@ -213,6 +219,12 @@ Copy-Item -Path (Join-Path $voiceLocalSrc '*') -Destination $voiceLocalStage -Re
 # На машине сборки они лежат в установленном компоненте, поэтому недостающие берём оттуда:
 # иначе чистая копия репозитория собрала бы поставку без эталонов и клон не заговорил бы.
 $refDst = Join-Path $voiceLocalStage 'voice'
+if ($PublicRelease) {
+  # Публичный релиз: эталоны голоса из поставки и с машины сборки не берём.
+  # Биометрия владельца (записи его голоса) в публичную поставку не выходит.
+  if (Test-Path -LiteralPath $refDst) { Remove-Item -LiteralPath $refDst -Recurse -Force }
+  Write-Host "PublicRelease: эталоны голоса (*.wav) в поставку не идут" -ForegroundColor Yellow
+} else {
 $refCount = @(Get-ChildItem -LiteralPath $refDst -Recurse -File -Filter '*.wav' -ErrorAction SilentlyContinue).Count
 if ($refCount -eq 0) {
   $refSrc = Join-Path $env:LOCALAPPDATA 'Kara\voice-local\voice'
@@ -236,13 +248,24 @@ if ($refCount -eq 0) {
   }
   Write-Warning "Эталонов голоса нет — локальный клон не сможет подражать тембру"
 }
+}
 $ckptName = 'model_1800_ema.pt'
+$ckptDst = Join-Path $voiceLocalStage 'models\f5-ru'
+if ($PublicRelease) {
+  # Публичный релиз: этот чекпойнт — файнтюн НА ГОЛОСЕ владельца, то есть
+  # биометрия. Ставим общий голос F5: пользователь скачает стандартный
+  # чекпойнт через install.ps1, кара.iss его не кладёт вовсе.
+  # vocab.txt ОСТАЁТСЯ: это словарь открытой модели, без него install.ps1
+  # не сможет её скачать и поставить.
+  Get-ChildItem -LiteralPath $ckptDst -File -Filter '*.pt' -ErrorAction SilentlyContinue |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+  Write-Host "PublicRelease: чекпойнт F5 (файнтюн владельца) в поставку не идёт" -ForegroundColor Yellow
+} else {
 $ckptCandidates = @()
 if ($VoiceTtsModelDir) { $ckptCandidates += (Join-Path $VoiceTtsModelDir $ckptName) }
 $ckptCandidates += (Join-Path $env:LOCALAPPDATA "Kara\voice-local\models\f5-ru\$ckptName")
 $ckptCandidates += (Join-Path $voiceLocalSrc "models\f5-ru\$ckptName")
 $ckptSrc = $ckptCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-$ckptDst = Join-Path $voiceLocalStage 'models\f5-ru'
 New-Item -ItemType Directory -Force -Path $ckptDst | Out-Null
 if ($ckptSrc) {
   Copy-Item -LiteralPath $ckptSrc -Destination (Join-Path $ckptDst $ckptName) -Force
@@ -251,6 +274,17 @@ if ($ckptSrc) {
   throw "Нет чекпойнта F5 ($ckptName). Укажите -VoiceTtsModelDir или положите файл в voice-local\models\f5-ru\."
 } else {
   Write-Warning "Чекпойнта F5 нет — поставка выйдет без локального голоса (останется облако)"
+}
+}
+if ($PublicRelease) {
+  # Публичный релиз: личный словарь ударений владельца не выходит (в репо
+  # лежит нейтральный пример personal.tsv — он и остаётся в поставке; установленный
+  # личный не подтягиваем вообще). На всякий случай убираем и wav-импорт Godot.
+  $personalStage = Join-Path $voiceLocalStage 'models\stress-dict\personal.tsv'
+  if (Test-Path -LiteralPath $personalStage) { Remove-Item -LiteralPath $personalStage -Force }
+  Get-ChildItem -LiteralPath $voiceLocalStage -Recurse -Force -Filter '*.wav.import' -ErrorAction SilentlyContinue |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+  Write-Host "PublicRelease: личный словарь personal.tsv в поставку не идёт" -ForegroundColor Yellow
 }
 Get-ChildItem -LiteralPath $voiceLocalStage -Recurse -Force -ErrorAction SilentlyContinue |
   Where-Object { $_.Name -eq '__pycache__' -or $_.Extension -in '.pyc', '.pyo' } |

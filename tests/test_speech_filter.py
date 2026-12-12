@@ -82,7 +82,7 @@ HUMAN_CASES = (
     "Осторожно: удалю файл без спроса",
     "Не смогла открыть документ",
     "Нужно подтверждение",
-    "Доброе утро, Хозяин.",
+    "Доброе утро, Олег.",
     "Сегодня хорошая погода, +5 градусов.",
 )
 
@@ -355,7 +355,7 @@ class SpeechTextWrapperTests(KaraTestCase, unittest.TestCase):
         self.assertIsNone(main_mod.speech_text(None))
         self.assertEqual(main_mod.speech_text(""), "")
         self.assertEqual(
-            main_mod.speech_text("Доброе утро, Хозяин."), "Доброе утро, Хозяин."
+            main_mod.speech_text("Доброе утро, Олег."), "Доброе утро, Олег."
         )
 
     def test_wrapper_hides_technical(self):
@@ -756,8 +756,8 @@ class MarkdownIsNotSpokenTests(KaraTestCase, unittest.TestCase):
 
     def test_bold_is_not_spoken_as_stars(self):
         self.assertEqual(
-            self.spoken("**Ты**: Хозяин Иванов, 55 лет."),
-            "Ты: Хозяин Иванов, 55 лет.",
+            self.spoken("**Ты**: Иван Иванов, 55 лет."),
+            "Ты: Иван Иванов, 55 лет.",
         )
 
     def test_italic_and_bold_together(self):
@@ -798,7 +798,7 @@ class MarkdownIsNotSpokenTests(KaraTestCase, unittest.TestCase):
         for text in (
             "Обычный текст без разметки.",
             "Цена 320 рублей, в наличии 3 упаковки.",
-            "Ты: Хозяин. Кошки: Барсик, Пушинка и Сима.",
+            "Ты: Олег. Кошки: Барсик, Пушинка и Мурка.",
         ):
             with self.subTest(text=text):
                 self.assertEqual(self.spoken(text), text)

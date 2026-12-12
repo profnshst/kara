@@ -105,7 +105,7 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
         self.assertFalse(self.arch.exists(), "папка архива не нужна без памяти")
 
     def test_snapshot_saves_copy_and_index(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.add("Любит кофе")
         result = memory.snapshot()
         self.assertIn("Копия памяти сохранена", result)
@@ -114,21 +114,21 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
         self.assertEqual(len(self.index_rows()), 1)
 
     def test_copy_is_byte_identical_to_memory_file(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot()
         name = self.copy_files()[0]
         saved = (self.arch / name).read_bytes()
         self.assertEqual(saved, memory.file_path().read_bytes())
 
     def test_snapshot_does_not_change_memory(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         before = memory.file_path().read_bytes()
         memory.snapshot()
         self.assertEqual(memory.file_path().read_bytes(), before)
 
     def test_second_copy_same_day_same_digest_is_skipped(self):
         frozen = self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         self.assertNotEqual(memory.snapshot(), "")
         frozen.clock = "18:00:00"
         self.assertEqual(memory.snapshot(), "", "отпечаток тот же — копия не нужна")
@@ -137,7 +137,7 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
 
     def test_second_copy_same_day_changed_memory_is_skipped(self):
         frozen = self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot()
         frozen.clock = "18:00:00"
         memory.add("Любит кофе")
@@ -146,7 +146,7 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
 
     def test_next_day_copies_changed_memory(self):
         frozen = self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot()
         frozen.day = "2026-11-23"
         frozen.clock = "08:00:00"
@@ -158,7 +158,7 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
 
     def test_next_day_unchanged_memory_is_not_copied(self):
         frozen = self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot()
         frozen.day = "2026-11-23"
         self.assertEqual(memory.snapshot(), "", "память не изменилась — копия лишняя")
@@ -166,7 +166,7 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
 
     def test_force_copies_even_same_day(self):
         frozen = self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot()
         frozen.clock = "12:00:00"
         self.assertNotEqual(memory.snapshot(force=True), "")
@@ -174,7 +174,7 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
 
     def test_force_twice_in_same_second_does_not_overwrite(self):
         self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         first = memory.snapshot(force=True)
         second = memory.snapshot(force=True)
         self.assertNotEqual(first, "")
@@ -184,7 +184,7 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
         self.assertIn("memory-2026-11-22-090000-2.md", self.copy_files())
 
     def test_reason_is_recorded(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot()
         self.assertEqual(self.index_rows()[-1]["reason"], "daily")
         memory.snapshot(force=True, reason="before-compaction")
@@ -192,7 +192,7 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
 
     def test_index_records_bytes_and_facts(self):
         frozen = self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.add("Любит кофе")
         memory.snapshot()
         row = self.index_rows()[-1]
@@ -205,7 +205,7 @@ class ArchiveSnapshotTests(ArchiveTestCase, unittest.TestCase):
         self.assertIn(row["file"], self.copy_files())
 
     def test_no_temp_files_left_in_archive(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot()
         self.assertEqual(list(self.arch.glob("*.tmp")), [])
         self.assertEqual(list(self.data.glob("*.tmp")), [])
@@ -238,19 +238,19 @@ class ArchiveFailureTests(ArchiveTestCase, unittest.TestCase):
     def test_broken_index_is_ignored(self):
         self.arch.mkdir(parents=True)
         self.index_path().write_text("это не json", encoding="utf-8")
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         self.assertNotEqual(memory.snapshot(), "")
         self.assertEqual(len(memory.archive_list()), 1, "битый индекс заменён новым")
 
     def test_index_not_a_list_is_ignored(self):
         self.arch.mkdir(parents=True)
         self.index_path().write_text("{}", encoding="utf-8")
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         self.assertNotEqual(memory.snapshot(), "")
         self.assertEqual(len(memory.archive_list()), 1)
 
     def test_index_write_failure_leaves_no_orphan_copy(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         before = memory.file_path().read_bytes()
         with mock.patch.object(
             memory, "_write_archive_index", side_effect=OSError("нет места")
@@ -264,7 +264,7 @@ class ArchiveFailureTests(ArchiveTestCase, unittest.TestCase):
         self.assertEqual(memory.file_path().read_bytes(), before, "память не тронута")
 
     def test_archive_dir_occupied_by_file(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         before = memory.file_path().read_bytes()
         self.arch.write_bytes("не папка".encode("utf-8"))
         with self.assertLogs("kara.memory", level="WARNING") as logs:
@@ -276,7 +276,7 @@ class ArchiveFailureTests(ArchiveTestCase, unittest.TestCase):
         self.assertFalse(memory.archive_list(), "индекс не должен появиться")
 
     def test_missing_archive_file_is_skipped_by_recall(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot(force=True)
         name = self.copy_files()[0]
         (self.arch / name).unlink()
@@ -290,7 +290,7 @@ class ArchivePruneTests(ArchiveTestCase, unittest.TestCase):
 
     def test_prune_keeps_last_copies(self):
         frozen = self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         with mock.patch.object(memory, "ARCHIVE_KEEP", 2):
             for clock in ("09:00:00", "09:01:00", "09:02:00"):
                 frozen.clock = clock
@@ -301,7 +301,7 @@ class ArchivePruneTests(ArchiveTestCase, unittest.TestCase):
 
     def test_prune_tolerates_missing_file(self):
         frozen = self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         with mock.patch.object(memory, "ARCHIVE_KEEP", 1):
             frozen.clock = "09:00:00"
             memory.snapshot(force=True)
@@ -376,58 +376,58 @@ class RecallTests(ArchiveTestCase, unittest.TestCase):
                 self.assertIn("назовите слова", memory.recall(query))
 
     def test_recall_finds_current_fact(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         result = memory.recall("бассейн")
         self.assertIn("В текущей памяти:", result)
-        self.assertIn("Анна ходит в бассейн", result)
+        self.assertIn("Марина ходит в бассейн", result)
         self.assertNotIn("прошлых копиях", result)
 
     def test_recall_word_forms(self):
-        memory.add("Анна ходит в бассейн")
-        self.assertIn("бассейн", memory.recall("Анну"), "формы одного слова")
+        memory.add("Марина ходит в бассейн")
+        self.assertIn("бассейн", memory.recall("Марину"), "формы одного слова")
 
     def test_recall_without_hits_and_archive(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         self.assertIn("ни в памяти, ни в её копиях", memory.recall("самолёт"))
 
     def test_recall_searches_archive_when_current_empty(self):
         frozen = self.freeze()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot(force=True)
         memory.forget("бассейн")
         result = memory.recall("бассейн")
         self.assertIn("В прошлых копиях памяти:", result)
-        self.assertIn("Анна ходит в бассейн", result)
+        self.assertIn("Марина ходит в бассейн", result)
         self.assertIn("[%s]" % frozen.day, result, "у копии есть дата")
 
     def test_recall_deep_skips_archive_when_current_has_hits(self):
-        memory.add("Анна ходит в бассейн")
-        memory.add("Анна любит кофе")
+        memory.add("Марина ходит в бассейн")
+        memory.add("Марина любит кофе")
         memory.snapshot(force=True)
         memory.forget("бассейн")
-        result = memory.recall("Анна")
+        result = memory.recall("Марина")
         self.assertIn("В текущей памяти:", result)
         self.assertNotIn("прошлых копиях", result, "deep=False и есть попадания")
         self.assertNotIn("бассейн", result)
 
     def test_recall_deep_searches_archive_despite_current_hits(self):
-        memory.add("Анна ходит в бассейн")
-        memory.add("Анна любит кофе")
+        memory.add("Марина ходит в бассейн")
+        memory.add("Марина любит кофе")
         memory.snapshot(force=True)
         memory.forget("бассейн")
-        result = memory.recall("Анна", deep=True)
+        result = memory.recall("Марина", deep=True)
         self.assertIn("В текущей памяти:", result)
         self.assertIn("В прошлых копиях памяти:", result)
         self.assertIn("бассейн", result, "факт из копии найден")
 
     def test_recall_deep_does_not_duplicate_known_facts(self):
-        memory.add("Анна любит кофе")
+        memory.add("Марина любит кофе")
         memory.snapshot(force=True)
-        result = memory.recall("Анна", deep=True)
+        result = memory.recall("Марина", deep=True)
         self.assertEqual(result.count("кофе"), 1, "факт не повторён из копии")
 
     def test_recall_does_not_change_memory(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot(force=True)
         before = memory.file_path().read_bytes()
         rows_before = len(memory.archive_list())
@@ -440,8 +440,8 @@ class MemoryWordHelpersTests(ArchiveTestCase, unittest.TestCase):
     """Поиск слов запроса: стоп-слова, короткие слова и формы."""
 
     def test_question_words_drops_stop_and_short_words(self):
-        words = memory._question_words("Где Анна пьёт кофе")
-        self.assertIn("анна", words)
+        words = memory._question_words("Где Марина пьёт кофе")
+        self.assertIn("марина", words)
         self.assertIn("кофе", words)
         # «пьёт» — четыре знака, значит значимое слово и должно остаться.
         self.assertIn("пьёт", words)
@@ -452,7 +452,7 @@ class MemoryWordHelpersTests(ArchiveTestCase, unittest.TestCase):
         self.assertEqual(memory._words("Кот и пёс"), {"кот", "пёс"})
 
     def test_related_matches_word_forms(self):
-        self.assertTrue(memory._related("татьяну", "анна"))
+        self.assertTrue(memory._related("марину", "марина"))
         self.assertTrue(memory._related("бассейн", "бассейном"))
         self.assertFalse(memory._related("дом", "домик"), "короткая основа не сравнивается")
 
@@ -463,7 +463,7 @@ class MainArchiveTests(ArchiveTestCase, unittest.TestCase):
     def test_maybe_snapshot_copies_once_per_day(self):
         frozen = self.freeze()
         kara = self.make_kara()
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         kara.maybe_snapshot_memory()
         self.assertEqual(len(self.copy_files()), 1)
         memory.add("Любит кофе")
@@ -485,7 +485,7 @@ class MainArchiveTests(ArchiveTestCase, unittest.TestCase):
         self.assertIn("Архив памяти", "\n".join(logs.output))
 
     def test_tool_remember_recall_uses_archive(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot(force=True)
         memory.forget("бассейн")
         kara = self.make_kara()
@@ -494,20 +494,20 @@ class MainArchiveTests(ArchiveTestCase, unittest.TestCase):
         self.assertIn("бассейн", result)
 
     def test_tool_remember_recall_deep_flag(self):
-        memory.add("Анна ходит в бассейн")
-        memory.add("Анна любит кофе")
+        memory.add("Марина ходит в бассейн")
+        memory.add("Марина любит кофе")
         memory.snapshot(force=True)
         memory.forget("бассейн")
         kara = self.make_kara()
-        shallow = kara._tool_remember({"action": "recall", "query": "Анна"})
+        shallow = kara._tool_remember({"action": "recall", "query": "Марина"})
         self.assertNotIn("прошлых копиях", shallow)
         deep = kara._tool_remember(
-            {"action": "recall", "query": "Анна", "deep": True}
+            {"action": "recall", "query": "Марина", "deep": True}
         )
         self.assertIn("прошлых копиях", deep)
 
     def test_tool_remember_list_has_no_archive_facts(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot(force=True)
         memory.forget("бассейн")
         kara = self.make_kara()
@@ -629,7 +629,7 @@ class ArchivePromptTests(ArchiveTestCase, unittest.TestCase):
         self.assertIn(frozen.day, text)
 
     def test_archive_text_does_not_leak_facts(self):
-        memory.add("Анна ходит в бассейн")
+        memory.add("Марина ходит в бассейн")
         memory.snapshot(force=True)
         text = self.make_kara()._archive_text()
         self.assertNotIn("бассейн", text, "содержимое копий читает инструмент")

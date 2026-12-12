@@ -349,9 +349,20 @@ class OfficeMcpTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(names, ["office_status", "office_read", "office_write"])
 
     def test_write_without_app_is_an_honest_error(self):
-        """Нет Word — движок должен увидеть причину словами, а не пустоту."""
-        original = live_mod.running
+        """Нет Word — движок должен увидеть причину словами, а не пустоту.
+
+        Герметичность: мокается и `with_app`, а не только `running`, — иначе тест
+        звал НАСТОЯЩИЙ Word и на машине с открытым документом владельца запись
+        проходила, а «проба» попадала в его текст (случай 12.12.2026).
+        """
+        original_running = live_mod.running
+        original_with_app = live_mod.with_app
         live_mod.running = lambda app: False
+
+        def refuse(_key, _action):
+            raise live_mod.LiveError("Word не запущен (процесса нет: tasklist) — открой документ и повтори.")
+
+        live_mod.with_app = refuse
         try:
             events = self.run_server([
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -359,7 +370,8 @@ class OfficeMcpTests(KaraTestCase, unittest.TestCase):
                             "arguments": {"app": "word", "target": "end", "text": "проба"}}},
             ])
         finally:
-            live_mod.running = original
+            live_mod.running = original_running
+            live_mod.with_app = original_with_app
         result = events[0]["result"]
         self.assertTrue(result.get("isError"), "ошибка не помечена")
         self.assertIn("не запущен", result["content"][0]["text"])

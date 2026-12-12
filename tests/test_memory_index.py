@@ -18,7 +18,7 @@ from _kara_testbase import KaraTestCase  # noqa: E402
 from core import memory  # noqa: E402
 from core import memory_index  # noqa: E402
 
-VOCAB = ("отпуск", "сочи", "май", "процессор", "рыбалка", "суббота", "анна", "врач")
+VOCAB = ("отпуск", "сочи", "май", "процессор", "рыбалка", "суббота", "марина", "врач")
 
 
 def fake_embed(texts):
@@ -44,7 +44,7 @@ class MemoryIndexTests(KaraTestCase, unittest.TestCase):
         self.addCleanup(patcher.stop)
         memory.add("В мае ездили в отпуск в Сочи")
         memory.add("Купил новый процессор")
-        memory.add("Анне назначили приём у врача")
+        memory.add("Марине назначили приём у врача")
 
     def _build(self):
         self.assertTrue(memory_index.build(force=True), "индекс не собрался")

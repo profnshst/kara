@@ -249,7 +249,7 @@ class SpeechSeparation(unittest.TestCase):
         self.assertIn("готово", spoken)
 
     def test_normal_speech_untouched(self):
-        self.assertEqual(speech_text("Доброе утро, Хозяин."), "Доброе утро, Хозяин.")
+        self.assertEqual(speech_text("Доброе утро, Олег."), "Доброе утро, Олег.")
 
 
 class FallbackAnswer(unittest.TestCase):

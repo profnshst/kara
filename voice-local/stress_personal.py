@@ -8,7 +8,7 @@
 свои варианты мы накладываем ПОСЛЕ RUAccent: находим в размеченном тексте слова,
 которые есть в нашем списке, и заменяем их на своё написание с ударением.
 
-Регистр сохраняем: «Твери» → «твер+е» превращается обратно в «Твер+е».
+Регистр сохраняем: «Твери» → «твер+и» превращается обратно в «Твер+и».
 """
 import re
 from pathlib import Path
@@ -32,7 +32,7 @@ def load_personal(path: Path) -> dict:
 
 
 def _match_case(source: str, replacement: str) -> str:
-    """Подгоняет регистр замены под исходное слово («Твери» → «Твер+е»)."""
+    """Подгоняет регистр замены под исходное слово («Твери» → «Твер+и»)."""
     if source[:1].isupper() and replacement[:1].islower():
         return replacement[:1].upper() + replacement[1:]
     if source.isupper() and len(source) > 1:

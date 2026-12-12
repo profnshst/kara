@@ -26,7 +26,7 @@ class EnrollLengthTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     def _kara(self):
         kara = main_mod.Kara.__new__(main_mod.Kara)
         kara.settings = {"ptt_key": "f9"}
-        kara._enroll = {"name": "Хозяин", "samples": [], "deadline": 1e18}
+        kara._enroll = {"name": "Олег", "samples": [], "deadline": 1e18}
         kara._enroll_task = None
         kara._loop = None
         self.notified = []

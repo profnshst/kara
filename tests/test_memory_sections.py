@@ -35,11 +35,11 @@ class SectionFileTests(MemoryBase, unittest.TestCase):
 
     def test_sections_are_parsed(self):
         self.write_memory(
-            "# Память Кары\n\n## Профиль\n\n- зовут Хозяин\n\n## Проекты\n\n- делает Кару\n"
+            "# Память Кары\n\n## Профиль\n\n- зовут Олег\n\n## Проекты\n\n- делает Кару\n"
         )
         self.assertEqual(
             memory.sections(),
-            {"Профиль": ["зовут Хозяин"], "Проекты": ["делает Кару"]},
+            {"Профиль": ["зовут Олег"], "Проекты": ["делает Кару"]},
         )
 
     def test_unknown_header_falls_back_to_default(self):
@@ -60,8 +60,8 @@ class SectionFileTests(MemoryBase, unittest.TestCase):
         self.assertIn("новый факт", after["Профиль"])
 
     def test_add_goes_to_the_named_section(self):
-        memory.add("зовут Хозяин", section="Профиль")
-        self.assertEqual(memory.sections(), {"Профиль": ["зовут Хозяин"]})
+        memory.add("зовут Олег", section="Профиль")
+        self.assertEqual(memory.sections(), {"Профиль": ["зовут Олег"]})
 
     def test_unknown_section_means_default(self):
         memory.add("факт", section="Куда-то")
@@ -72,11 +72,11 @@ class SectionFileTests(MemoryBase, unittest.TestCase):
         self.assertEqual(list(memory.sections()), ["Разное"])
 
     def test_file_keeps_header_and_section_markup(self):
-        memory.add("зовут Хозяин", section="Профиль")
+        memory.add("зовут Олег", section="Профиль")
         raw = self.read_memory()
         self.assertTrue(raw.startswith("# Память Кары"))
         self.assertIn("## Профиль", raw)
-        self.assertIn("\n- зовут Хозяин\n", raw)
+        self.assertIn("\n- зовут Олег\n", raw)
 
 
 class SectionLimitTests(MemoryBase, unittest.TestCase):
@@ -123,7 +123,7 @@ class SelectTests(MemoryBase, unittest.TestCase):
     """Выборочная вставка: в промпт идёт не весь файл, а нужное."""
 
     def prepare(self):
-        memory.add("Пользователя зовут Хозяин", section="Профиль")
+        memory.add("Пользователя зовут Олег", section="Профиль")
         memory.add("Любит краткие ответы без воды", section="Предпочтения")
         memory.add("Работает над программой Кары", section="Проекты")
         for index in range(20):
@@ -132,7 +132,7 @@ class SelectTests(MemoryBase, unittest.TestCase):
     def test_profile_is_always_included(self):
         self.prepare()
         text = memory.select("сколько сейчас времени")
-        self.assertIn("Хозяин", text, "профиль обязан быть всегда")
+        self.assertIn("Олег", text, "профиль обязан быть всегда")
 
     def test_matching_fact_is_included(self):
         self.prepare()
@@ -178,13 +178,13 @@ class CompactGuardTests(MemoryBase, unittest.TestCase):
     """Уборка: третий механизм — и самая опасная операция, поэтому с проверками."""
 
     def test_good_compaction_is_written_and_backed_up(self):
-        memory.add("Пользователя зовут Хозяин", section="Профиль")
+        memory.add("Пользователя зовут Олег", section="Профиль")
         memory.add("Любит кофе", section="Предпочтения")
-        new = "# Память Кары\n\n## Профиль\n\n- Пользователя зовут Хозяин\n"
+        new = "# Память Кары\n\n## Профиль\n\n- Пользователя зовут Олег\n"
         result = memory.replace_all(new)
         self.assertIn("уплотнена", result)
         self.assertTrue(memory.file_path().with_name("memory.md.bak").is_file())
-        self.assertEqual(memory.facts(), ["Пользователя зовут Хозяин"])
+        self.assertEqual(memory.facts(), ["Пользователя зовут Олег"])
 
     def test_empty_result_is_refused(self):
         memory.add("важный факт")
@@ -205,7 +205,7 @@ class CompactGuardTests(MemoryBase, unittest.TestCase):
 
     def test_rewording_is_refused(self):
         """Формулировки — это и есть память: переписать их «своими словами» нельзя."""
-        memory.add("Хозяин живёт в Твери и любит крепкий кофе по утрам")
+        memory.add("Олег живёт в Твери и любит крепкий кофе по утрам")
         result = memory.replace_all("- совершенно другая фраза про погоду и дела")
         self.assertIn("формулировки", result)
         self.assertIn("Твери", memory.facts()[0])
@@ -218,7 +218,7 @@ class CompactGuardTests(MemoryBase, unittest.TestCase):
         self.assertEqual(memory.facts(), ["Любит крепкий кофе по утрам"])
 
     def test_stats_reports_sections_and_prompt_size(self):
-        memory.add("зовут Хозяин", section="Профиль")
+        memory.add("зовут Олег", section="Профиль")
         memory.add("любит кофе", section="Предпочтения")
         stats = memory.stats()
         self.assertEqual(stats["facts"], 2)

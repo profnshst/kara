@@ -174,16 +174,24 @@ if ($python) {
 }
 
 # --- 1a. Чекпойнт модели -----------------------------------------------------
-# Без весов F5 компонент не заговорит; лучше сказать это ДО скачивания 10 ГБ.
+# Без весов F5 компонент не заговорит. Два случая:
+#   * свой дообученный чекпойнт (model_1800_ema.pt) — его кладёт установщик
+#     Кары или build.ps1; он есть у владельца Кары;
+#   * публичный пользователь: база Misha24-10/F5-TTS_RUSSIAN (CC-BY-NC 4.0)
+#     скачивается НИЖЕ (шаг 3b), когда окружение с huggingface_hub уже стоит.
+#     Здесь только проверяем vocab: это словарь самой базы, он в поставке.
 $checkpoint = Join-Path $Dir 'models\f5-ru\model_1800_ema.pt'
 if (-not (Test-Path -LiteralPath $checkpoint)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir 'models\f5-ru\vocab.txt'))) {
+        Write-Host ''
+        Write-Host 'НЕТ словаря модели: models\f5-ru\vocab.txt — поставка неполная.' -ForegroundColor Red
+        exit 8
+    }
     Write-Host ''
-    Write-Host 'НЕТ модели F5: models\f5-ru\model_1800_ema.pt' -ForegroundColor Red
-    Write-Host 'Модель (1,3 ГБ) кладёт установщик Кары (installer\stage\VoiceLocal) или build.ps1.'
-    Write-Host 'Без неё локальный голос не заговорит — XTTS больше не используется.'
-    exit 8
+    Write-Host 'Чекпойнта F5 в поставке нет — открытая модель (рус) скачается на шаге 3b (~1,3 ГБ).' -ForegroundColor Cyan
+} else {
+    Write-Host 'Модель F5 на месте.'
 }
-Write-Host 'Модель F5 на месте.'
 
 # --- 2. Окружение ------------------------------------------------------------
 # Комплектный Python Кары — embeddable: у него вырезан ensurepip, поэтому обычный
@@ -328,6 +336,43 @@ if ($code -eq 0) {
 }
 if ($code -ne 0) { Write-Host 'НЕ УДАЛОСЬ поставить зависимости голоса.' -ForegroundColor Red; exit 5 }
 
+# --- 3b. Чекпойнт F5: свой или открытая база ---------------------------------
+# Сюда доходим, когда окружение (f5-tts с huggingface_hub) уже стоит.
+# Свой файнтюн (model_1800_ema.pt) кладёт установщик Кары; публичному
+# пользователю качаем ОТКРЫТУЮ базу Misha24-10/F5-TTS_RUSSIAN (CC-BY-NC 4.0).
+# Скачиваем под именем model_1800_ema.pt, чтобы не трогать config.json.
+$ckptDownloaded = $false
+if (-not (Test-Path -LiteralPath $checkpoint)) {
+    Write-Host ''
+    Write-Host 'Скачиваю открытую модель F5 (рус): Misha24-10/F5-TTS_RUSSIAN, ~1,3 ГБ…' -ForegroundColor Cyan
+    $hubCode = @'
+import sys
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+base = Path(sys.argv[1])
+src = hf_hub_download(repo_id="Misha24-10/F5-TTS_RUSSIAN",
+                      filename="F5TTS_v1_Base/model_240000_inference.safetensors")
+print(src)
+'@
+    $hubPy = Join-Path $env:TEMP ('kara_f5_hub_{0}.py' -f $PID)
+    Set-Content -LiteralPath $hubPy -Value $hubCode -Encoding UTF8
+    try {
+        $downloaded = & $script:VoicePython $hubPy $Dir
+        if ($LASTEXITCODE -ne 0 -or -not $downloaded) { throw 'hf_hub_download не отдал файл' }
+        Copy-Item -LiteralPath ("$downloaded".Trim()) -Destination $checkpoint -Force
+        $ckptDownloaded = $true
+        Write-Host 'Открытая модель F5 скачана.' -ForegroundColor Green
+        Write-Host 'Это общий русский голос — тембра владельца в нём нет. Свой эталон (шаг 6) даст похожее звучание.' -ForegroundColor Yellow
+    } catch {
+        Write-Host "Модель F5 не скачалась: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "Проверьте интернет и повторите: .\install.ps1" -ForegroundColor Red
+        Write-Host "Или положите готовый чекпойнт в $checkpoint" -ForegroundColor Red
+        Remove-Item -LiteralPath $hubPy -Force -ErrorAction SilentlyContinue
+        exit 8
+    }
+    Remove-Item -LiteralPath $hubPy -Force -ErrorAction SilentlyContinue
+}
+
 # --- 4. Проверка, что CUDA реально работает ---------------------------------
 Write-Host ''
 Write-Host 'Проверяю видеокарту…'
@@ -361,12 +406,21 @@ if ($Reference) {
         Write-Host "НЕТ файла эталона: $Reference" -ForegroundColor Red; exit 6
     }
     Copy-Item -LiteralPath $Reference -Destination $refTarget -Force
-    Write-Host "Эталон голоса взят из $Reference"
+    # Текст эталона нужен модели: ищем .txt с тем же именем рядом.
+    $refText = [IO.Path]::ChangeExtension($Reference, '.txt')
+    if (Test-Path -LiteralPath $refText) {
+        Copy-Item -LiteralPath $refText -Destination (Join-Path $Dir 'voice\reference.txt') -Force
+        Write-Host "Эталон голоса взят из $Reference (текст: $refText)"
+    } else {
+        Write-Host "Эталон голоса взят из $Reference"
+        Write-Host "Текст эталона не найден ($refText) — F5 читает то, что в voice\reference.txt."
+    }
 } elseif (Test-Path -LiteralPath $refTarget) {
     Write-Host 'Эталон голоса уже на месте.'
 } else {
     Write-Host 'НЕТ эталона голоса (voice\reference.wav).' -ForegroundColor Red
-    Write-Host 'Укажите свой: .\install.ps1 -Reference "C:\путь\голос.wav"'
+    Write-Host 'Запишите 4-12 секунд своей речи в wav и укажите: .\install.ps1 -Reference "C:\путь\голос.wav"' -ForegroundColor Yellow
+    Write-Host 'Рядом положите такой же .txt с тем, что сказано в записи (модель подражает по нему).' -ForegroundColor Yellow
     exit 6
 }
 
@@ -385,7 +439,11 @@ $size = (Get-ChildItem -LiteralPath $Dir -Recurse -File -ErrorAction SilentlyCon
 Write-Host ''
 Write-Host '=== ГОТОВО ===' -ForegroundColor Green
 Write-Host ('Занято на диске: {0:N1} ГБ' -f ($size / 1GB))
-Write-Host 'Модель F5 уже на месте (её кладёт установщик Кары) — скачивать её не нужно.'
+if ($ckptDownloaded) {
+    Write-Host 'Голос: открытая русская модель F5 (общий тембр). Положите свой эталон голоса (шаг 6) — звучание станет вашим.'
+} else {
+    Write-Host 'Модель F5 (дообученный клон) уже на месте — её кладёт установщик Кары.'
+}
 Write-Host 'Дальше:  .\start.ps1   (запуск службы)'
 Write-Host '         .\status.ps1  (состояние и скорость)'
 Write-Host '         .\stop.ps1    (остановка)'

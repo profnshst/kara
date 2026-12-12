@@ -42,9 +42,10 @@ Source: "update_stop.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 ; Кары, как память и настройки. Чекпойнт F5 (1,3 ГБ) кладёт build.ps1 в
 ; stage\VoiceLocal\models; если его там нет, установщик всё равно собирается
 ; (skipifsourcedoesntexist), а install.ps1 затем честно скажет, чего не хватает.
-; config.json владельца и веса моделей (*.pt) и токен службы НЕ перезаписываем:
-; настройки голоса не должны слетать при обновлении, а 1,3 ГБ — качаться заново.
-Source: "stage\VoiceLocal\*"; DestDir: "{localappdata}\Kara\voice-local"; Excludes: "config.json,token.txt,*.pt"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
+; config.json владельца и веса моделей (*.pt), токен службы и личный словарь
+; ударений personal.tsv НЕ перезаписываем: настройки голоса и словарь владельца
+; не должны слетать при обновлении, а 1,3 ГБ — качаться заново.
+Source: "stage\VoiceLocal\*"; DestDir: "{localappdata}\Kara\voice-local"; Excludes: "config.json,token.txt,*.pt,personal.tsv"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
 Source: "stage\VoiceLocal\config.json"; DestDir: "{localappdata}\Kara\voice-local"; Flags: onlyifdoesntexist skipifsourcedoesntexist
 ; Сжатие чекпойнта F5 (*.pt) оставлено общим (lzma2/max): файл уже сжат, выигрыш
 ; от сжатия всего ~8%, зато сборка дороже на ~5 минут. Пробовали отключать сжатие

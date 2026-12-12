@@ -146,7 +146,7 @@ class VoiceCase(KaraTestCase, unittest.TestCase):
     def voice_dir(self) -> Path:
         return Path(self.data) / "voice"
 
-    def enroll(self, name="Хозяин", seconds=2.0, engine=None, samples=1):
+    def enroll(self, name="Олег", seconds=2.0, engine=None, samples=1):
         assistant = self.make(engine=engine)
         records = [(_speech(seconds), SAMPLE_RATE) for _ in range(samples)]
         assistant.enroll(name, records)
@@ -213,7 +213,7 @@ class NetworkIsolationTests(VoiceCase):
                 mock.patch("urllib.request.urlopen", side_effect=boom) as open_url:
             assistant = self.enroll()
             matched = assistant.identify(_speech(), SAMPLE_RATE)
-            assistant.forget("Хозяин")
+            assistant.forget("Олег")
             after = assistant.identify(_speech(), SAMPLE_RATE)
         self.assertFalse(sock.called, "создавался сокет")
         self.assertFalse(conn.called, "открывалось соединение")
@@ -237,7 +237,7 @@ class LogPrivacyTests(VoiceCase):
         path = self.profile_files()[0]
         values = self.stored_vector(path)
         assistant.identify(_speech(), SAMPLE_RATE)
-        assistant.forget("Хозяин")
+        assistant.forget("Олег")
         self.assertTrue(capture.text, "лог вообще пуст — проверка ничего не доказала")
         for form in self.leak_forms(values):
             capture.assert_no(form, "утечка значения вектора")
@@ -247,7 +247,7 @@ class LogPrivacyTests(VoiceCase):
         assistant = self.enroll()
         path = self.profile_files()[0]
         assistant.identify(_speech(), SAMPLE_RATE)
-        assistant.forget("Хозяин")
+        assistant.forget("Олег")
         for needle in (str(path), str(path.parent), str(self.data), path.name):
             capture.assert_no(needle, "утечка пути к профилю")
 
@@ -298,12 +298,12 @@ class LogPrivacyTests(VoiceCase):
 class StorageLocationTests(VoiceCase):
     def test_profile_lands_only_in_data_dir_voice(self):
         assistant = self.make()  # путь по умолчанию: paths.DATA_DIR (временный)
-        assistant.enroll("Хозяин", [(_speech(), SAMPLE_RATE)])
-        expected = Path(paths.DATA_DIR) / "voice" / "Хозяин.json"
+        assistant.enroll("Олег", [(_speech(), SAMPLE_RATE)])
+        expected = Path(paths.DATA_DIR) / "voice" / "Олег.json"
         self.assertTrue(expected.is_file(), "профиля нет в каталоге данных")
         self.assertEqual([str(p) for p in self.profile_files()], [str(expected)])
         payload = json.loads(expected.read_text(encoding="utf-8"))
-        self.assertEqual(payload["name"], "Хозяин")
+        self.assertEqual(payload["name"], "Олег")
         self.assertEqual(payload["samples"], 1)
         self.assertEqual(len(payload["vector"]), 4)
 
@@ -369,9 +369,9 @@ class StorageLocationTests(VoiceCase):
         self.enroll()
         assistant = self.make()
         assistant.identify(_speech(), SAMPLE_RATE)
-        assistant.forget("Хозяин")
+        assistant.forget("Олег")
         new = [name for name in {p.name for p in temp_root.iterdir()} - before
-               if "voice" in name.lower() or "kara-tmp" in name.lower() or "хозяин" in name.lower()]
+               if "voice" in name.lower() or "kara-tmp" in name.lower() or "олег" in name.lower()]
         self.assertEqual(new, [], "голосовой модуль насорил в каталоге временных файлов: %s" % new)
 
 
@@ -385,7 +385,7 @@ class DeletionTests(VoiceCase):
     def test_forget_removes_file_completely(self):
         assistant = self.enroll()
         path = self.profile_files()[0]
-        text = assistant.forget("Хозяин")
+        text = assistant.forget("Олег")
         self.assertIn("Забыла голос", text)
         self.assertFalse(path.exists(), "файл профиля остался на диске")
         lookalikes = [p for p in Path(self.data).rglob(path.stem + "*")]
@@ -393,7 +393,7 @@ class DeletionTests(VoiceCase):
 
     def test_identify_after_forget_finds_nobody(self):
         assistant = self.enroll()
-        assistant.forget("Хозяин")
+        assistant.forget("Олег")
         match = assistant.identify(_speech(), SAMPLE_RATE)
         self.assertEqual(match.verdict, voice_id.VERDICT_NONE)
         self.assertEqual(match.name, "")
@@ -402,14 +402,14 @@ class DeletionTests(VoiceCase):
         assistant = self.enroll()
         path = self.profile_files()[0]
         assistant.set_enabled(False)
-        assistant.forget("Хозяин")
+        assistant.forget("Олег")
         self.assertFalse(path.exists(), "выключенный модуль не удалил профиль")
 
     def test_forget_does_not_touch_lookalike_outside_voice_dir(self):
-        decoy = Path(self.data) / "Хозяин.json"
-        decoy.write_text('{"name": "Хозяин", "vector": [1, 0, 0, 0]}', encoding="utf-8")
+        decoy = Path(self.data) / "Олег.json"
+        decoy.write_text('{"name": "Олег", "vector": [1, 0, 0, 0]}', encoding="utf-8")
         assistant = self.enroll()
-        assistant.forget("Хозяин")
+        assistant.forget("Олег")
         self.assertTrue(decoy.is_file(), "forget удалил файл вне каталога голосов")
 
     def test_forget_unknown_name_is_calm(self):
@@ -432,7 +432,7 @@ class DeletionTests(VoiceCase):
     def test_corrupt_profile_with_wrong_vector_shape(self):
         assistant = self.enroll()
         path = self.profile_files()[0]
-        Path(path).write_text(json.dumps({"name": "Хозяин", "vector": "строка"}),
+        Path(path).write_text(json.dumps({"name": "Олег", "vector": "строка"}),
                               encoding="utf-8")
         match = assistant.identify(_speech(), SAMPLE_RATE)
         self.assertEqual(match.verdict, voice_id.VERDICT_NONE)
@@ -443,7 +443,7 @@ class DeletionTests(VoiceCase):
         self.profile_files()[0].unlink()
         match = assistant.identify(_speech(), SAMPLE_RATE)
         self.assertEqual(match.verdict, voice_id.VERDICT_NONE)
-        self.assertIn("Не нашла", assistant.forget("Хозяин"))
+        self.assertIn("Не нашла", assistant.forget("Олег"))
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +471,7 @@ class DisabledModuleTests(VoiceCase):
         assistant = self.make(enabled=False)
         with mock.patch.object(voice_id, "_load_engine") as loader:
             with self.assertRaises(voice_id.VoiceIdError) as ctx:
-                assistant.enroll("Хозяин", [(_speech(), SAMPLE_RATE)])
+                assistant.enroll("Олег", [(_speech(), SAMPLE_RATE)])
         self.assertIn("выключ", str(ctx.exception).lower())
         self.assertFalse(loader.called, "выключенный модуль полез за движком")
         self.assertEqual(self.profile_files(), [])
@@ -550,9 +550,9 @@ class NeighbourDataTests(VoiceCase):
         key_file.write_bytes(blob)
         assistant = self.make()
         self.assertEqual(assistant.profiles(), [], "key.bin принят за профиль")
-        assistant.enroll("Хозяин", [(_speech(), SAMPLE_RATE)])
+        assistant.enroll("Олег", [(_speech(), SAMPLE_RATE)])
         assistant.identify(_speech(), SAMPLE_RATE)
-        assistant.forget("Хозяин")
+        assistant.forget("Олег")
         self.assertEqual(key_file.read_bytes(), blob, "модуль испортил key.bin")
 
     def test_foreign_files_in_voice_dir_are_ignored(self):
@@ -574,7 +574,7 @@ class NeighbourDataTests(VoiceCase):
             self.skipTest("журнала действий нет: %s" % exc)
         assistant = self.enroll()
         assistant.identify(_speech(), SAMPLE_RATE)
-        assistant.forget("Хозяин")
+        assistant.forget("Олег")
         path = Path(journal.journal_path())
         text = path.read_text(encoding="utf-8") if path.is_file() else ""
         for form in self.leak_forms(VECTOR):
@@ -602,7 +602,7 @@ class NeighbourDataTests(VoiceCase):
             status = voice_tool._status_text(voice_id)
             listing = voice_tool._list_text(voice_id)
         for text in (status, listing):
-            self.assertIn("Хозяин", text)
+            self.assertIn("Олег", text)
             for form in forms:
                 self.assertNotIn(form, text, "инструмент показал вектор голоса")
 
@@ -672,6 +672,30 @@ class RepositoryTests(KaraTestCase, unittest.TestCase):
     def test_build_script_does_not_copy_voice_samples(self):
         text = BUILD_PS1.read_text(encoding="utf-8")
         self.assertNotIn(".voice-samples", text)
+
+    def test_public_release_excludes_biometrics_and_personal_dict(self):
+        """PublicRelease: биометрия (wav/чекпойнт) и личный словарь не выходят."""
+        text = BUILD_PS1.read_text(encoding="utf-8")
+        self.assertIn("[switch]$PublicRelease", text, "нет режима публичного релиза")
+        self.assertIn("PublicRelease", text)
+        self.assertIn("personal.tsv", text, "личный словарь не исключается")
+        self.assertIn("model_1800_ema.pt", text, "файнтюн владельца не исключается")
+
+    def test_kara_iss_does_not_overwrite_personal_dict(self):
+        """Обновление не должно затирать личный словарь пользователя."""
+        iss = PROJECT / "installer" / "kara.iss"
+        text = iss.read_text(encoding="utf-8")
+        self.assertRegex(
+            text, r'Excludes:[^\n]*personal\.tsv',
+            "kara.iss перезаписывает personal.tsv при обновлении",
+        )
+
+    def test_install_ps1_can_fetch_open_model(self):
+        """Без файнтюна установщик качает открытую базу, а не просто отказывает."""
+        install = PROJECT / "voice-local" / "install.ps1"
+        text = install.read_text(encoding="utf-8")
+        self.assertIn("Misha24-10/F5-TTS_RUSSIAN", text, "нет имени открытой модели")
+        self.assertIn("hf_hub_download", text, "нет скачивания через huggingface_hub")
 
 
 @unittest.skipUnless(STAGE.is_dir(), "стенда нет")

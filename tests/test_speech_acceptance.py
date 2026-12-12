@@ -203,7 +203,7 @@ PURE_TECH_CASES = {
     "file_content": "import os\n\ndef main():\n    return 1",
     "traceback_mid": "Ошибка: Traceback (most recent call last):",
     "stderr_mid": "Команда упала: stderr: file not found",
-    "long_path": "C:\\Users\\Vladimir\\Documents\\Kara\\work\\reports\\annual\\report-2026.docx",
+    "long_path": "C:\\Users\\user\\Documents\\Kara\\work\\reports\\annual\\report-2026.docx",
     "long_token": "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
     "shell_prompt": "PS C:\\work> dir\nC:\\work>",
     "ini": "[section]\nkey = 1\nother = two",

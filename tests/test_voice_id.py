@@ -131,16 +131,16 @@ class VoiceIdTestCase(KaraTestCase):
 class EnrollTests(VoiceIdTestCase, unittest.TestCase):
     def test_enroll_three_records_creates_profile(self):
         device = self.make()
-        text = device.enroll("Хозяин", [record() for _ in range(3)])
+        text = device.enroll("Олег", [record() for _ in range(3)])
 
-        self.assertEqual(text, "Запомнила голос: Хозяин (3 записи)")
+        self.assertEqual(text, "Запомнила голос: Олег (3 записи)")
         profiles = device.profiles()
         self.assertEqual(len(profiles), 1)
-        self.assertEqual(profiles[0]["name"], "Хозяин")
+        self.assertEqual(profiles[0]["name"], "Олег")
         self.assertEqual(profiles[0]["samples"], 3)
         self.assertTrue(profiles[0]["created"])
         files = sorted(p.name for p in self.voice_dir.glob("*.json"))
-        self.assertEqual(files, ["Хозяин.json"])
+        self.assertEqual(files, ["Олег.json"])
 
     def test_enroll_averages_and_normalizes_vectors(self):
         engine = FakeEngine(
@@ -227,9 +227,9 @@ class EnrollTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_same_name_overwrites_file_not_adds_profile(self):
         device = self.make()
-        device.enroll("Хозяин", [record()])
+        device.enroll("Олег", [record()])
         first = sorted(p.name for p in self.voice_dir.glob("*.json"))
-        device.enroll("Хозяин", [record(), record()])
+        device.enroll("Олег", [record(), record()])
         second = sorted(p.name for p in self.voice_dir.glob("*.json"))
 
         self.assertEqual(first, second)
@@ -238,15 +238,15 @@ class EnrollTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_name_identity_is_case_insensitive(self):
         device = self.make()
-        device.enroll("Хозяин", [record()])
-        device.enroll("хозяин", [record(), record()])
+        device.enroll("Олег", [record()])
+        device.enroll("олег", [record(), record()])
         self.assertEqual(len(device.profiles()), 1)
 
     def test_enroll_without_engine_gives_readable_error(self):
         device = self.make()
         device._engine_error = "Не установлен onnxruntime — распознавание говорящего недоступно."
         with self.assertRaises(voice_id.VoiceIdError) as ctx:
-            device.enroll("Хозяин", [record()])
+            device.enroll("Олег", [record()])
         self.assertIn("onnxruntime", str(ctx.exception))
 
 
@@ -256,7 +256,7 @@ class EnrollTests(VoiceIdTestCase, unittest.TestCase):
 class IdentifyTests(VoiceIdTestCase, unittest.TestCase):
     def enrolled(self, engine=None):
         device = self.make(engine=engine)
-        device.enroll("Хозяин", [record(MARK_OWNER) for _ in range(3)])
+        device.enroll("Олег", [record(MARK_OWNER) for _ in range(3)])
         return device
 
     def test_owner_other_unsure(self):
@@ -264,7 +264,7 @@ class IdentifyTests(VoiceIdTestCase, unittest.TestCase):
 
         owner = device.identify(voice(MARK_OWNER), voice_id.SAMPLE_RATE)
         self.assertEqual(owner.verdict, voice_id.VERDICT_OWNER)
-        self.assertEqual(owner.name, "Хозяин")
+        self.assertEqual(owner.name, "Олег")
         self.assertAlmostEqual(owner.score, 1.0, places=4)
 
         other = device.identify(voice(MARK_OTHER), voice_id.SAMPLE_RATE)
@@ -277,14 +277,14 @@ class IdentifyTests(VoiceIdTestCase, unittest.TestCase):
         # «Неуверенно» тоже называет БЛИЖАЙШИЙ профиль — как гипотезу. Раньше имя
         # терялось, и модель не знала, кто говорит, а фактов о двух людях в памяти
         # много: она гадала и путала их (живая жалоба владельца 18.11.2026).
-        self.assertEqual(unsure.name, "Хозяин")
+        self.assertEqual(unsure.name, "Олег")
         self.assertIn("ближайший профиль", unsure.reason)
         self.assertAlmostEqual(unsure.score, _COS_UNSURE, places=3)
 
     def test_verdict_reason_has_no_vectors(self):
         device = self.enrolled()
         match = device.identify(voice(MARK_OWNER), voice_id.SAMPLE_RATE)
-        self.assertIn("Хозяин", match.reason)
+        self.assertIn("Олег", match.reason)
         for value in VEC_OWNER:
             self.assertNotIn(repr(value), match.reason)
 
@@ -337,12 +337,12 @@ class IdentifyTests(VoiceIdTestCase, unittest.TestCase):
     def test_two_profiles_are_told_apart(self):
         engine = FakeEngine({MARK_OWNER: VEC_OWNER, MARK_OTHER: VEC_OTHER})
         device = self.make(engine=engine)
-        device.enroll("Хозяин", [record(MARK_OWNER)])
+        device.enroll("Олег", [record(MARK_OWNER)])
         device.enroll("Гость", [record(MARK_OTHER)])
 
         first = device.identify(voice(MARK_OWNER), voice_id.SAMPLE_RATE)
         second = device.identify(voice(MARK_OTHER), voice_id.SAMPLE_RATE)
-        self.assertEqual((first.verdict, first.name), (voice_id.VERDICT_OWNER, "Хозяин"))
+        self.assertEqual((first.verdict, first.name), (voice_id.VERDICT_OWNER, "Олег"))
         self.assertEqual((second.verdict, second.name), (voice_id.VERDICT_OWNER, "Гость"))
 
     def test_dim_mismatch_is_none(self):
@@ -397,7 +397,7 @@ class IdentifyTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_model_unavailable_with_profiles_is_none_not_other(self):
         """Профили есть, а модель не поднялась -> «нечем проверять», не «чужой»."""
-        write_profile(self.voice_dir, "Хозяин", VEC_OWNER)
+        write_profile(self.voice_dir, "Олег", VEC_OWNER)
         device = voice_id.VoiceId(engine="resemblyzer", data_dir=self.data)
         match = device.identify(voice(MARK_OWNER), voice_id.SAMPLE_RATE)
         self.assertEqual(match.verdict, voice_id.VERDICT_NONE)
@@ -419,7 +419,7 @@ class DisabledTests(VoiceIdTestCase, unittest.TestCase):
     def test_disabled_enroll_refused(self):
         device = self.make(enabled=False)
         with self.assertRaises(voice_id.VoiceIdError) as ctx:
-            device.enroll("Хозяин", [record()])
+            device.enroll("Олег", [record()])
         self.assertIn("выключено", str(ctx.exception))
         self.assertFalse(self.voice_dir.exists())
 
@@ -430,9 +430,9 @@ class DisabledTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_disabled_with_profiles_is_none_not_other(self):
         """С выключенным модулем профили есть, но вердикт — «нечем проверять»."""
-        write_profile(self.voice_dir, "Хозяин", VEC_OWNER)
+        write_profile(self.voice_dir, "Олег", VEC_OWNER)
         device = self.make(enabled=False)
-        self.assertEqual(device.profiles()[0]["name"], "Хозяин")
+        self.assertEqual(device.profiles()[0]["name"], "Олег")
         match = device.identify(voice(MARK_OWNER), voice_id.SAMPLE_RATE)
         self.assertEqual(match.verdict, voice_id.VERDICT_NONE)
         self.assertNotEqual(match.verdict, voice_id.VERDICT_OTHER)
@@ -448,22 +448,22 @@ class DisabledTests(VoiceIdTestCase, unittest.TestCase):
                              voice_id.VERDICT_NONE)
             self.assertEqual(device.profiles(), [])
             with self.assertRaises(voice_id.VoiceIdError):
-                device.enroll("Хозяин", [record()])
+                device.enroll("Олег", [record()])
             self.assertEqual(loader.call_count, 0)
 
     def test_toggle_back_on(self):
         device = self.make(enabled=False)
         device.set_enabled(True)
         self.assertTrue(device.enabled)
-        device.enroll("Хозяин", [record()])
+        device.enroll("Олег", [record()])
         self.assertEqual(device.identify(voice(), voice_id.SAMPLE_RATE).verdict,
                          voice_id.VERDICT_OWNER)
 
     def test_forget_works_while_disabled(self):
         """Удаление биометрии не должно зависеть от выключенного переключателя."""
-        write_profile(self.voice_dir, "Хозяин", VEC_OWNER)
+        write_profile(self.voice_dir, "Олег", VEC_OWNER)
         device = self.make(enabled=False)
-        text = device.forget("Хозяин")
+        text = device.forget("Олег")
         self.assertIn("Забыла", text)
         self.assertEqual(list(self.voice_dir.glob("*.json")), [])
 
@@ -475,7 +475,7 @@ class EngineTests(VoiceIdTestCase, unittest.TestCase):
     def test_model_loads_once_for_many_checks(self):
         engine = FakeEngine()
         device = self.make(engine=engine)
-        device.enroll("Хозяин", [record()])
+        device.enroll("Олег", [record()])
         for _ in range(5):
             device.identify(voice(MARK_OWNER), voice_id.SAMPLE_RATE)
         self.assertEqual(engine.loads, 1)
@@ -493,7 +493,7 @@ class EngineTests(VoiceIdTestCase, unittest.TestCase):
         self.assertEqual(device.identify(voice(), voice_id.SAMPLE_RATE).verdict,
                          voice_id.VERDICT_NONE)
         with self.assertRaises(voice_id.VoiceIdError):
-            device.enroll("Хозяин", [record()])
+            device.enroll("Олег", [record()])
 
     def test_missing_onnx_module_is_quiet(self):
         """Импорт движка падает -> модуль просто не готов, без исключений."""
@@ -505,7 +505,7 @@ class EngineTests(VoiceIdTestCase, unittest.TestCase):
             self.assertEqual(device.identify(voice(), voice_id.SAMPLE_RATE).verdict,
                              voice_id.VERDICT_NONE)
             with self.assertRaises(voice_id.VoiceIdError):
-                device.enroll("Хозяин", [record()])
+                device.enroll("Олег", [record()])
 
     def test_engine_load_failure_is_quiet(self):
         engine = FakeEngine()
@@ -531,10 +531,10 @@ class EngineTests(VoiceIdTestCase, unittest.TestCase):
         self.assertIn("Нет модели голоса", device.reason)
 
     def test_profiles_do_not_need_engine(self):
-        write_profile(self.voice_dir, "Хозяин", VEC_OWNER, samples=3)
+        write_profile(self.voice_dir, "Олег", VEC_OWNER, samples=3)
         device = voice_id.VoiceId(engine="resemblyzer", data_dir=self.data)
         self.assertFalse(device.ready)
-        self.assertEqual([p["name"] for p in device.profiles()], ["Хозяин"])
+        self.assertEqual([p["name"] for p in device.profiles()], ["Олег"])
 
 
 # --- хранение профилей ----------------------------------------------------
@@ -543,19 +543,19 @@ class EngineTests(VoiceIdTestCase, unittest.TestCase):
 class StorageTests(VoiceIdTestCase, unittest.TestCase):
     def test_profiles_dir_is_voice_under_data_dir(self):
         device = self.make()
-        device.enroll("Хозяин", [record()])
+        device.enroll("Олег", [record()])
         self.assertEqual(device._voice_dir(), self.data / "voice")
-        self.assertTrue((self.data / "voice" / "Хозяин.json").is_file())
+        self.assertTrue((self.data / "voice" / "Олег.json").is_file())
 
     def test_default_data_dir_uses_paths(self):
         device = voice_id.VoiceId(engine=FakeEngine())
-        device.enroll("Хозяин", [record()])
-        self.assertTrue((Path(paths.DATA_DIR) / "voice" / "Хозяин.json").is_file())
+        device.enroll("Олег", [record()])
+        self.assertTrue((Path(paths.DATA_DIR) / "voice" / "Олег.json").is_file())
 
     def test_atomic_write_leaves_no_temp_files(self):
         device = self.make()
-        device.enroll("Хозяин", [record()])
-        leftovers = [p.name for p in self.voice_dir.iterdir() if p.name != "Хозяин.json"]
+        device.enroll("Олег", [record()])
+        leftovers = [p.name for p in self.voice_dir.iterdir() if p.name != "Олег.json"]
         self.assertEqual(leftovers, [])
         self.assertEqual(list(self.voice_dir.glob("*" + voice_id.TEMP_SUFFIX)), [])
 
@@ -563,7 +563,7 @@ class StorageTests(VoiceIdTestCase, unittest.TestCase):
         device = self.make()
         with mock.patch.object(voice_id.os, "replace", side_effect=OSError("диск полон")):
             with self.assertRaises(voice_id.VoiceIdError) as ctx:
-                device.enroll("Хозяин", [record()])
+                device.enroll("Олег", [record()])
         self.assertIn("сохранить", str(ctx.exception))
         self.assertEqual(list(self.voice_dir.glob("*")), [])
         self.assertEqual(device.profiles(), [])
@@ -601,14 +601,14 @@ class StorageTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_corrupt_json_does_not_break_identify(self):
         device = self.make()
-        device.enroll("Хозяин", [record(MARK_OWNER)])
+        device.enroll("Олег", [record(MARK_OWNER)])
         (self.voice_dir / "мусор.json").write_text("{это не json", encoding="utf-8")
         (self.voice_dir / "пустой.json").write_text("{}", encoding="utf-8")
         (self.voice_dir / "чужое.json").write_text("[1, 2, 3]", encoding="utf-8")
 
         match = device.identify(voice(MARK_OWNER), voice_id.SAMPLE_RATE)
         self.assertEqual(match.verdict, voice_id.VERDICT_OWNER)
-        self.assertEqual([p["name"] for p in device.profiles()], ["Хозяин"])
+        self.assertEqual([p["name"] for p in device.profiles()], ["Олег"])
 
     def test_profile_with_zero_vector_is_skipped(self):
         write_profile(self.voice_dir, "Ноль", [0.0, 0.0, 0.0, 0.0])
@@ -619,7 +619,7 @@ class StorageTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_profiles_do_not_expose_vectors(self):
         device = self.make()
-        device.enroll("Хозяин", [record()])
+        device.enroll("Олег", [record()])
         item = device.profiles()[0]
         self.assertEqual(sorted(item.keys()), ["created", "name", "samples"])
         self.assertNotIn("vector", json.dumps(device.profiles(), ensure_ascii=False))
@@ -633,10 +633,10 @@ class StorageTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_forget_removes_profile_and_file(self):
         device = self.make()
-        device.enroll("Хозяин", [record()])
-        text = device.forget("Хозяин")
+        device.enroll("Олег", [record()])
+        text = device.forget("Олег")
         self.assertIn("Забыла", text)
-        self.assertIn("Хозяин", text)
+        self.assertIn("Олег", text)
         self.assertEqual(device.profiles(), [])
         self.assertEqual(list(self.voice_dir.glob("*.json")), [])
 
@@ -684,7 +684,7 @@ class ResampleTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_8k_identify_works(self):
         device = self.make()
-        device.enroll("Хозяин", [record(MARK_OWNER, rate=8000)])
+        device.enroll("Олег", [record(MARK_OWNER, rate=8000)])
         match = device.identify(voice(MARK_OWNER, rate=8000), 8000)
         self.assertEqual(match.verdict, voice_id.VERDICT_OWNER)
 
@@ -722,16 +722,16 @@ class WavTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_identify_wav_owner(self):
         device = self.make(engine=self.engine)
-        device.enroll("Хозяин", [record(MARK_OWNER)])
+        device.enroll("Олег", [record(MARK_OWNER)])
         path = self.write_wav(self.tmp / "voice.wav")
 
         match = voice_id.identify_wav(str(path), engine="auto")
         self.assertEqual(match.verdict, voice_id.VERDICT_OWNER)
-        self.assertEqual(match.name, "Хозяин")
+        self.assertEqual(match.name, "Олег")
 
     def test_identify_wav_uses_shared_instance(self):
         device = self.make(engine=self.engine)
-        device.enroll("Хозяин", [record(MARK_OWNER)])
+        device.enroll("Олег", [record(MARK_OWNER)])
         voice_id._SHARED["auto"] = device
         path = self.write_wav(self.tmp / "voice.wav")
 
@@ -794,10 +794,10 @@ class PrivacyTests(VoiceIdTestCase, unittest.TestCase):
         )
         device = self.make(engine=engine)
         with self.assertLogs("kara.voice", level="DEBUG") as logs:
-            device.enroll("Хозяин", [record(MARK_OWNER), record(MARK_OTHER)])
+            device.enroll("Олег", [record(MARK_OWNER), record(MARK_OTHER)])
             device.identify(voice(MARK_OWNER), voice_id.SAMPLE_RATE)
             device.identify(voice(MARK_UNSURE), voice_id.SAMPLE_RATE)
-            device.forget("Хозяин")
+            device.forget("Олег")
             device.profiles()
 
         text = "\n".join(logs.output)
@@ -809,8 +809,8 @@ class PrivacyTests(VoiceIdTestCase, unittest.TestCase):
 
     def test_vector_stays_on_disk(self):
         device = self.make(engine=FakeEngine({MARK_OWNER: VEC_AVG_A}))
-        device.enroll("Хозяин", [record(MARK_OWNER)])
-        payload = json.loads((self.voice_dir / "Хозяин.json").read_text(encoding="utf-8"))
+        device.enroll("Олег", [record(MARK_OWNER)])
+        payload = json.loads((self.voice_dir / "Олег.json").read_text(encoding="utf-8"))
         self.assertEqual(payload["dim"], 4)
         self.assertEqual(len(payload["vector"]), 4)
 
@@ -820,7 +820,7 @@ class PrivacyTests(VoiceIdTestCase, unittest.TestCase):
         device = self.make(engine=engine)
 
         with self.assertRaises(voice_id.VoiceIdError) as ctx:
-            device.enroll("Хозяин", [record()])
+            device.enroll("Олег", [record()])
         self.assertNotIn("0.1234567", str(ctx.exception))
         self.assertNotIn("0.7654321", str(ctx.exception))
 

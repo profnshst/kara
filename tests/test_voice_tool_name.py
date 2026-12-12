@@ -28,7 +28,7 @@ class ProfileNameTests(unittest.TestCase):
             self.assertEqual(vt._clean_name(raw, vi), "Проверка-Тест", raw)
 
     def test_plain_name_is_kept(self):
-        self.assertEqual(vt._clean_name("Хозяин", vi), "Хозяин")
+        self.assertEqual(vt._clean_name("Олег", vi), "Олег")
         self.assertEqual(vt._clean_name("  Влади мир  ", vi), "Влади мир")
 
     def test_empty_name_falls_back(self):
@@ -37,7 +37,7 @@ class ProfileNameTests(unittest.TestCase):
         self.assertEqual(vt._clean_name("   ", vi), vt.DEFAULT_NAME)
 
     def test_quotes_are_stripped(self):
-        self.assertEqual(vt._clean_name('"Хозяин"', vi), "Хозяин")
+        self.assertEqual(vt._clean_name('"Олег"', vi), "Олег")
 
     def test_long_name_is_truncated(self):
         name = vt._clean_name("О" * 200, vi)
@@ -45,7 +45,7 @@ class ProfileNameTests(unittest.TestCase):
         self.assertTrue(name)
 
     def test_trailing_slash_does_not_break(self):
-        self.assertEqual(vt._clean_name(r"C:\Кара\Хозяин" + "\\", vi), "Хозяин")
+        self.assertEqual(vt._clean_name(r"C:\Кара\Олег" + "\\", vi), "Олег")
 
 
 if __name__ == "__main__":

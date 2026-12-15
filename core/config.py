@@ -215,6 +215,8 @@ FIELD_NAMES = {
     "voice_id_enabled": "Узнавать хозяина по голосу",
     "ignore_other_voices": "Реагировать только на хозяина",
     "voice_threshold_low": "Порог «чужой»",
+    "auto_update": "Обновляться автоматически",
+    "reasoning_effort": "Уровень рассуждений",
     "stt_model": "Модель распознавания",
     "stt_device": "Считать распознавание",
     "stt_compute": "Точность распознавания",
@@ -327,6 +329,10 @@ def workdir_root_problem(value: str) -> str:
 #: Что можно выбрать для распознавания речи. Пусто/auto — подобрать по компьютеру:
 #: видеокарта есть — cuda и модель побольше, нет — процессор и small. Владелец
 #: 09.12.2026: «Кара может оказаться и на слабом компьютере» — поэтому выбор её.
+#: Уровни рассуждения модели. Пусто — «как в .env» (там medium). Шкала шлюза:
+#: low/medium/high/max; числа не принимаются (проверено 22.11.2026).
+REASONING_CHOICES = ("", "low", "medium", "high", "max")
+
 STT_CHOICES = {
     "stt_model": ("", "small", "medium", "large-v3"),
     "stt_device": ("auto", "cpu", "cuda"),
@@ -350,6 +356,12 @@ DEFAULTS = {
     #: Распознавание речи. Пусто/auto — подобрать по компьютеру (видеокарта и её
     #: объём). Владелец 09.12.2026: «Кара может оказаться и на слабом компьютере»
     #: — поэтому это НАСТРОЙКА, а не зашитое под одно железо значение.
+    #: Уровень рассуждений: пусто — как в .env (medium). Владелец 15.12.2026
+    #: попросил вынести в настройки: low — быстрее и дешевле, high/max — глубже.
+    #: Автообновление с GitHub: при выходе новой версии Кара ставит её сама
+    #: (просьба владельца 15.12.2026). Выключается галочкой в настройках.
+    "auto_update": True,
+    "reasoning_effort": "",
     "stt_model": "",
     "stt_device": "auto",
     "stt_compute": "auto",
@@ -602,12 +614,18 @@ def apply_settings(patch, base=None):
                 # Пустая строка — это «папка по умолчанию», а не ошибка;
                 # а вот число или список в файле настроек — уже мусор.
                 _log.warning("Рабочая папка в настройках не строка — оставляю прежнюю")
-        elif field in ("allow_outside_paths", "confirm_live_edit", "harness_enabled"):
+        elif field in ("allow_outside_paths", "confirm_live_edit", "harness_enabled", "auto_update"):
             v = _as_flag(raw)
             if v is None:
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]
             else:
                 s[field] = v
+        elif field == "reasoning_effort":
+            text = str(raw or "").strip().lower()
+            if text not in REASONING_CHOICES:
+                _log.warning("Уровень рассуждений: незнакомое «%s» — беру как в .env", raw)
+                text = ""
+            s[field] = text
         elif field in ("stt_model", "stt_device", "stt_compute"):
             #: Строка из известного набора. Незнакомое значение — не отказ, а «авто»:
             #: опечатка в файле настроек не должна лишать человека распознавания.

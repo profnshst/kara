@@ -990,7 +990,9 @@ class Llm:
         Каре нельзя падать: повторяем запрос без параметра и запоминаем это,
         чтобы не платить отказом каждый ход.
         """
-        effort = str(ZVENOAI_REASONING or "").strip()
+        #: Настройка окна важнее .env: владелец сам выбирает глубину рассуждений.
+        chosen = str((getattr(self, "_settings", None) or {}).get("reasoning_effort") or "").strip()
+        effort = chosen or str(ZVENOAI_REASONING or "").strip()
         if not effort or getattr(self, "_reasoning_rejected", False):
             return self._client.chat.completions.create(**kwargs)
         try:

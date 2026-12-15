@@ -223,6 +223,9 @@ LOCAL_VOICE_BUSY_ATTEMPTS = 2
 #: подъём не удался, клон молчал до перезагрузки — Кара отвечала встроенным
 #: голосом Windows. Теперь ядро замечает «служба не отвечает» и поднимает её
 #: само, но не чаще раза в пять минут: молотить процессами нельзя.
+#: Сколько ждём подъёма службы клона при прогреве на старте (секунды).
+#: start.ps1 сам ждёт готовности до 120 с, здесь — с запасом.
+LOCAL_VOICE_BOOT_WAIT = 150.0
 LOCAL_VOICE_START_COOLDOWN = 300.0
 #: Предел фрагмента локального синтеза, знаков: длинное предложение режем по
 #: запятым, чтобы первый кусок был коротким и звук пошёл почти сразу.
@@ -1280,14 +1283,35 @@ class Tts:
         return warmed
 
     async def _warm_local(self) -> bool:
-        """Греет локальный компонент в фоне: первый ответ не платит 13–16 с."""
+        """Греет локальный компонент в фоне: первый ответ не платит 13–16 с.
+
+        Живой случай 15.12.2026: после перезапуска Кары служба клона не была
+        запущена, а прогрев лишь попробовал /warm и сдался. Служба поднялась только
+        в момент первого ответа и не успела (загрузка ударений 33 с при занятом
+        процессоре) — Кара ушла на встроенный голос Windows. Поэтому теперь прогрев
+        САМ поднимает службу и ждёт её готовности, а потом греет модель: к первому
+        голосовому ходу клон уже на месте.
+        """
         if not self.local_available():
             return False
         loop = asyncio.get_running_loop()
+        client = self._local_client()
+
+        def prepare() -> bool:
+            if not client.health():
+                self._start_local_service()
+                deadline = time.monotonic() + LOCAL_VOICE_BOOT_WAIT
+                while time.monotonic() < deadline:
+                    if client.health():
+                        break
+                    time.sleep(1.0)
+                else:
+                    _log.info("Служба локального голоса не поднялась за %.0f с", LOCAL_VOICE_BOOT_WAIT)
+                    return False
+            return bool(client.warm())
+
         try:
-            return bool(
-                await loop.run_in_executor(_local_pool(), self._local_client().warm)
-            )
+            return bool(await loop.run_in_executor(_local_pool(), prepare))
         except Exception as e:  # noqa: BLE001 — компонент необязателен
             _log.info("Прогрев локального голоса не удался (%s)", e.__class__.__name__)
             return False

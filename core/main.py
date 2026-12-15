@@ -26,6 +26,7 @@ import sys
 import time
 
 import keyboard
+from .version import VERSION
 
 from . import audio, clock, log, paths, sources, soul, speech
 from . import executors
@@ -1689,6 +1690,8 @@ class Kara:
         # секунды, и первый голосовой ход не должен за них платить (живой замер
         # 16.11.2026: первый ход 12,19 с, дальше 1,5–1,7 с). Фоном, без ожидания.
         self._stt_warmup_task = asyncio.create_task(self._warm_stt())
+        # Автообновление с GitHub: тихая проверка в фоне (см. core/updates.py).
+        self._update_task = asyncio.create_task(self._update_watch())
         await asyncio.sleep(0.3)
         if self._serve.done():
             error = self._serve.exception()
@@ -1717,6 +1720,51 @@ class Kara:
             await warmup()
         except Exception as e:  # noqa: BLE001 — прогрев не важнее работы Кары
             _log.debug("Прогрев синтеза не удался: %s", e.__class__.__name__)
+
+    async def _update_watch(self) -> None:
+        """Автообновление с GitHub: проверить и, если вышла новая версия, поставить её.
+
+        Владелец 15.12.2026: «важно, чтобы новая версия Кары могла обновляться
+        самостоятельно с репозитория GitHub». Тихо: пауза после запуска, затем
+        проверка и дальше раз в несколько часов. Скачиваем, сверяем SHA256 и отдаём
+        установку помощнику, который переживёт остановку Кары (core/updates.py).
+        """
+        from . import updates
+
+        if os.environ.get("KARA_NO_UPDATE"):
+            return
+        await asyncio.sleep(30.0)
+        while True:
+            try:
+                if bool(self.settings.get("auto_update", True)):
+                    found = await asyncio.to_thread(updates.available)
+                    if found:
+                        _log.info("Нашла обновление Кары: %s (сейчас %s)", found["tag"], VERSION)
+                        await self._send(
+                            {
+                                "type": "chat_note",
+                                "text": "Нашла новую версию Кары %s — обновляюсь…" % found["tag"],
+                            }
+                        )
+                        await asyncio.to_thread(self._apply_update, found)
+                        return
+            except Exception as e:  # noqa: BLE001 — обновление не важнее работы
+                _log.warning("Проверка обновлений не удалась: %s", e.__class__.__name__)
+            await asyncio.sleep(updates.CHECK_INTERVAL)
+
+    def _apply_update(self, found: dict) -> None:
+        """Скачать установщик и запустить установку. Работает в отдельном потоке."""
+        from . import updates
+
+        try:
+            installer = updates.download(found)
+        except updates.UpdateError as e:
+            _log.warning("Обновление не скачалось: %s", e)
+            return
+        try:
+            updates.apply(installer)
+        except updates.UpdateError as e:
+            _log.warning("Обновление не запустилось: %s", e)
 
     async def _warm_stt(self) -> None:
         """Прогрев распознавания: создаёт модель Whisper заранее, в фоне.

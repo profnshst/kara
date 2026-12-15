@@ -1088,6 +1088,37 @@ def _build_general_tab(frame, kara, loop):
         command=on_harness_toggle,
     ).grid(row=100, column=0, columnspan=2, sticky="w", pady=(2, 2))
 
+    # Автообновление с GitHub (просьба владельца 15.12.2026).
+    auto_update_var = tk.BooleanVar(value=bool(cur.get("auto_update", True)))
+
+    def on_auto_update_toggle() -> None:
+        from .config import apply_settings, save_settings
+
+        merged, errors = apply_settings(
+            {"auto_update": bool(auto_update_var.get())}, kara.settings
+        )
+        if errors:
+            _log.warning("Настройка обновлений не сохранилась: %s", errors)
+            return
+        kara.settings = merged
+        try:
+            save_settings(merged)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Настройка обновлений не сохранилась: %s", e.__class__.__name__)
+        note(
+            kara,
+            loop,
+            "Обновления с GitHub: включены." if auto_update_var.get()
+            else "Обновления с GitHub: выключены.",
+        )
+
+    ttk.Checkbutton(
+        frame,
+        text="Обновляться автоматически с GitHub",
+        variable=auto_update_var,
+        command=on_auto_update_toggle,
+    ).grid(row=101, column=0, columnspan=2, sticky="w", pady=(2, 2))
+
     fkeys = ["F%d" % i for i in range(1, 13)]
     letters = [c.upper() for c in CHAT_KEY_LETTERS]
     mouse_labels = [MOUSE_PTT_LABELS[4], MOUSE_PTT_LABELS[5], MOUSE_PTT_LABELS[0]]
@@ -1151,6 +1182,19 @@ def _build_general_tab(frame, kara, loop):
     ttk.Combobox(
         frame, textvariable=complex_var, values=complex_labels, state="readonly", width=30
     ).grid(row=98, column=1, sticky="e", pady=4)
+    reasoning_labels = ["как в .env", "low", "medium", "high", "max"]
+    reasoning_var = tk.StringVar(value=str(cur.get("reasoning_effort") or "") or "как в .env")
+    ttk.Label(frame, text="Уровень рассуждений:").grid(row=97, column=0, sticky="w", pady=4)
+    ttk.Combobox(
+        frame, textvariable=reasoning_var, values=reasoning_labels, state="readonly", width=30
+    ).grid(row=97, column=1, sticky="w", pady=4)
+    ttk.Label(
+        frame,
+        text="low — быстрее и дешевле, high/max — глубже (для сложных задач)",
+        foreground="#666666",
+        justify="left",
+    ).grid(row=97, column=2, sticky="w", padx=(8, 0), pady=4)
+
     ttk.Label(
         frame,
         text="Kimi K3 — дорогая проба: по ответу примерно в 19 раз дороже DeepSeek",
@@ -1415,6 +1459,9 @@ def _build_general_tab(frame, kara, loop):
             #: «как основная» — пустое значение: тогда со второго витка берётся основная.
             "model_complex": ("" if complex_var.get() == "как основная"
                               else model_by_label.get(complex_var.get(), "")),
+            #: «как в .env» — пустое значение.
+            "reasoning_effort": ("" if reasoning_var.get() == "как в .env"
+                                 else reasoning_var.get()),
             "ptt_mouse": MOUSE_PTT_VALUES.get(vars_["ptt_mouse"].get(), 0),
             # Голос: подпись списка → значение настройки (off/fallback/always).
             # Непонятная подпись не сохраняется как мусор — остаётся «автоматически».

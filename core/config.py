@@ -100,7 +100,7 @@ MODEL_CHOICES = (
     #: снимок ответил на все пять и на простых дешевле вдвое (203 против 435
     #: токенов). Поэтому он первый — то есть по умолчанию.
     ("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214 (новая, по умолчанию)"),
-    ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (плавающая)"),
+    ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
     #: Со ЗРЕНИЕМ: Кара смотрит на экран, поэтому скриншоты понимает именно эта.
     #: Экспериментальная (-exp): если начнёт капризничать — вернуться на v4.1-flash.
     ("deepseek/deepseek-v4-flash-vision-exp", "DeepSeek V4 Flash Vision (со зрением)"),

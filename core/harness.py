@@ -33,7 +33,10 @@ from . import config, log, paths, secret
 
 #: Шлюз и модель — те же, что у Кары: движок работает с её ключом.
 BASE_URL = getattr(config, "ZVENOAI_BASE_URL", "") or "https://api.zvenoai.ai/v1"
-MODEL = "deepseek/deepseek-v4.1-flash"
+#: Модель движения Harness. 1214 — потому что Computer Use (управление экраном)
+#: обучен именно на ней и на будущих релизах; для 1017 и V4-Pro он не рекомендован
+#: (разбор 15.12.2026). Harness у Кары как раз работает с экраном и документами.
+MODEL = "deepseek/deepseek-v4.1-flash-1214"
 
 _log = log.get("kara.harness")
 

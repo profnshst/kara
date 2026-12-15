@@ -29,6 +29,7 @@ class ModelChoiceConfigTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(
             values,
             [
+                "deepseek/deepseek-v4.1-flash-1214",
                 "deepseek/deepseek-v4.1-flash",
                 "deepseek/deepseek-v4-flash-vision-exp",
                 "z-ai/glm-5.3-flash",
@@ -38,6 +39,16 @@ class ModelChoiceConfigTests(KaraTestCase, unittest.TestCase):
         )
         for _value, label in config.MODEL_CHOICES:
             self.assertTrue(label.strip(), "у модели должна быть понятная подпись")
+
+    def test_newest_snapshot_is_the_default(self):
+        """15.12.2026: датированный снимок 1214 первый — значит он и по умолчанию.
+
+        Замер: плавающая v4.1-flash на двух трудных задачах истратила бюджет
+        размышлений и не ответила, а снимок ответил на все пять и дешевле вдвое.
+        """
+        from core import config
+
+        self.assertEqual(config.MODEL_DEFAULT, "deepseek/deepseek-v4.1-flash-1214")
 
     def test_default_setting_means_env(self):
         self.assertEqual(config.DEFAULTS["model"], "", "пусто — «как в .env»")

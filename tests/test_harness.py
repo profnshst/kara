@@ -829,7 +829,33 @@ class RateLimitRetryTests(KaraTestCase, unittest.TestCase):
         self.assertFalse(llm_mod._is_rate_limit(RuntimeError("плохой запрос")))
 
 
+class TokenBudgetTests(KaraTestCase, unittest.TestCase):
+    """Потолок ответа и модель Harness (разбор статьи о 1214, 15.12.2026).
+
+    «У «думающих» моделей рассуждения съедают лимит»: при 8192 токенах 1214 провалила
+    все 12 попыток, при 32768 — решила 6/6. Наш собственный замер 11.12 показал то же:
+    плавающая модель истратила бюджет и вернула ПУСТОЙ ответ. Потолок обязателен.
+    """
+
+    def test_answer_cap_is_generous(self):
+        from core import llm as llm_mod
+
+        self.assertGreaterEqual(llm_mod.MAX_ANSWER_TOKENS, 8000,
+                                "потолок слишком мал: размышления съедят ответ")
+        source = (ROOT / "core" / "llm.py").read_text(encoding="utf-8")
+        self.assertIn('kwargs.setdefault("max_tokens", MAX_ANSWER_TOKENS)', source,
+                      "потолок не применяется к запросам")
+
+    def test_harness_uses_the_snapshot_trained_for_computer_use(self):
+        from core import harness
+
+        self.assertEqual(harness.MODEL, "deepseek/deepseek-v4.1-flash-1214",
+                         "Computer Use обучен на 1214, а не на плавающей версии")
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
 
     unittest.main()

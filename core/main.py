@@ -34,6 +34,8 @@ from .apikey import prompt_and_apply, read_key
 from .bridge import Bridge
 from .chatcontent import build_attachments
 from .config import (
+    welcome_text,
+    resolve_language,
     BRIDGE_HOST,
     BRIDGE_PORT,
     DEFAULTS,
@@ -127,6 +129,7 @@ TOOL_MARKUP_REPLY = "Не получилось выполнить — попро
 # строка уходит в окно и в голос молчанием — это выглядит как «Кара зависла»
 # (живой случай 17.11.2026: 62 пустых ответа, 60 — сразу после переспроса).
 EMPTY_ANSWER_REPLY = "Не смогла ответить — повтори, пожалуйста."
+EMPTY_ANSWER_REPLY_EN = "I could not answer — please repeat."
 # Сколько ждём ответа на «записать файл?» / «отправить форму?» в окне.
 # Владелец выбрал вариант «спрашивать перед записью и отправкой»: без ответа
 # считаем отказом, а не действуем наугад.
@@ -2034,14 +2037,16 @@ class Kara:
         if lock is None:
             # Лёгкая заглушка в проверках: замка нет, создаём разово.
             model, device, compute = stt_mod.resolve(getattr(self, "settings", None))
-            _log.info("Загружаю Whisper (%s, %s/%s)…", model, device, compute)
-            self.stt = Stt(model, device, compute)
+            stt_lang = resolve_language(getattr(self, "settings", None))
+            _log.info("Загружаю Whisper (%s, %s/%s, язык %s)…", model, device, compute, stt_lang)
+            self.stt = Stt(model, device, compute, language=stt_lang)
             return self.stt
         with lock:
             if self.stt is None:
                 model, device, compute = stt_mod.resolve(getattr(self, "settings", None))
-                _log.info("Загружаю Whisper (%s, %s/%s)…", model, device, compute)
-                self.stt = Stt(model, device, compute)
+                stt_lang = resolve_language(getattr(self, "settings", None))
+                _log.info("Загружаю Whisper (%s, %s/%s, язык %s)…", model, device, compute, stt_lang)
+                self.stt = Stt(model, device, compute, language=stt_lang)
         return self.stt
 
     async def transcribe(self, path: str) -> str:
@@ -3357,6 +3362,28 @@ class Kara:
         никаких предупреждений: синтез просто идёт ступенью ниже.
         """
         values = settings if isinstance(settings, dict) else self.settings
+        language = resolve_language(values)
+        #: Уже загруженное распознавание переключаем на лету: язык — часть
+        #: настроек, и менять его без перезапуска Кары удобнее.
+        if getattr(self, "stt", None) is not None:
+            try:
+                self.stt.language = language
+            except Exception:  # noqa: BLE001 — заглушки в проверках
+                pass
+        try:
+            self.tts.set_language(language)
+        except Exception as e:  # noqa: BLE001 — язык не важнее голоса
+            _log.warning("Язык озвучки не применился: %s", e.__class__.__name__)
+        if language == "en":
+            #: Английский режим: локальный клон (F5-TTS_RUSSIAN) русский, поэтому в
+            #: английском он выключен — говорит облачный английский голос или
+            #: встроенный голос Windows (KARA_SAPI_LANG=en).
+            try:
+                self.tts.apply_local_voice("off", values.get("local_voice_dir", ""))
+            except Exception as e:  # noqa: BLE001
+                _log.warning("Политика голоса не применилась: %s", e.__class__.__name__)
+            _log.info("Язык: английский — локальный клон (русский) выключен, голос английский")
+            return
         try:
             self.tts.apply_local_voice(
                 values.get("local_voice", "fallback"),
@@ -4987,6 +5014,8 @@ class Kara:
             # в голос. Говорим честно, а случай виден в журнале проблем.
             _log.warning("После чистки от ответа ничего не осталось — говорю честно")
             self.note_problem("Ответ модели после чистки оказался пустым")
+            if resolve_language(getattr(self, "settings", None)) == "en":
+                return EMPTY_ANSWER_REPLY_EN
             return EMPTY_ANSWER_REPLY
         return cleaned
 
@@ -5489,7 +5518,7 @@ async def hotkey_mode() -> None:
             return
         try:
             _log.info("Первый запуск — приветствие")
-            await kara.speak(WELCOME_TEXT)
+            await kara.speak(welcome_text(resolve_language(getattr(kara, "settings", None))))
             marker.write_text("ok", encoding="utf-8")
         except Exception as e:
             _log.warning("Не удалось проиграть приветствие: %s", e)

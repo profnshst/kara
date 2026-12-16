@@ -488,7 +488,9 @@ class HistoryLimitTests(unittest.TestCase):
     def fill(self, llm, count=160):
         for number in range(count):
             llm._history.append(
-                {"role": "assistant", "content": ("ответ%03d " % number) + "я" * 990}
+                #: 16.12.2026: потолок запроса поднят 40k → 160k знаков, поэтому наполняем
+                #: историю заведомо длиннее нового потолка.
+                {"role": "assistant", "content": ("ответ%03d " % number) + "я" * 1200}
             )
 
     def test_char_limit_applies_to_request_not_file(self):

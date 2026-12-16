@@ -179,7 +179,8 @@ class SttWarmupTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
             created.append(1)
             return mock.Mock()
 
-        with mock.patch.object(main_mod, "Stt", lambda *a: build()):
+        #: 16.12.2026: Stt получает ещё и language=... — заглушка принимает параметры.
+        with mock.patch.object(main_mod, "Stt", lambda *a, **k: build()):
             threads = [threading.Thread(target=kara.ensure_stt) for _ in range(4)]
             for thread in threads:
                 thread.start()

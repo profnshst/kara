@@ -115,7 +115,10 @@ class LookScreenPromptTests(unittest.TestCase):
 
     def test_verify_after_action_rule(self):
         self.assertIn("look_screen", self.prompt)
-        self.assertIn("«Готово» говори только после проверки", self.prompt)
+        #: 16.12.2026: правило проверки перед «готово» стало строже — с перечнем
+        #: «файл перечитай / экран посмотри свежим снимком».
+        self.assertIn("ПЕРЕД СЛОВОМ «готово»", self.prompt)
+        self.assertIn("НЕ говори «готово»", self.prompt)
 
     def test_no_blind_repeats_rule(self):
         self.assertIn("не повторяй вслепую", self.prompt)

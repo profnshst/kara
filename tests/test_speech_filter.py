@@ -319,7 +319,11 @@ class MarkupNegativeControlTests(KaraTestCase, unittest.TestCase):
     def test_without_rule_markup_would_be_spoken(self):
         # Защиты теперь два слоя: правило разметки вызова И вырезание инлайновой
         # разметки (теги). «Снять защиту» = снять оба, иначе проверка пустая.
+        #: 16.12.2026: кроме _TOOL_TAG_RE появились правила на произвольные
+        #: XML-теги, поэтому «выключить защиту» = выключить их все разом.
         with mock.patch.object(speech, "_TOOL_TAG_RE", self.NEVER), \
+                mock.patch.object(speech, "_XML_TAG_RE", self.NEVER), \
+                mock.patch.object(speech, "_JUNK_TAG_RE", self.NEVER), \
                 mock.patch.object(speech, "strip_inline_code", lambda text: text):
             spoken, _details = speech.speech_ready(OWNER_TOOL_MARKUP)
 
@@ -335,7 +339,9 @@ class MarkupNegativeControlTests(KaraTestCase, unittest.TestCase):
         kara.llm = llm_mod.Llm.__new__(llm_mod.Llm)
         kara.note_problem = lambda what, detail="": None
 
-        with mock.patch.object(speech, "_TOOL_TAG_RE", self.NEVER):
+        with mock.patch.object(speech, "_TOOL_TAG_RE", self.NEVER), \
+                mock.patch.object(speech, "_XML_TAG_RE", self.NEVER), \
+                mock.patch.object(speech, "_JUNK_TAG_RE", self.NEVER):
             cleaned = kara._clean_answer(OWNER_TOOL_MARKUP)
 
         # Старая проверка llm.py эту форму не знает (после «invoke» идёт «_»,

@@ -28,10 +28,39 @@ CloseApplications=no
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+russian.AutostartDesc=Запускать Кара при входе в Windows
+english.AutostartDesc=Start Kara when Windows starts
+russian.AdditionalGroup=Дополнительно:
+english.AdditionalGroup=Additional:
+russian.RunKara=Запустить Кара
+english.RunKara=Launch Kara
+russian.RunVoiceLocal=Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)
+english.RunVoiceLocal=Install local voice (~10 GB download, 10–20 minutes)
+russian.RunOffice=Подготовить офисный движок для Word/Excel (скачивание ~300 МБ, один раз)
+english.RunOffice=Prepare the office engine for Word/Excel (~300 MB download, once)
+russian.RunStt=Подготовить распознавание речи (скачивание ~500 МБ, один раз)
+english.RunStt=Prepare speech recognition (~500 MB download, once)
+russian.StatusHarness=Ставлю движок Harness...
+english.StatusHarness=Installing the Harness engine...
+russian.KeyPageTitle=API-ключ ZvenoAI
+english.KeyPageTitle=ZvenoAI API key
+russian.KeyPageSubtitle=Кара отвечает через нейросеть ZvenoAI (сейчас — DeepSeek V4.1 Flash).
+english.KeyPageSubtitle=Kara answers through the ZvenoAI neural network (currently DeepSeek V4.1 Flash).
+russian.KeyPageDesc=Вставьте ваш API-ключ с zveno.ai (формат sk-...). Ключ будет зашифрован средствами Windows и сохранён только в вашей учётной записи (%LOCALAPPDATA%\Kara\key.bin). Если ключ уже введён ранее, поле можно оставить пустым.
+english.KeyPageDesc=Paste your API key from zveno.ai (format sk-...). The key is encrypted with Windows tools and stored only in your account (%LOCALAPPDATA%\Kara\key.bin). If you already entered a key before, you may leave this field empty.
+russian.KeyPageField=API-ключ ZvenoAI:
+english.KeyPageField=ZvenoAI API key:
+russian.AlreadyInstalled=Установлена версия Кары %1. Этот установщик — версия %2: она не новее, обновлять нечего. Если нужно переустановить, сначала удалите Кару («Параметры → Приложения»).
+english.AlreadyInstalled=Kara version %1 is already installed. This installer is version %2: it is not newer, so there is nothing to update. To reinstall, uninstall Kara first (Settings → Apps).
+russian.KeySaveFailed=Не удалось сохранить API-ключ в защищённое хранилище Windows.%n%nКара установится, но отвечать не сможет. Введите ключ вручную: правый клик по значку Кары возле часов → «API-ключ…».%n%nФайл с ключом лежит здесь: %1
+english.KeySaveFailed=Could not save the API key to the Windows secure storage.%n%nKara will be installed but will not be able to answer. Enter the key manually: right-click the Kara icon near the clock → "API key…".%n%nThe key file is here: %1
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "autostart"; Description: "Запускать Кара при входе в Windows"; GroupDescription: "Дополнительно:"; Flags: unchecked
+Name: "autostart"; Description: "{cm:AutostartDesc}"; GroupDescription: "{cm:AdditionalGroup}"; Flags: unchecked
 
 [Files]
 Source: "stage\Kara\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
@@ -66,7 +95,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "KaraVoiceLocal"; ValueData: "wscript.exe //B //Nologo ""{localappdata}\Kara\voice-local\voice_launch.vbs"""; Flags: uninsdeletevalue
 
 [Run]
-Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; Description: "Запустить Кара"; Flags: postinstall skipifsilent runasoriginaluser nowait
+Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.vbs"" ""{app}\scripts\start_kara.ps1"""; Description: "{cm:RunKara}"; Flags: postinstall skipifsilent runasoriginaluser nowait
 ; Зависимости компонента голоса (torch с CUDA, coqui-tts, f5-tts, ruaccent —
 ; около 10 ГБ) ставятся ПОСЛЕ установки и отдельным окном: визард не должен
 ; висеть 10–20 минут. Ставит uv из поставки Кары: он сам скачает нужный
@@ -75,18 +104,18 @@ Filename: "wscript.exe"; Parameters: "//B //Nologo ""{app}\scripts\kara_launch.v
 ; Комплектный Python оставлен запасным вариантом. runasoriginaluser — окружение
 ; и автозапуск службы живут в профиле пользователя, а не в администратора.
 ; Шелл выбираем в [Code]: pwsh 7, а если его нет — Windows PowerShell.
-Filename: "pwsh.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -UvPath ""{app}\tools\uv.exe"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist; Check: HasPowerShellSeven
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -UvPath ""{app}\tools\uv.exe"" -BundledPython ""{app}\python\python.exe"""; Description: "Установить локальный голос (скачивание ~10 ГБ, 10–20 минут)"; Flags: postinstall skipifsilent runasoriginaluser nowait; Check: HasNoPowerShellSeven
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install_harness.ps1"" -InstallDir ""{app}"" -DataDir ""{localappdata}\Kara"""; StatusMsg: "Ставлю движок Harness..."; Flags: runhidden
+Filename: "pwsh.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -UvPath ""{app}\tools\uv.exe"" -BundledPython ""{app}\python\python.exe"""; Description: "{cm:RunVoiceLocal}"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist; Check: HasPowerShellSeven
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{localappdata}\Kara\voice-local\install.ps1"" -UvPath ""{app}\tools\uv.exe"" -BundledPython ""{app}\python\python.exe"""; Description: "{cm:RunVoiceLocal}"; Flags: postinstall skipifsilent runasoriginaluser nowait; Check: HasNoPowerShellSeven
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install_harness.ps1"" -InstallDir ""{app}"" -DataDir ""{localappdata}\Kara"""; StatusMsg: "{cm:StatusHarness}"; Flags: runhidden
 ; Локальный офисный движок (Word/Excel: формулы, PDF, страницы) скачивается при
 ; ПЕРВОМ обращении, и это выглядело как «Кара зависла» (жалоба владельца
 ; 30.11.2026: «тупит в Word и Excel»). Готовим заранее, отдельной задачей: отказ
 ; ничего не ломает — движок скачается при первом обращении, как раньше.
-Filename: "{app}\python\python.exe"; Parameters: """{app}\scripts\prepare_office.py"""; Description: "Подготовить офисный движок для Word/Excel (скачивание ~300 МБ, один раз)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist
+Filename: "{app}\python\python.exe"; Parameters: """{app}\scripts\prepare_office.py"""; Description: "{cm:RunOffice}"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist
 ; Модель распознавания речи (~500 МБ) качалась при ПЕРВОМ обращении к Каре, и
 ; первый разговор начинался с ожидания. Готовим заранее, отдельной задачей;
 ; отказ ничего не ломает — модель скачается при первом обращении, как раньше.
-Filename: "{app}\python\python.exe"; Parameters: """{app}\scripts\prepare_stt.py"""; Description: "Подготовить распознавание речи (скачивание ~500 МБ, один раз)"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist
+Filename: "{app}\python\python.exe"; Parameters: """{app}\scripts\prepare_stt.py"""; Description: "{cm:RunStt}"; Flags: postinstall skipifsilent runasoriginaluser nowait skipifdoesntexist
 
 [InstallDelete]
 ; Модель аватара раньше лежала и в {app} (90 МБ) — теперь она только внутри PCK
@@ -264,10 +293,8 @@ begin
       Exit;
     end;
     { Та же или более новая версия уже стоит: ставить поверх нечего. }
-    MsgBox('Установлена версия Кары ' + Installed + '. Этот установщик — версия '
-      + '{#MyAppVersion}' + ': она не новее, обновлять нечего. '
-      + 'Если нужно переустановить, сначала удалите Кару («Параметры → Приложения»).',
-      mbCriticalError, MB_OK);
+    MsgBox(FmtMessage(CustomMessage('AlreadyInstalled'),
+      [Installed, '{#MyAppVersion}']), mbCriticalError, MB_OK);
     Result := False;
     Exit;
   end;
@@ -316,10 +343,7 @@ begin
   Log('Ключ НЕ сохранён (код помощника ' + IntToStr(ResultCode) + '), файл: ' + KeyFile);
   { Временный файл с ключом не удаляем: его прочитает сам человек по подсказке
     ниже — временная папка установщика уходит вместе с установкой. }
-  MsgBox('Не удалось сохранить API-ключ в защищённое хранилище Windows.' + #13#10#13#10 +
-    'Кара установится, но отвечать не сможет. Введите ключ вручную: правый клик ' +
-    'по значку Кары возле часов → «API-ключ…».' + #13#10#13#10 +
-    'Файл с ключом лежит здесь: ' + TempFile, mbError, MB_OK);
+  MsgBox(FmtMessage(CustomMessage('KeySaveFailed'), [TempFile]), mbError, MB_OK);
 end;
 
 function ReadEnvKey(const EnvPath: String): String;
@@ -529,14 +553,12 @@ var
   I: Integer;
 begin
   KeyPage := CreateInputQueryPage(wpSelectTasks,
-    'API-ключ ZvenoAI',
-    'Кара отвечает через нейросеть ZvenoAI (сейчас — DeepSeek V4.1 Flash).',
-    'Вставьте ваш API-ключ с zveno.ai (формат sk-...). Ключ будет зашифрован ' +
-    'средствами Windows и сохранён только в вашей учётной записи ' +
-    '(%LOCALAPPDATA%\Kara\key.bin). Если ключ уже введён ранее, поле можно оставить пустым.');
+    CustomMessage('KeyPageTitle'),
+    CustomMessage('KeyPageSubtitle'),
+    CustomMessage('KeyPageDesc'));
   { Второй параметр Add — это APassword: True скрывает ввод. Ключ не должен
     светиться на экране (скриншоты, запись экрана, взгляд через плечо). }
-  KeyPage.Add('API-ключ ZvenoAI:', True);
+  KeyPage.Add(CustomMessage('KeyPageField'), True);
 
   { Автозапуск: находим его пункт в списке задач и, если он был включён раньше
     (маркер от удаления), показываем пункт ОТМЕЧЕННЫМ. Так владелец видит, что
@@ -559,9 +581,19 @@ begin
       KeyPage.Edits[0].Text := ReadEnvKey(WizardDirValue() + '\.env');
 end;
 
+function EnvLanguageLine(): String;
+begin
+  { Язык установки: english → en, иначе ru. Ядро читает KARA_LANGUAGE как язык
+    по умолчанию, пока владелец не выбрал язык в настройках Кары. }
+  if ExpandConstant('{language}') = 'english' then
+    Result := 'KARA_LANGUAGE=en'
+  else
+    Result := 'KARA_LANGUAGE=ru';
+end;
+
 function BuildEnvLines(): TArrayOfString;
 begin
-  SetArrayLength(Result, 13);
+  SetArrayLength(Result, 14);
   Result[0] := '# Настройки Kara. API-ключ хранится зашифрованным в DPAPI,';
   Result[1] := '# см. %LOCALAPPDATA%\Kara\key.bin (меню «API-ключ…» в трее).';
   Result[2] := 'ZVENOAI_BASE_URL=https://api.zveno.ai/v1';
@@ -575,6 +607,7 @@ begin
   Result[10] := 'PTT_KEY=f9';
   Result[11] := 'SEARCH_MODEL=perplexity/sonar';
   Result[12] := 'ZVENOAI_MODEL_FALLBACK=anthropic/claude-haiku-5.5';
+  Result[13] := EnvLanguageLine();
 end;
 
 { Обновляет модель в .env СУЩЕСТВУЮЩЕЙ установки.
@@ -609,6 +642,32 @@ begin
     SaveStringsToUTF8File(Path, Lines, False);
 end;
 
+function RefreshEnvLanguage(const Path: String): Boolean;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+  Found: Boolean;
+begin
+  Result := False;
+  if not FileExists(Path) then
+    Exit;
+  if not LoadStringsFromFile(Path, Lines) then
+    Exit;
+  Found := False;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if Pos('KARA_LANGUAGE=', Lines[I]) = 1 then
+    begin
+      Lines[I] := EnvLanguageLine();
+      Found := True;
+    end;
+  if not Found then
+  begin
+    SetArrayLength(Lines, GetArrayLength(Lines) + 1);
+    Lines[GetArrayLength(Lines) - 1] := EnvLanguageLine();
+  end;
+  Result := SaveStringsToUTF8File(Path, Lines, False);
+end;
+
 procedure ApplyEnv();
 var
   Path: String;
@@ -619,6 +678,8 @@ begin
   begin
     if RefreshEnvModel(Path) then
       Log('Модель в .env обновлена: openai/gpt-6-luna -> deepseek/deepseek-v4.1-flash');
+    if RefreshEnvLanguage(Path) then
+      Log('Язык в .env: ' + EnvLanguageLine());
     Exit;  { остальные настройки существующей установки не трогаем }
   end;
   Lines := BuildEnvLines();

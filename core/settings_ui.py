@@ -1015,10 +1015,13 @@ def _build_general_tab(frame, kara, loop):
 
     from .config import (
         CHAT_KEY_LETTERS,
+        LANGUAGE_CHOICES,
+        LANGUAGES,
         MODEL_CHOICES,
         MOUSE_PTT_LABELS,
         MOUSE_PTT_VALUES,
         apply_settings,
+        resolve_language,
         resolve_model,
     )
 
@@ -1155,6 +1158,22 @@ def _build_general_tab(frame, kara, loop):
         justify="left",
     ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
     row += 1
+
+    # Язык общения и интерфейса (просьба владельца 16.12.2026: «добавить выбор
+    # языка (русский/английский), Кару сделать двуязычной»).
+    lang_labels = [LANGUAGES[code] for code in LANGUAGE_CHOICES]
+    lang_by_label = {LANGUAGES[code]: code for code in LANGUAGE_CHOICES}
+    language_var = tk.StringVar(value=LANGUAGES.get(resolve_language(cur), LANGUAGES["ru"]))
+    ttk.Label(frame, text="Язык / Language:").grid(row=96, column=0, sticky="w", pady=(10, 4))
+    ttk.Combobox(
+        frame, textvariable=language_var, values=lang_labels, state="readonly", width=30
+    ).grid(row=96, column=1, sticky="w", pady=(10, 4))
+    ttk.Label(
+        frame,
+        text="Язык ответов Кары, распознавания речи и голоса",
+        foreground="#666666",
+        justify="left",
+    ).grid(row=96, column=2, sticky="w", padx=(8, 0), pady=(10, 4))
 
     # Модель Кары (просьба владельца 01.12.2026): DeepSeek, GLM или Kimi.
     # Значение применяется сразу при сохранении — перезапуск не нужен.
@@ -1455,6 +1474,8 @@ def _build_general_tab(frame, kara, loop):
             "tts_volume": round(vol_var.get() / 100.0, 2),
             # Модель: подпись списка → значение настройки. Незнакомая подпись
             # (модель задана строкой в .env) сохраняется как пусто — «как в .env».
+            #: Язык: подпись → код ru/en (пусто — как при установке).
+            "language": lang_by_label.get(language_var.get(), ""),
             "model": model_by_label.get(model_var.get(), ""),
             #: «как основная» — пустое значение: тогда со второго витка берётся основная.
             "model_complex": ("" if complex_var.get() == "как основная"

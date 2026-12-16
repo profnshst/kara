@@ -18,7 +18,15 @@ _WARMUP = numpy.zeros(16000, dtype="float32")
 
 #: Имя ассистента — «горячее слово» для декодера: faster-whisper подмешивает его
 #: в подсказку, и «Кара» перестаёт распознаваться как «Кари», «Карэ» и подобное.
+def normalize_language(value) -> str:
+    """Язык распознавания: «en» → en, всё остальное → ru."""
+    return "en" if str(value or "").strip().lower() == "en" else "ru"
+
+
 HOTWORDS = "Кара"
+#: Английский режим: имя для горячих слов и подсказка декодеру.
+HOTWORDS_EN = "Kara"
+NAME_PROMPT_EN = "Kara — voice assistant."
 
 #: Короткая естественная фраза с именем — второй, более мягкий намёк модели.
 #: Держим её короткой: длинная подсказка иногда «протекает» в текст распознавания.
@@ -200,7 +208,9 @@ class Stt:
     #: Предел ожидания распознавания: экземпляр может переопределить.
     timeout = TRANSCRIBE_TIMEOUT
 
-    def __init__(self, model_size: str, device: str, compute: str):
+    def __init__(self, model_size: str, device: str, compute: str, language: str = "ru"):
+        #: Язык распознавания: ru (по умолчанию) или en — выбирается в настройках.
+        self.language = normalize_language(language)
         # faster-whisper (и ctranslate2 с av) импортируются ЛЕНИВО: это ~0,2 с и
         # десятки модулей на старте ядра, а модель нужна только к первой фразе.
         from faster_whisper import WhisperModel
@@ -217,7 +227,7 @@ class Stt:
                 # не проверяется вообще, и сбой вылезает только на первой фразе
                 # пользователя — уже без запасного варианта. Поэтому прогреваем
                 # по-настоящему, до конца.
-                segments, _info = model.transcribe(_WARMUP, language="ru")
+                segments, _info = model.transcribe(_WARMUP, language=getattr(self, "language", "ru"))
                 for _segment in segments:
                     pass
                 self._model = model
@@ -289,9 +299,11 @@ class Stt:
 
     def _transcribe_now(self, path: str) -> str:
         """Собственно распознавание: без ограничения по времени (см. transcribe)."""
-        kwargs = {"language": "ru", "vad_filter": True, "initial_prompt": NAME_PROMPT}
+        language = getattr(self, "language", "ru")
+        prompt = NAME_PROMPT_EN if language == "en" else NAME_PROMPT
+        kwargs = {"language": language, "vad_filter": True, "initial_prompt": prompt}
         if supports_hotwords():
-            kwargs["hotwords"] = HOTWORDS
+            kwargs["hotwords"] = HOTWORDS_EN if language == "en" else HOTWORDS
         segments, _info = self._model.transcribe(path, **kwargs)
         text = " ".join(s.text.strip() for s in segments).strip()
         return fix_name(text)

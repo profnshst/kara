@@ -473,13 +473,34 @@ def strip_label_remarks(text, *, asked_when: bool = False) -> str:
     return cleaned
 
 
+#: Любой XML-подобный тег: «<browser>», «</action>», «<action name="text">».
+#: Зачем: модель иногда пишет вызов инструмента ПРОИЗВОЛЬНОЙ разметкой, и
+#: прежний шаблон (tool_calls / invoke / antml) её не ловил. Живой случай
+#: 16.12.2026: «<猹browser"> <action>text</action> </browser>» ушло в озвучку.
+#: Осторожно: законный ответ про HTML («тег <div> закрывается как </div>»)
+#: тоже содержит теги, поэтому такой тег считаем разметкой ТОЛЬКО когда в
+#: тексте нет кириллицы (живой ответ Кары по-русски всегда содержит её).
+_XML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9_:-]{1,30}(?:\s[^<>]{0,200})?/?>")
+#: Искажённый тег: перед именем мусорный символ («<猹browser">» — живой случай
+#: 16.12.2026). Тоже разметка, иначе хвост уйдёт в озвучку.
+_JUNK_TAG_RE = re.compile(r"</?[^<>\sA-Za-z]{1,4}[A-Za-z][A-Za-z0-9_:-]{1,30}\"?>")
+
+
 def has_tool_markup(text) -> bool:
     """Есть ли в тексте разметка вызова инструмента — в ЛЮБОЙ позиции.
 
     Ловит и многострочный блок («<tool_calls>…</tool_calls>»), и один тег внутри
-    человеческой фразы («Сейчас посмотрю: <invoke_name="read_file">»).
+    человеческой фразы («Сейчас посмотрю: <invoke_name="read_file">»), и
+    произвольную XML-подобную разметку без кириллицы.
     """
-    return bool(text) and bool(_TOOL_TAG_RE.search(str(text)))
+    if not text:
+        return False
+    body = str(text)
+    if _TOOL_TAG_RE.search(body):
+        return True
+    if _JUNK_TAG_RE.search(body):
+        return True
+    return bool(_XML_TAG_RE.search(body)) and not _CYRILLIC_RE.search(body)
 
 
 def tool_markup_tools(text) -> list:
@@ -497,6 +518,9 @@ def strip_tool_markup(text) -> str:
     if not text:
         return ""
     cleaned = _TOOL_TAG_RE.sub(" ", str(text))
+    cleaned = _JUNK_TAG_RE.sub(" ", cleaned)
+    if not _CYRILLIC_RE.search(cleaned):
+        cleaned = _XML_TAG_RE.sub(" ", cleaned)
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 

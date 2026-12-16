@@ -41,7 +41,10 @@ class InstallerVersionTests(unittest.TestCase):
         tail = ISS[pos:pos + 360]
         self.assertIn("Result := False", tail, "отказ без остановки установки")
         self.assertIn("mbCriticalError", tail, "отказ без внятного сообщения")
-        self.assertIn("Параметры → Приложения", tail)
+        #: 16.12.2026: текст уехал в [CustomMessages] (двуязычный установщик),
+        #: поэтому сам диалог ссылается на AlreadyInstalled, а фраза — в файле.
+        self.assertIn("CustomMessage('AlreadyInstalled')", tail)
+        self.assertIn("Параметры → Приложения", ISS)
 
     def test_update_stops_running_kara(self):
         self.assertIn("procedure StopInstalledKara", ISS)

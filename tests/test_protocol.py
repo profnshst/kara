@@ -286,7 +286,9 @@ class BridgeEnvContractTests(unittest.TestCase):
     def test_garbage_bridge_and_search_env_do_not_break_import(self):
         self.assertEqual(self._value({"BRIDGE_PORT": "abc"}, "print(c.BRIDGE_PORT)"), "9876")
         self.assertEqual(self._value({"KARA_BRIDGE_PORT": "не число"}, "print(c.BRIDGE_PORT)"), "9876")
-        self.assertEqual(self._value({"SEARCH_MAX_TURNS": "abc"}, "print(c.SEARCH_MAX_TURNS)"), "2")
+        #: 16.12.2026: умолчание поднято 2 → 8 (витков не хватало на многошаговую
+        #: задачу и на проверку результата).
+        self.assertEqual(self._value({"SEARCH_MAX_TURNS": "abc"}, "print(c.SEARCH_MAX_TURNS)"), "8")
 
     def test_garbage_vision_env_uses_defaults(self):
         """Мусор в VISION_* не роняет импорт и подменяется значением по умолчанию.

@@ -150,12 +150,27 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "auto")
 TTS_VOICE = os.getenv("TTS_VOICE", "ru-RU-SvetlanaNeural")
+
+#: Язык общения и интерфейса: ru | en (требование владельца 16.12.2026:
+#: «в настройках и при установке добавить выбор языка, Кару сделать двуязычной»).
+#: Установщик пишет KARA_LANGUAGE в .env, выбор в окне Кары важнее.
+LANGUAGE_CHOICES = ("ru", "en")
+LANGUAGES = {"ru": "Русский", "en": "English"}
+LANGUAGE_DEFAULT = (os.getenv("KARA_LANGUAGE", "ru") or "ru").strip().lower()
+if LANGUAGE_DEFAULT not in LANGUAGE_CHOICES:
+    LANGUAGE_DEFAULT = "ru"
+#: Голос облачного синтеза (edge-tts) для английского режима.
+TTS_VOICE_EN = os.getenv("TTS_VOICE_EN", "en-US-AriaNeural")
 # Имена переменных моста должны совпадать с окном (preview.gd читает KARA_BRIDGE_*);
 # старые имена BRIDGE_* поддерживаются для совместимости с уже созданными .env.
 BRIDGE_HOST = _env_str("KARA_BRIDGE_HOST", "BRIDGE_HOST", default="127.0.0.1")
 BRIDGE_PORT = _env_int(9876, "KARA_BRIDGE_PORT", "BRIDGE_PORT")
 PTT_KEY = os.getenv("PTT_KEY", "f9")
-SEARCH_MAX_TURNS = _env_int(2, "SEARCH_MAX_TURNS")
+#: Сколько витков «модель → инструменты» разрешено за один ход. Было 2 — на
+#: многошаговую задачу и на проверку результата этого не хватало (живой случай
+#: 16.12.2026: после напоминания про Harness/проверку витков уже не оставалось).
+#: 8 — с запасом; общий ход всё равно ограничен TURN_TIME_LIMIT и «стопом».
+SEARCH_MAX_TURNS = _env_int(8, "SEARCH_MAX_TURNS")
 SEARCH_MODEL = os.getenv("SEARCH_MODEL", "perplexity/sonar")
 SEE_HOTKEY = os.getenv("SEE_HOTKEY", "f10")
 CLIP_HOTKEY = os.getenv("CLIP_HOTKEY", "f8")
@@ -183,6 +198,28 @@ WELCOME_TEXT = os.getenv(
     "Хочешь обсудить, что на экране — нажми F10, я сделаю снимок, и ты спросишь. "
     "Рада знакомству!",
 )
+#: То же приветствие по-английски (язык = English).
+WELCOME_TEXT_EN = os.getenv(
+    "WELCOME_TEXT_EN",
+    "Hi! I'm Kara, your voice assistant. Hold F9 and talk — I'll hear you and answer. "
+    "You can drag me by holding Ctrl+Alt, the mouse wheel changes scale, "
+    "and when you don't need me I fade away by myself. "
+    "Want to talk about what's on screen — press F10, I'll take a picture and you can ask. "
+    "Nice to meet you!",
+)
+
+
+def welcome_text(language: str = "") -> str:
+    """Приветствие первого запуска на выбранном языке."""
+    if str(language or "").strip().lower() == "en":
+        return WELCOME_TEXT_EN
+    return WELCOME_TEXT
+
+
+def resolve_language(settings=None) -> str:
+    """Действующий язык: выбор в настройках, иначе язык установки (KARA_LANGUAGE)."""
+    value = str((settings or {}).get("language") or "").strip().lower()
+    return value if value in LANGUAGE_CHOICES else LANGUAGE_DEFAULT
 
 SETTINGS_PATH = paths.resolve("settings.json")
 F_KEYS = tuple("f%d" % i for i in range(1, 13))
@@ -215,6 +252,7 @@ FIELD_NAMES = {
     "voice_id_enabled": "Узнавать хозяина по голосу",
     "ignore_other_voices": "Реагировать только на хозяина",
     "voice_threshold_low": "Порог «чужой»",
+    "language": "Язык / Language",
     "auto_update": "Обновляться автоматически",
     "reasoning_effort": "Уровень рассуждений",
     "stt_model": "Модель распознавания",
@@ -360,6 +398,8 @@ DEFAULTS = {
     #: попросил вынести в настройки: low — быстрее и дешевле, high/max — глубже.
     #: Автообновление с GitHub: при выходе новой версии Кара ставит её сама
     #: (просьба владельца 15.12.2026). Выключается галочкой в настройках.
+    #: Язык: пусто — как при установке (KARA_LANGUAGE), иначе ru/en.
+    "language": "",
     "auto_update": True,
     "reasoning_effort": "",
     "stt_model": "",
@@ -620,6 +660,12 @@ def apply_settings(patch, base=None):
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]
             else:
                 s[field] = v
+        elif field == "language":
+            text = str(raw or "").strip().lower()
+            if text and text not in LANGUAGE_CHOICES:
+                _log.warning("Язык: незнакомое «%s» — беру язык установки", raw)
+                text = ""
+            s[field] = text
         elif field == "reasoning_effort":
             text = str(raw or "").strip().lower()
             if text not in REASONING_CHOICES:

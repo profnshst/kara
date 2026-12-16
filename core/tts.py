@@ -119,10 +119,12 @@ _SAPI_SCRIPT = """
 Add-Type -AssemblyName System.Speech
 $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
 try {
-  $ru = $synth.GetInstalledVoices() |
-    Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'ru*' } |
+  $lang = 'ru'
+  if ($env:KARA_SAPI_LANG) { $lang = $env:KARA_SAPI_LANG }
+  $voice = $synth.GetInstalledVoices() |
+    Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like ($lang + '*') } |
     Select-Object -First 1
-  if ($ru) { $synth.SelectVoice($ru.VoiceInfo.Name) }
+  if ($voice) { $synth.SelectVoice($voice.VoiceInfo.Name) }
   $synth.SetOutputToWaveFile($env:KARA_SAPI_OUT)
   $synth.Speak($env:KARA_SAPI_TEXT)
 } finally {
@@ -136,7 +138,7 @@ def sapi_available() -> bool:
     return sys.platform == "win32"
 
 
-def sapi_wav(text: str, out: Path) -> bool:
+def sapi_wav(text: str, out: Path, language: str = "ru") -> bool:
     """Пишет речь встроенным голосом Windows в WAV. Возвращает успех.
 
     Текст передаём переменной окружения: так кириллица доходит без возни с
@@ -147,6 +149,10 @@ def sapi_wav(text: str, out: Path) -> bool:
     env = dict(os.environ)
     env["KARA_SAPI_TEXT"] = text
     env["KARA_SAPI_OUT"] = str(out)
+    if language:
+        env["KARA_SAPI_LANG"] = "en" if str(language).strip().lower() == "en" else "ru"
+    else:
+        env.setdefault("KARA_SAPI_LANG", "ru")
     try:
         done = subprocess.run(
             [
@@ -859,8 +865,12 @@ class Tts:
         local_voice: str = "fallback",
         local_voice_dir: str = "",
         local_voice_port: int = None,
+        language: str = "ru",
     ):
         self._voice = voice
+        #: Русский голос облака (из настройки TTS_VOICE) — вернём при переключении.
+        self._voice_ru = voice
+        self._language = "en" if str(language or "").strip().lower() == "en" else "ru"
         #: True, если последний синтез сделан запасным голосом Windows.
         self.used_fallback = False
         #: Прогревали ли синтез в этой сессии (повторный прогрев не нужен).
@@ -902,6 +912,26 @@ class Tts:
         self._local_warming = False
         #: Когда последний раз ПОДНИМАЛИ упавшую службу клона (монотонные секунды).
         self._local_start_at = 0.0
+
+    def set_language(self, language: str = "ru") -> None:
+        """Язык озвучки: ru — русский голос, en — английский.
+
+        Голос облака (edge-tts) переключаем между русским и английским. Локальный
+        клон (F5-TTS_RUSSIAN) — русский; в английском режиме политику клона
+        выключает ядро (apply_voice_policy), а встроенный голос Windows получает
+        KARA_SAPI_LANG и выбирает английский голос, если он установлен.
+        """
+        from .config import TTS_VOICE_EN
+
+        self._language = "en" if str(language or "").strip().lower() == "en" else "ru"
+        self._voice = TTS_VOICE_EN if self._language == "en" else self._voice_ru
+        #: Встроенный голос Windows читает KARA_SAPI_LANG из окружения (sapi_wav
+        #: наследует его дочернему процессу): en → английский голос, ru → русский.
+        try:
+            os.environ["KARA_SAPI_LANG"] = self._language
+        except Exception:  # noqa: BLE001 — окружение не важнее голоса
+            pass
+        _log.info("Язык озвучки: %s (голос %s)", self._language, self._voice)
 
     def apply_local_voice(self, mode, directory: str = "", port=None) -> None:
         """Применяет настройки голоса на ходу (без перезапуска Кары)."""

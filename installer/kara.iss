@@ -55,8 +55,8 @@ russian.KeyPageField=API-ключ ZvenoAI:
 english.KeyPageField=ZvenoAI API key:
 russian.AlreadyInstalled=Установлена версия Кары %1. Этот установщик — версия %2: она не новее, обновлять нечего. Если нужно переустановить, сначала удалите Кару («Параметры → Приложения»).
 english.AlreadyInstalled=Kara version %1 is already installed. This installer is version %2: it is not newer, so there is nothing to update. To reinstall, uninstall Kara first (Settings → Apps).
-russian.KeySaveFailed=Не удалось сохранить API-ключ в защищённое хранилище Windows.%n%nКара установится, но отвечать не сможет. Введите ключ вручную: правый клик по значку Кары возле часов → «API-ключ…».%n%nФайл с ключом лежит здесь: %1
-english.KeySaveFailed=Could not save the API key to the Windows secure storage.%n%nKara will be installed but will not be able to answer. Enter the key manually: right-click the Kara icon near the clock → "API key…".%n%nThe key file is here: %1
+russian.KeySaveFailed=Не удалось сохранить API-ключ в защищённое хранилище Windows. Кара установится, но отвечать не сможет. Введите ключ вручную: правый клик по значку Кары возле часов → «API-ключ…». Файл с ключом лежит здесь: %1
+english.KeySaveFailed=Could not save the API key to the Windows secure storage. Kara will be installed but will not be able to answer. Enter the key manually: right-click the Kara icon near the clock → "API key…". The key file is here: %1
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -293,8 +293,8 @@ begin
       Exit;
     end;
     { Та же или более новая версия уже стоит: ставить поверх нечего. }
-    MsgBox(FmtMessage(CustomMessage('AlreadyInstalled'),
-      [Installed, '{#MyAppVersion}']), mbCriticalError, MB_OK);
+    { Строка одна: Inno принимает «[» в начале строки за тег секции. }
+    MsgBox(FmtMessage(CustomMessage('AlreadyInstalled'), [Installed, '{#MyAppVersion}']), mbCriticalError, MB_OK);
     Result := False;
     Exit;
   end;

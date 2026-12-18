@@ -1783,12 +1783,16 @@ func _animate_face(delta: float) -> void:
 func _refresh_look() -> void:
 	for entry: Array in surface_cache:
 		var mi := entry[0] as MeshInstance3D
-		var s := entry[1] as int
+		var s := int(entry[1])
 		var sm := entry[2] as ShaderMaterial
 		sm.set_shader_parameter("pale_mix", pale_mix)
+		# Только кожа переключается между андроид-шейдером и исходным
+		# материалом. LED-кольцо и бейдж «К» живут в ОБОИХ стилях: раньше
+		# прятались вместе с шейдером (led_ring.visible = android_mode) —
+		# владелец считал это потерей подсветки при переключении G.
 		mi.set_surface_override_material(s, sm if android_mode else null)
-	if led_ring != null:
-		led_ring.visible = android_mode
+		if led_ring != null:
+			led_ring.visible = avatar != null
 
 func _attach_led(root_node: Node3D) -> void:
 	var sk: Skeleton3D = null

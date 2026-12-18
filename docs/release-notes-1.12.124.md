@@ -55,4 +55,4 @@ clone, memory, Word/Excel/browser tools and a desktop avatar.
 
 ### Checksums
 
-- `KaraSetup-1.12.124.exe` — SHA256 `@@SHA256@@`
+- `KaraSetup-1.12.124.exe` — SHA256 `6D4FF4D620DE612962470A70AAA1D2E36DD76CAA0FC5E38BC9F3B761ED6D2AAA`

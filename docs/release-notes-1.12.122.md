@@ -43,7 +43,7 @@ clone, memory, Word/Excel/browser tools and a desktop avatar.
 
 ### Integrity check
 
-SHA256: `@@SHA256@@`
+SHA256: `D085E854419A48AFE7DC49E44C0FC732FAE0A4F0BA1BD85C56B6857271ABF97E`
 
 ### System requirements
 

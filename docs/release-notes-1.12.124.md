@@ -41,7 +41,7 @@ clone, memory, Word/Excel/browser tools and a desktop avatar.
   result (VAD found no speech — e.g. the microphone was muted in Windows, the live case of
   18.12.2026), the voice turn now logs `Речь не распознана…` and says «Не расслышала —
   повтори, пожалуйста.» instead of ending silently while the window blinks.
-- **Tests:** 3943 passed (skipped 12), including `tests/test_avatar_settings.py`
+- **Tests:** 3949 passed (skipped 12), including `tests/test_avatar_settings.py`
   (avatar config limits, `avatar_view` handling, settings round-trip, UI tab, and render
   contracts for the rim light, hair material, mipmaps and linear normal/spec).
 

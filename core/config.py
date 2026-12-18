@@ -617,7 +617,7 @@ def apply_settings(patch, base=None):
             limits = {
                 "avatar_brightness": (0.25, 1.2),
                 "avatar_pale": (0.0, 1.0),
-                "avatar_scale": (0.8, 1.5),
+                "avatar_scale": (0.8, 2.5),
             }
             low, high = limits[field]
             try:

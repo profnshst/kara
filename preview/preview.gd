@@ -164,7 +164,12 @@ var led_ring: MeshInstance3D
 var led_mat: StandardMaterial3D
 #: Буква «К» внутри кольца: бейдж вместо голого кольца (как в ярлыке программы).
 var led_label: Label3D
+#: Белая подложка внутри кольца бейджа (владелец 18.12.2026: «внутри кольца
+#: розовую рубашку закрасить белым цветом»).
+var led_disc: MeshInstance3D
 var face_mesh: MeshInstance3D
+#: Блики в глазах (catchlight): два маленьких билборд-квадрика у костей глаз.
+var catchlights: Array[MeshInstance3D] = []
 var blink_shape := -1
 var blink_shape2 := -1
 var blink_time := -1.0
@@ -600,6 +605,7 @@ func _process(delta: float) -> void:
 	_animate_emotion(delta)
 	_animate_gaze(delta)
 	_animate_breath(delta)
+	_update_catchlights()
 	_check_chat_timeout()
 	_confirm_tick()
 
@@ -615,6 +621,11 @@ func _load_model(index: int) -> void:
 	led_ring = null
 	led_mat = null
 	led_label = null
+	led_disc = null
+	for q: MeshInstance3D in catchlights:
+		if is_instance_valid(q):
+			q.queue_free()
+	catchlights.clear()
 	face_mesh = null
 	blink_shape = -1
 	blink_shape2 = -1
@@ -646,6 +657,8 @@ func _load_model(index: int) -> void:
 	_collect_fade_materials()
 	_find_face_mesh(avatar)
 	_setup_face(avatar)
+	# Блики в глазах — ПОСЛЕ _setup_face: там заполняются face_sk/eye_l/eye_r.
+	_attach_catchlights(avatar)
 	_relax_arms()
 	_apply_camera(index)
 	_apply_window_alpha()
@@ -722,9 +735,27 @@ func _apply_window_scale(center: bool = true) -> void:
 	if DisplayServer.window_get_size() == target:
 		return
 	var pos := DisplayServer.window_get_position()
+	var old_size := Vector2(DisplayServer.window_get_size())
 	DisplayServer.window_set_size(target)
 	if center:
-		_place_window(Vector2(pos) + (Vector2(base) * window_scale - Vector2(target)) / 2.0)
+		# Держим центр окна на месте, но не даём большому окну уехать за экран:
+		# если новое окно выше экрана — прижимаем его верх к верху экрана
+		# (лицо в портрете в верхней части — оно остаётся в кадре), если шире —
+		# центрируем по горизонтали.
+		var tpos := Vector2(pos) + (old_size - Vector2(target)) / 2.0
+		var scr := DisplayServer.window_get_current_screen()
+		if scr < 0 or scr >= DisplayServer.get_screen_count():
+			scr = 0
+		var bounds := DisplayServer.screen_get_usable_rect(scr)
+		if target.y > bounds.size.y:
+			tpos.y = bounds.position.y
+		else:
+			tpos.y = clampf(tpos.y, bounds.position.y, bounds.end.y - target.y)
+		if target.x > bounds.size.x:
+			tpos.x = bounds.position.x + (bounds.size.x - target.x) / 2.0
+		else:
+			tpos.x = clampf(tpos.x, bounds.position.x, bounds.end.x - target.x)
+		_place_window(tpos)
 	passthrough_dirty = true
 	_schedule_content_measure(true)
 
@@ -822,7 +853,7 @@ func _load_settings() -> void:
 	pale_mix = clampf(float(cfg.get_value("view", "pale_mix", pale_mix)), 0.0, 1.0)
 	# Масштаб окна аватара — ДО _place_window, чтобы клампинг позиции считался
 	# по настоящему размеру окна.
-	window_scale = clampf(float(cfg.get_value("view", "window_scale", window_scale)), 0.8, 1.5)
+	window_scale = clampf(float(cfg.get_value("view", "window_scale", window_scale)), 0.8, 2.5)
 	android_mode = bool(cfg.get_value("view", "android_mode", android_mode))
 	_apply_window_scale(false)
 	if str(cfg.get_value("view", "ui_mode", ui_mode)) == "manual":
@@ -884,6 +915,12 @@ func _place_window(pos: Vector2) -> void:
 		clampf(pos.x, bounds.position.x - size.x + 140.0, bounds.end.x - 140.0),
 		clampf(pos.y, bounds.position.y, bounds.end.y - 140.0)
 	)
+	# Окно больше экрана (масштаб > ~150%): прижимаем верх к верху экрана и
+	# центрируем по горизонтали — иначе сохранённая позиция уводила лицо за кадр.
+	if size.y > bounds.size.y:
+		clamped.y = bounds.position.y
+	if size.x > bounds.size.x:
+		clamped.x = bounds.position.x + (bounds.size.x - size.x) / 2.0
 	DisplayServer.window_set_position(Vector2i(clamped))
 	passthrough_dirty = true
 
@@ -1103,6 +1140,9 @@ func _apply_window_alpha() -> void:
 	backdrop.modulate.a = win_alpha
 	if avatar != null:
 		avatar.visible = vis
+	for q: MeshInstance3D in catchlights:
+		if is_instance_valid(q):
+			q.visible = vis
 	for m: Variant in fade_mats.keys():
 		_set_fade_alpha(m as Material, win_alpha)
 
@@ -1896,6 +1936,64 @@ func _refresh_look() -> void:
 		if led_ring != null:
 			led_ring.visible = avatar != null
 
+func _attach_catchlights(root_node: Node3D) -> void:
+	"""Блики в глазах (catchlight): два маленьких билборда у костей LEye/REye.
+
+	Не свет и не настоящее отражение — дешёвый «отблеск окна» в глазу, который
+	vision просил для живости взгляда (18.12.2026: «глаза стеклянные и пустые»).
+	Следуют за ОРИГИНОМ кости глаза (не за вращением — взгляд не должен
+	утаскивать блик), гаснут при моргании и на затухании окна.
+	"""
+	if face_sk == null or eye_l < 0 or eye_r < 0:
+		return
+	var img := Image.create(64, 64, false, Image.FORMAT_RGBA8)
+	for y in 64:
+		for x in 64:
+			var dx := (float(x) - 31.5) / 25.0
+			var dy := (float(y) - 31.5) / 25.0
+			# Мягкий ореол (квадратичный спад), не «белая точка с резким краем»:
+			# vision 18.12.2026 — «идеально круглые белые точки как наклейки».
+			var a := clampf(1.0 - sqrt(dx * dx + dy * dy), 0.0, 1.0)
+			a = a * a
+			img.set_pixel(x, y, Color(0.97, 0.98, 1.0, a * 0.5))
+	var tex := ImageTexture.create_from_image(img)
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_texture = tex
+	mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	mat.billboard_keep_scale = true
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.disable_receive_shadows = true
+	for i in 2:
+		var q := MeshInstance3D.new()
+		var qm := QuadMesh.new()
+		qm.size = Vector2(0.0058, 0.0058)
+		q.mesh = qm
+		q.material_override = mat
+		q.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		q.visible = false
+		avatar_root.add_child(q)
+		catchlights.append(q)
+	_update_catchlights()
+
+func _update_catchlights() -> void:
+	if catchlights.size() < 2 or face_sk == null or eye_l < 0 or eye_r < 0:
+		return
+	# При моргании веки закрывают глаз — блик гасим, иначе он «висит» поверх века.
+	var blinking := blink_time >= 0.0 and blink_time < 0.30
+	var show := win_alpha > 0.05 and not blinking
+	var sk_xf := face_sk.global_transform
+	for i in 2:
+		var q := catchlights[i]
+		q.visible = show
+		if not show:
+			continue
+		var bone := eye_l if i == 0 else eye_r
+		var eye_pos: Vector3 = sk_xf * face_sk.get_bone_global_pose(bone).origin
+		# Чуть вперёд к камере и вверх-влево — как отблеск ключевого света.
+		q.global_position = eye_pos + Vector3(-0.0022, 0.0036, 0.0155)
+
 func _attach_led(root_node: Node3D) -> void:
 	var sk: Skeleton3D = null
 	var candidates := root_node.find_children("*", "Skeleton3D", true, false)
@@ -1924,7 +2022,8 @@ func _attach_led(root_node: Node3D) -> void:
 	var torus := TorusMesh.new()
 	torus.inner_radius = 0.016
 	torus.outer_radius = 0.026
-	torus.rings = 32
+	torus.rings = 64
+	torus.ring_segments = 16
 	led_ring.mesh = torus
 	led_mat = StandardMaterial3D.new()
 	led_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -1932,8 +2031,29 @@ func _attach_led(root_node: Node3D) -> void:
 	led_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	led_mat.emission_energy_multiplier = 2.5
 	led_ring.material_override = led_mat
-	led_ring.visible = android_mode
+	# Бейдж живёт в ОБОИХ стилях (1.12.121): раньше здесь стоял android_mode —
+	# при выключенном андроид-стиле кольцо пряталось до первого settings.
+	led_ring.visible = avatar != null
 	att.add_child(led_ring)
+	# Белая подложка внутри кольца: плоский диск в плоскости кольца, чуть меньше
+	# его внутреннего радиуса. Unshaded — ровное белое поле, не зависит от света.
+	# Локальная ось Y кольца смотрит от камеры (world −Z), поэтому «вперёд к
+	# камере» — это −Y: диск на −0.001, буква на −0.003 (поверх диска).
+	led_disc = MeshInstance3D.new()
+	var disc := CylinderMesh.new()
+	disc.top_radius = 0.0172
+	disc.bottom_radius = 0.0172
+	disc.height = 0.0006
+	disc.radial_segments = 48
+	disc.rings = 1
+	led_disc.mesh = disc
+	var disc_mat := StandardMaterial3D.new()
+	disc_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	disc_mat.albedo_color = Color(0.97, 0.97, 0.97, 1.0)
+	led_disc.material_override = disc_mat
+	led_disc.position = Vector3(0.0, -0.001, 0.0)
+	led_disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	led_ring.add_child(led_disc)
 	# Буква «К» внутри кольца — бейдж как в ярлыке программы (просьба владельца
 	# 29.11.2026). Label3D разворачивается к камере сам: читается с любого
 	# ракурса, тогда как кольцо остаётся объёмным и держит цвет состояния.
@@ -1947,6 +2067,7 @@ func _attach_led(root_node: Node3D) -> void:
 	led_label.outline_modulate = BADGE_LETTER_OUTLINE
 	led_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	led_label.double_sided = true
+	led_label.position = Vector3(0.0, -0.003, 0.0)
 	led_ring.add_child(led_label)
 	if on_chest:
 		var bone_global: Transform3D = sk.global_transform * sk.get_bone_global_pose(bone_idx)
@@ -2259,7 +2380,7 @@ func _apply_settings_msg(msg: Dictionary) -> void:
 			_refresh_look()
 			view_changed = true
 		if d.has("avatar_scale"):
-			var ws_new := clampf(float(d["avatar_scale"]), 0.8, 1.5)
+			var ws_new := clampf(float(d["avatar_scale"]), 0.8, 2.5)
 			if not is_equal_approx(ws_new, window_scale):
 				window_scale = ws_new
 				_apply_window_scale()

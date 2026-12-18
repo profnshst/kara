@@ -212,5 +212,67 @@ class AvatarRenderContractTests(KaraTestCase, unittest.TestCase):
         self.assertIn("_mipmapped(loaded)", PREVIEW, "normal/spec — тоже")
 
 
+class AvatarScaleBadgeCatchlightTests(KaraTestCase, unittest.TestCase):
+    """1.12.125: масштаб до 250%, белая подложка бейджа, блики в глазах, поры."""
+
+    def test_scale_max_250(self):
+        merged, errors = config.apply_settings({"avatar_scale": 2.2})
+        self.assertEqual(errors, {})
+        self.assertEqual(merged["avatar_scale"], 2.2)
+        merged, errors = config.apply_settings({"avatar_scale": 2.5})
+        self.assertEqual(errors, {})
+        merged, errors = config.apply_settings({"avatar_scale": 3.0})
+        self.assertIn("avatar_scale", errors)
+        self.assertEqual(merged["avatar_scale"], 1.0)
+
+    def test_preview_accepts_scale_up_to_250(self):
+        self.assertEqual(PREVIEW.count("0.8, 2.5"), 2, "клампы window_scale в обоих местах")
+        self.assertNotIn("0.8, 1.5", PREVIEW)
+
+    def test_big_window_aligned_top(self):
+        """Окно выше экрана: верх прижимается к верху — лицо в кадре."""
+        self.assertIn("target.y > bounds.size.y", PREVIEW)
+        self.assertIn("tpos.y = bounds.position.y", PREVIEW)
+        self.assertIn("size.y > bounds.size.y", PREVIEW)
+        self.assertIn("clamped.y = bounds.position.y", PREVIEW)
+
+    def test_badge_has_white_disc(self):
+        """Владелец 18.12.2026: «внутри кольца розовую рубашку закрасить белым»."""
+        self.assertIn("led_disc", PREVIEW)
+        self.assertIn("CylinderMesh", PREVIEW)
+        self.assertIn("Color(0.97, 0.97, 0.97, 1.0)", PREVIEW)
+        self.assertIn("led_disc.position = Vector3(0.0, -0.001, 0.0)", PREVIEW)
+
+    def test_badge_ring_visible_in_both_styles_at_attach(self):
+        """1.12.121: кольцо в обоих стилях; в _attach_led стоял android_mode."""
+        block = PREVIEW.split("func _attach_led", 1)[1][:2600]
+        self.assertIn("led_ring.visible = avatar != null", block)
+        self.assertNotIn("led_ring.visible = android_mode", block)
+
+    def test_catchlights_exist_and_run_after_setup_face(self):
+        self.assertIn("func _attach_catchlights", PREVIEW)
+        self.assertIn("func _update_catchlights", PREVIEW)
+        self.assertIn("_update_catchlights()", PREVIEW)
+        self.assertIn("Bip01 LEye", PREVIEW)
+        load = PREVIEW.split("func _load_model", 1)[1][:3000]
+        self.assertLess(load.find("_setup_face(avatar)"), load.find("_attach_catchlights(avatar)"),
+                        "catchlight вешаются ПОСЛЕ _setup_face (иначе face_sk == null)")
+        self.assertIn("blink_time", PREVIEW)
+        self.assertIn("0.0058", PREVIEW)
+
+    def test_no_procedural_pores(self):
+        """Владелец 18.12.2026: «выглядит неестественно» — процедурные поры убраны.
+
+        Пробовали value-шум (2 октавы) как микрорельеф кожи; после просмотра кадров
+        владелец попросил правки по порам убрать. Шейдер снова без шума — только
+        нормаль/spec-карты модели.
+        """
+        skin = (ROOT / "preview" / "android_skin.gdshader").read_text(encoding="utf-8")
+        for needle in ("kara_noise21", "kara_hash21", "detail_amount", "pore"):
+            self.assertNotIn(needle, skin, "в шейдере остались следы пор: %s" % needle)
+        alpha = (ROOT / "preview" / "android_skin_alpha.gdshader").read_text(encoding="utf-8")
+        self.assertNotIn("kara_noise21", alpha)
+
+
 if __name__ == "__main__":
     unittest.main()

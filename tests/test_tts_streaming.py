@@ -511,6 +511,32 @@ class SpeakStreamingTests(KaraTestCase, unittest.IsolatedAsyncioTestCase):
         sizes = [len(state["words"]) for state in self.states(kara)]
         self.assertEqual(sizes, [3, 2], "остаток досылается одной порцией в конце")
 
+    async def test_emoji_only_text_is_not_synthesized(self):
+        """«🌿» — не речь: локальный клон отвечал на такое 500 («голос падает»)."""
+        kara = self.stub_kara()
+        stub = self.stub_tts(kara, word_batches=())
+        played = []
+
+        with mock.patch.object(main_mod.audio, "StreamPlayer", FakePlayer), \
+                mock.patch.object(main_mod.audio, "play", lambda *a: played.append(a)), \
+                mock.patch.object(main_mod.audio, "stop", lambda: None):
+            await kara.speak(" 🌿")
+
+        self.assertEqual(stub.cued, 0, "эмодзи не должен уходить в синтез")
+        self.assertEqual(played, [], "звука быть не должно")
+
+    async def test_queue_sentence_skips_emoji_only(self):
+        """Кусок ответа из одного эмодзи не попадает в озвучку."""
+        kara = self.stub_kara()
+        kara.llm = object()
+        queue: "asyncio.Queue" = asyncio.Queue()
+
+        await kara._queue_sentence(queue, " 🌿", {"text": ""})
+        self.assertTrue(queue.empty(), "эмодзи не должен ставиться в очередь")
+
+        await kara._queue_sentence(queue, "Привет.", {"text": ""})
+        self.assertFalse(queue.empty(), "обычное предложение должно озвучиваться")
+
     async def test_empty_stream_falls_back_to_file_path(self):
         kara = self.stub_kara()
         stub = self.stub_tts(kara, word_batches=())

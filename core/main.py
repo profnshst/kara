@@ -61,7 +61,7 @@ from .mousehook import MousePtt
 from . import stt as stt_mod
 from .stt import Stt
 from .tray import start_tray
-from .tts import Tts, remove as remove_mp3
+from .tts import Tts, remove as remove_mp3, speakable
 from .vision import (
     SCREEN_TITLE,
     capture,
@@ -2393,6 +2393,13 @@ class Kara:
         #: speak_pieces, когда поток оборвался: добрать хвост, не повторяя уже
         #: сказанное (аудит 05.12.2026: хвост ответа пропадал молча).
         """Озвучивает текст; всегда глушит звук, чистит mp3 и гасит состояние."""
+        #: Только эмодзи/знаки — произносить нечего. speech_ready на таком входе
+        #: подставил бы шаблон «Готово. Подробности в окне.» — тут он не к месту
+        #: (живой случай 18.12.2026: ответы, кончающиеся «🌿»).
+        if not speakable(text):
+            _log.info("Озвучка: в тексте нет слов (эмодзи/знаки) — пропускаю")
+            await self._idle()
+            return
         # Технический вывод инструментов вслух не читаем: синтез произносит
         # «h t t p s двоеточие слэш», а нужен короткий итог простыми словами.
         # Подробности при этом не теряются — уходят в окно (один раз за ход).
@@ -2404,6 +2411,13 @@ class Kara:
             await self._send(chat_show_payload("Подробности", details[:DETAILS_MAX_TEXT], []))
         if not spoken:
             # Озвучивать нечего (пустой текст) — молча возвращаем покой.
+            await self._idle()
+            return
+        if not speakable(spoken):
+            #: Только эмодзи/знаки — произносить нечего. Локальный клон такой текст
+            #: вырезает в пустую строку и отвечал 500, после чего Кара «падала» на
+            #: запасной голос (живой случай 18.12.2026: ответ кончался «🌿»).
+            _log.info("Озвучка: в тексте нет слов (эмодзи/знаки) — пропускаю")
             await self._idle()
             return
         timer = getattr(self, "_turn_timer", None)
@@ -2439,6 +2453,11 @@ class Kara:
             remainder = getattr(self.tts, "last_stream_remainder", "") or spoken
             if remainder != spoken:
                 _log.info("Остаток: %d из %d знаков", len(remainder), len(spoken))
+            if not speakable(remainder):
+                #: В остатке одни эмодзи/знаки — синтезировать нечего, а файловый
+                #: путь ушёл бы на встроенный голос Windows и «уронил» голос.
+                _log.info("Озвучка: в остатке нет слов (эмодзи/знаки) — пропускаю")
+                return
             mp3, words = await self.tts.synth_cued(remainder)
             if getattr(self.tts, "used_fallback", False) and not self._told_about_fallback:
                 # Один раз за сессию: иначе при сбое облака окно забьётся заметками.
@@ -2546,6 +2565,10 @@ class Kara:
 
     async def _queue_sentence(self, queue, sentence: str, details_seen: dict) -> None:
         """Готовое предложение — в озвучку; разметку инструмента не читаем вслух."""
+        #: «🌿»/«…» отдельным предложением: речи нет, а шаблон «Готово…» вслух
+        #: был бы лишним (живой случай 18.12.2026).
+        if not speakable(sentence):
+            return
         spoken, details = speech.speech_ready(sentence)
         if details:
             details_seen["text"] = (details_seen["text"] + "\n" + details).strip()
@@ -2555,6 +2578,9 @@ class Kara:
                     chat_show_payload("Подробности", details_seen["text"][:DETAILS_MAX_TEXT], [])
                 )
         if not spoken:
+            return
+        if not speakable(spoken):
+            #: «🌿»/«…» отдельным предложением: синтезировать нечего.
             return
         engine = getattr(self, "llm", None)
         checker = getattr(engine, "looks_like_tool_markup", None)

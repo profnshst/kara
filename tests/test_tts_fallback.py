@@ -883,6 +883,26 @@ class FragmentSplitTests(_kara_testbase.KaraTestCase, unittest.TestCase):
         self.assertEqual(tts_mod.split_for_local_stream("   "), [])
         self.assertEqual(tts_mod.split_for_local_stream(None), [])
 
+    def test_emoji_only_fragment_is_skipped(self):
+        """«🌿» отдельным фрагментом не идёт в синтез (иначе служба отвечала 500)."""
+        text = ("Хорошо, Танечка, иди спокойно. Как Володя придёт и разберётся "
+                "с окном — я на месте. 🌿")
+        parts = tts_mod.split_for_local_stream(text)
+        self.assertEqual(parts, ["Хорошо, Танечка, иди спокойно.",
+                                 "Как Володя придёт и разберётся с окном — я на месте."])
+
+    def test_speakable(self):
+        self.assertTrue(tts_mod.speakable("Готово."))
+        self.assertTrue(tts_mod.speakable("ok"))
+        self.assertTrue(tts_mod.speakable("1 250"))
+        self.assertFalse(tts_mod.speakable("🌿"))
+        self.assertFalse(tts_mod.speakable("…"))
+        self.assertFalse(tts_mod.speakable("—"))
+        self.assertFalse(tts_mod.speakable("   "))
+
+    def test_emoji_only_answer_is_not_split(self):
+        self.assertEqual(tts_mod.split_for_local_stream(" 🌿 "), [])
+
 
 class ApproximateWordMarksTests(_kara_testbase.KaraTestCase, unittest.TestCase):
     """Приблизительные метки слов для локального голоса (task-106).

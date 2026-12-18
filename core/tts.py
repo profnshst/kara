@@ -473,6 +473,18 @@ def emotion_timbre(text: str) -> str:
     return ""
 
 
+#: Есть ли в тексте что ПРОИЗНОСИТЬ: буквы или цифры (кириллица/латиница).
+#: Один эмодзи, многоточие или тире речью не являются, а локальный клон (RUAccent)
+#: вырезает их в пустую строку — служба отвечала 500, и голос «падал»
+#: (живой случай 18.12.2026: ответы, кончающиеся «🌿»). Такие куски не отправляем.
+_SPEAKABLE_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]")
+
+
+def speakable(text) -> bool:
+    """Есть ли в тексте слова/цифры (а не только эмодзи и знаки)."""
+    return bool(_SPEAKABLE_RE.search(str(text or "")))
+
+
 def split_for_local_stream(text: str, limit: int = LOCAL_STREAM_MAX_FRAGMENT) -> list:
     """Режет ответ на фрагменты для пофрагментного локального синтеза.
 
@@ -485,6 +497,10 @@ def split_for_local_stream(text: str, limit: int = LOCAL_STREAM_MAX_FRAGMENT) ->
     for sentence in _SENTENCE_END_RE.split(str(text or "").strip()):
         sentence = sentence.strip()
         if not sentence:
+            continue
+        #: «🌿», «…», «—» — не речь: RUAccent на стороне клона их вырезает,
+        #: и служба отвечала 500 (см. speakable выше).
+        if not speakable(sentence):
             continue
         if len(sentence) <= limit:
             fragments.append(sentence)

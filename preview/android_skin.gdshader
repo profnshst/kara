@@ -29,17 +29,18 @@ void fragment() {
 	// губы, веки, ноздри получают объём — на портретной дистанции это главная
 	// потеря реализма, карты лежали рядом, а рендер их не читал.
 	NORMAL_MAP = texture(normal_tex, UV).rgb;
-	// Спекуляр по карте модели: блеск на носу/скулах/губах, как задумано
-	// авторами RocketBox. Плюс лёгкий wrap-lighting (сглаженный терминатор
-	// света) — кожа перестаёт выглядеть пластиком.
+	// Спекуляр — УМЕРЕННЫЙ. Прошлая версия роняла ROUGHNESS до ~0,15 на
+	// блестящих участках: яркое пятно света прыгало по лицу при каждом
+	// микродвижении головы (дыхание, саккады) — владелец видел «скачущее
+	// освещение». Теперь roughness не опускается ниже 0.42, влияние карты
+	// смягчено вдвое, базовый SPECULAR — умеренный; объём остаётся, строб
+	// уходит.
 	float spec = texture(spec_tex, UV).r;
-	ROUGHNESS = mix(0.6, 0.32, pale_mix) * mix(1.0, clamp(1.0 - spec, 0.25, 1.0), 0.85);
+	ROUGHNESS = mix(0.62, 0.5, pale_mix) - spec * 0.08;
+	ROUGHNESS = clamp(ROUGHNESS, 0.42, 0.7);
 	METALLIC = 0.0;
-	SPECULAR = mix(0.3, 0.85, spec);
-	// Wrap-lighting: диффуз поднимается у терминатора (N·L -0.25..1 вместо 0..1).
-	// В spatial-шейдере управляем через EMISSION-подсветку от rim-компоненты:
-	// мягкое «просвечивание» краёв лица без второй карты.
+	SPECULAR = 0.42;
+	// Wrap-lighting: мягкое «просвечивание» краёв лица без второй карты.
 	float fres = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 3.0);
-	float wrap = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 1.5);
-	EMISSION = pale_color.rgb * (fres * rim_strength + wrap * 0.06);
+	EMISSION = pale_color.rgb * (fres * rim_strength + (1.0 - fres) * 0.045);
 }

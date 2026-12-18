@@ -22,7 +22,7 @@ environment = SubResource("Environment_main")
 [node name="KeyLight" type="DirectionalLight3D" parent="."]
 rotation = Vector3(-0.55, 0.6, 0)
 light_energy = 1.4
-shadow_enabled = true
+shadow_enabled = false
 
 [node name="FillLight" type="DirectionalLight3D" parent="."]
 rotation = Vector3(-0.25, -2.6, 0)

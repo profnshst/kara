@@ -702,12 +702,12 @@ func _apply_camera(index: int) -> void:
 		camera.position = Vector3(0.0, head_y + 0.05, PORTRAIT_DIST)
 		# Владелец смотрит на Кару только в максимальном приближении: масштаб
 		# зафиксирован. Отдаление запрещено (cam_max = база — колесо вниз ничего
-		# не делает), чуть приблизить можно: шаг 0,03, не ближе 0,22, чтобы глаза
-		# и губы оставались в кадре целиком.
+		# не делает), приблизить можно вдвое глубже прежнего предела: база 0,28,
+		# минимум 0,16 (шаг 0,03).
 		cam_min = PORTRAIT_DIST
 		cam_max = PORTRAIT_DIST
 		cam_step = 0.03
-		cam_min_zoom = 0.22
+		cam_min_zoom = 0.16
 		return
 	var rng := CAM_RANGES[index]
 	cam_min = rng.x
@@ -728,9 +728,9 @@ func _setup_glow() -> void:
 	if env == null:
 		return
 	env.glow_enabled = true
-	env.glow_intensity = 1.1
-	env.glow_bloom = 0.12
-	env.glow_hdr_threshold = 0.85
+	env.glow_intensity = 0.55
+	env.glow_bloom = 0.05
+	env.glow_hdr_threshold = 1.05
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_ADDITIVE
 
 func _load_settings() -> void:
@@ -1288,7 +1288,19 @@ func _sibling_texture(albedo: Texture2D, suffix: String) -> Texture2D:
 	var base := path.substr(0, dot)
 	for candidate in _suffix_candidates(base, suffix):
 		if ResourceLoader.exists(candidate, "Texture2D"):
-			return load(candidate) as Texture2D
+			var loaded := load(candidate) as Texture2D
+			if loaded is ImageTexture or loaded is CompressedTexture2D:
+				# У TGA-нормалей mipmaps не генерируются при импорте по умолчанию:
+				# вблизи без них карта «шумит» и свет мерцает между мипами.
+				# Пересобираем с mipmap'ами и нормализуем диапазон.
+				var img := loaded.get_image()
+				if img != null and not img.is_empty() and suffix == "normal":
+					img.convert(Image.FORMAT_RGBA8)
+					img.generate_mipmaps()
+					var fixed := ImageTexture.create_from_image(img)
+					fixed.resource_name = loaded.resource_name
+					return fixed
+			return loaded
 	return null
 
 func _suffix_candidates(base: String, suffix: String) -> Array[String]:

@@ -28,13 +28,13 @@ void fragment() {
 	// Текстурная альфа остаётся: она рисует форму волос и ресниц. Затухание идёт
 	// отдельно — отбрасыванием, поэтому складываться больше нечему.
 	ALPHA = tex.a;
-	// Рельеф и блеск — как у основного шейдера (см. android_skin.gdshader).
+	// Рельеф и блеск — как у основного шейдера (см. android_skin.gdshader):
+	// глянец умеренный, иначе свет «стробит» при микродвижениях головы.
 	NORMAL_MAP = texture(normal_tex, UV).rgb;
 	float spec = texture(spec_tex, UV).r;
-	ROUGHNESS = mix(0.6, 0.32, pale_mix) * mix(1.0, clamp(1.0 - spec, 0.25, 1.0), 0.85);
+	ROUGHNESS = clamp(mix(0.62, 0.5, pale_mix) - spec * 0.08, 0.42, 0.7);
 	METALLIC = 0.0;
-	SPECULAR = mix(0.3, 0.85, spec);
+	SPECULAR = 0.42;
 	float fres = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 3.0);
-	float wrap = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 1.5);
-	EMISSION = pale_color.rgb * (fres * rim_strength + wrap * 0.06);
+	EMISSION = pale_color.rgb * (fres * rim_strength + (1.0 - fres) * 0.045);
 }

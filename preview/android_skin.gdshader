@@ -2,6 +2,8 @@ shader_type spatial;
 render_mode depth_draw_opaque;
 
 uniform sampler2D base_tex : source_color, filter_linear_mipmap;
+uniform sampler2D normal_tex : hint_normal, filter_linear_mipmap, source_color;
+uniform sampler2D spec_tex : source_color, filter_linear_mipmap;
 uniform vec4 base_tint : source_color = vec4(1.0);
 uniform vec4 pale_color : source_color = vec4(0.9, 0.94, 1.0, 1.0);
 uniform float pale_mix : hint_range(0.0, 1.0) = 0.45;
@@ -23,8 +25,21 @@ void fragment() {
 	}
 	vec3 tex = texture(base_tex, UV).rgb * base_tint.rgb;
 	ALBEDO = mix(tex, pale_color.rgb, pale_mix);
-	float fres = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 3.0);
-	EMISSION = pale_color.rgb * fres * rim_strength;
-	ROUGHNESS = mix(0.6, 0.32, pale_mix);
+	// Рельеф из normal-карты модели (f001_head_normal / f001_body_normal):
+	// губы, веки, ноздри получают объём — на портретной дистанции это главная
+	// потеря реализма, карты лежали рядом, а рендер их не читал.
+	NORMAL_MAP = texture(normal_tex, UV).rgb;
+	// Спекуляр по карте модели: блеск на носу/скулах/губах, как задумано
+	// авторами RocketBox. Плюс лёгкий wrap-lighting (сглаженный терминатор
+	// света) — кожа перестаёт выглядеть пластиком.
+	float spec = texture(spec_tex, UV).r;
+	ROUGHNESS = mix(0.6, 0.32, pale_mix) * mix(1.0, clamp(1.0 - spec, 0.25, 1.0), 0.85);
 	METALLIC = 0.0;
+	SPECULAR = mix(0.3, 0.85, spec);
+	// Wrap-lighting: диффуз поднимается у терминатора (N·L -0.25..1 вместо 0..1).
+	// В spatial-шейдере управляем через EMISSION-подсветку от rim-компоненты:
+	// мягкое «просвечивание» краёв лица без второй карты.
+	float fres = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 3.0);
+	float wrap = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 1.5);
+	EMISSION = pale_color.rgb * (fres * rim_strength + wrap * 0.06);
 }

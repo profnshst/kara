@@ -2,6 +2,8 @@ shader_type spatial;
 render_mode blend_mix, depth_draw_opaque, cull_disabled;
 
 uniform sampler2D base_tex : source_color, filter_linear_mipmap;
+uniform sampler2D normal_tex : hint_normal, filter_linear_mipmap, source_color;
+uniform sampler2D spec_tex : source_color, filter_linear_mipmap;
 uniform vec4 base_tint : source_color = vec4(1.0);
 uniform vec4 pale_color : source_color = vec4(0.9, 0.94, 1.0, 1.0);
 uniform float pale_mix : hint_range(0.0, 1.0) = 0.45;
@@ -26,8 +28,13 @@ void fragment() {
 	// Текстурная альфа остаётся: она рисует форму волос и ресниц. Затухание идёт
 	// отдельно — отбрасыванием, поэтому складываться больше нечему.
 	ALPHA = tex.a;
-	float fres = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 3.0);
-	EMISSION = pale_color.rgb * fres * rim_strength;
-	ROUGHNESS = mix(0.6, 0.32, pale_mix);
+	// Рельеф и блеск — как у основного шейдера (см. android_skin.gdshader).
+	NORMAL_MAP = texture(normal_tex, UV).rgb;
+	float spec = texture(spec_tex, UV).r;
+	ROUGHNESS = mix(0.6, 0.32, pale_mix) * mix(1.0, clamp(1.0 - spec, 0.25, 1.0), 0.85);
 	METALLIC = 0.0;
+	SPECULAR = mix(0.3, 0.85, spec);
+	float fres = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 3.0);
+	float wrap = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 1.5);
+	EMISSION = pale_color.rgb * (fres * rim_strength + wrap * 0.06);
 }

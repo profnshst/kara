@@ -16,7 +16,7 @@ dest_files=["res://.godot/imported/f001_head_specular.tga-6a71a73ead3597cbbcbf3f
 [params]
 
 compress/mode=0
-compress/high_quality=false
+compress/high_quality=true
 compress/lossy_quality=0.7
 compress/uastc_level=0
 compress/rdo_quality_loss=0.0

@@ -27,3 +27,15 @@ renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
 viewport/transparent_background=true
 environment/defaults/default_clear_color=Color(0, 0, 0, 0)
+#: Сглаживание 4x: портретная дистанция сразу показывает «лесенку» на контуре
+#: лица и волос. Прозрачный фон и passthrough не затрагивает.
+anti_aliasing/quality/msaa_3d=2
+#: Анизотропная фильтрация: лицо вблизи под углом перестаёт мылить текстуру.
+#: Поднимает чёткость именно на наклонных поверхностях (щёки, лоб под углом).
+texture_filters/default_filters/anisotropic_filtering_level=4
+#: Мягкие тени: жёсткие края теней на лице выдают «дешёвый рендер».
+anti_aliasing/quality/shadow_soft_quality=2
+#: Максимально возможный масштаб отрисовки: окно 600x900, рендер идёт в
+#: 1200x1800 (scale 2.0) и опускается в окно — детализация лица удваивается.
+#: Стоимость на одной low-poly модели ничтожна.
+scaling_3d/scale=2.0

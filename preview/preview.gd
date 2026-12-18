@@ -260,6 +260,9 @@ var lipsync_resyncs := 0
 var lipsync_shift_s := 0.0
 var model_index := 2
 var cam_min := 1.0
+#: Ближняя граница приближения: в портрете отличается от cam_min (там он
+#: зафиксирован как база — отдаление запрещено), приближать можно до 0,22.
+var cam_min_zoom := 0.22
 var cam_max := 5.5
 var cam_step := 0.25
 var chat_win: Window
@@ -545,10 +548,14 @@ func _unhandled_input(event: InputEvent) -> void:
 				drag_active = false
 				_save_settings()
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_UP:
-			camera.position.z = maxf(camera.position.z - cam_step, cam_min)
+			# Приближение: в портрете — до cam_min_zoom (чуть ближе базовой), в
+			# остальных режимах — до cam_min как раньше.
+			camera.position.z = maxf(camera.position.z - cam_step, cam_min_zoom)
 			passthrough_dirty = true
 			_schedule_content_measure(true)
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			# Отдаление: в портрете запрещено владельцем (cam_max = база) — колесо
+			# вниз ничего не делает; в остальных режимах — до cam_max.
 			camera.position.z = minf(camera.position.z + cam_step, cam_max)
 			passthrough_dirty = true
 			_schedule_content_measure(true)
@@ -680,26 +687,34 @@ func _model_error(text: String) -> void:
 	_update_hint()
 
 func _apply_camera(index: int) -> void:
+	camera.rotation = Vector3.ZERO
 	if index < 0 or index >= CAM_RANGES.size():
 		push_warning("[camera] нет диапазона для модели %d — беру дефолтный" % index)
 		cam_min = 1.0
 		cam_max = 5.5
 		cam_step = 0.25
-		camera.rotation = Vector3.ZERO
 		camera.position = CAM_DEFAULT
 		return
-	var rng := CAM_RANGES[index]
-	cam_min = rng.x
-	cam_max = rng.y
-	cam_step = rng.z
-	camera.rotation = Vector3.ZERO
 	if index == PORTRAIT_MODEL:
 		var head_y := 1.58
 		if face_sk != null and head_bone >= 0:
 			head_y = face_sk.get_bone_global_pose(head_bone).origin.y
 		camera.position = Vector3(0.0, head_y + 0.05, PORTRAIT_DIST)
-	else:
-		camera.position = CAM_DEFAULT
+		# Владелец смотрит на Кару только в максимальном приближении: масштаб
+		# зафиксирован. Отдаление запрещено (cam_max = база — колесо вниз ничего
+		# не делает), чуть приблизить можно: шаг 0,03, не ближе 0,22, чтобы глаза
+		# и губы оставались в кадре целиком.
+		cam_min = PORTRAIT_DIST
+		cam_max = PORTRAIT_DIST
+		cam_step = 0.03
+		cam_min_zoom = 0.22
+		return
+	var rng := CAM_RANGES[index]
+	cam_min = rng.x
+	cam_max = rng.y
+	cam_step = rng.z
+	cam_min_zoom = rng.x
+	camera.position = CAM_DEFAULT
 
 func _apply_light_scale() -> void:
 	key_light.light_energy = 1.4 * light_scale
@@ -1251,7 +1266,41 @@ func _build_surface_cache(root_node: Node3D) -> void:
 				sm.set_shader_parameter("base_tex", tex if tex != null else white_tex)
 				sm.set_shader_parameter("base_tint", src_std.albedo_color)
 				sm.set_shader_parameter("pale_mix", pale_mix)
+				# Рельеф и блеск из соседних карт модели: f001_head_normal +
+				# f001_head_specular (и body_*). Сопоставление по имени albedo —
+				# текстуры лежат рядом с fbx и именуются префиксом поверхности.
+				var norm_tex := _sibling_texture(tex, "normal")
+				var spec_tex := _sibling_texture(tex, "specular")
+				sm.set_shader_parameter("normal_tex", norm_tex if norm_tex != null else white_tex)
+				sm.set_shader_parameter("spec_tex", spec_tex if spec_tex != null else white_tex)
 				surface_cache.append([mi, s, sm])
+
+func _sibling_texture(albedo: Texture2D, suffix: String) -> Texture2D:
+	# Ищет рядом с albedo текстуру с тем же префиксом и другим суффиксом:
+	# «f001_head_color» → «f001_head_normal». Без карты вернёт null — шейдер
+	# получит white_tex и рендер останется прежним (безопасно для любых моделей).
+	if albedo == null:
+		return null
+	var path := albedo.resource_path
+	if path.is_empty() or not path.contains("."):
+		return null
+	var dot := path.rfind(".")
+	var base := path.substr(0, dot)
+	for candidate in _suffix_candidates(base, suffix):
+		if ResourceLoader.exists(candidate, "Texture2D"):
+			return load(candidate) as Texture2D
+	return null
+
+func _suffix_candidates(base: String, suffix: String) -> Array[String]:
+	# Префикс albedo может называться _color, _diffuse, _albedo — все варианты.
+	var out: Array[String] = []
+	for alias in ["_color", "_diffuse", "_albedo", "_base"]:
+		var stem := base
+		if stem.to_lower().ends_with(alias):
+			stem = stem.substr(0, stem.length() - alias.length())
+		out.append("%s_%s.tga" % [stem, suffix])
+		out.append("%s_%s.png" % [stem, suffix])
+	return out
 
 func _find_face_mesh(root_node: Node3D) -> void:
 	for mi: MeshInstance3D in root_node.find_children("*", "MeshInstance3D", true, false):

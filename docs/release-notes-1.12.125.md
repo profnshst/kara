@@ -26,7 +26,7 @@ clone, memory, Word/Excel/browser tools and a desktop avatar.
   twice. After looking at the rendered frames the owner said it looked unnatural and
   asked to remove it. The shader is back to the 1.12.124 state (only the model's
   normal/specular maps, no procedural noise); a test guards against the noise returning.
-- **Tests:** 3955 passed (skipped 12), including new checks for the 250% scale and
+- **Tests:** 3956 passed (skipped 12), including new checks for the 250% scale and
   top-alignment, the white badge disc, badge visibility in both styles, the catchlight
   ordering, and the absence of procedural pores.
 

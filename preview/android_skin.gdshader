@@ -2,12 +2,12 @@ shader_type spatial;
 render_mode depth_draw_opaque;
 
 uniform sampler2D base_tex : source_color, filter_linear_mipmap;
-uniform sampler2D normal_tex : hint_normal, filter_linear_mipmap, source_color;
-uniform sampler2D spec_tex : source_color, filter_linear_mipmap;
+uniform sampler2D normal_tex : hint_normal, filter_linear_mipmap;
+uniform sampler2D spec_tex : filter_linear_mipmap;
 uniform vec4 base_tint : source_color = vec4(1.0);
 uniform vec4 pale_color : source_color = vec4(0.9, 0.94, 1.0, 1.0);
 uniform float pale_mix : hint_range(0.0, 1.0) = 0.45;
-uniform float rim_strength : hint_range(0.0, 2.0) = 0.6;
+uniform float rim_strength : hint_range(0.0, 2.0) = 0.12;
 uniform float fade_alpha : hint_range(0.0, 1.0) = 1.0;
 
 // Растворение «сеткой» (screen-door): при затухании пиксели ОТБРАСЫВАЮТСЯ по
@@ -41,6 +41,10 @@ void fragment() {
 	METALLIC = 0.0;
 	SPECULAR = 0.42;
 	// Wrap-lighting: мягкое «просвечивание» краёв лица без второй карты.
+	// Раньше здесь был pale_color (холодный бело-голубой) при rim_strength 0,6 —
+	// на контуре получался заметный синий ореол, силуэт «вырезался» (находка
+	// владельца 18.12.2026). Теперь край подсвечивает КОНТРОВОЙ свет, а
+	// собственное свечение шейдера — тёплое и слабое (имитация SSS).
 	float fres = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 3.0);
-	EMISSION = pale_color.rgb * (fres * rim_strength + (1.0 - fres) * 0.045);
+	EMISSION = vec3(1.0, 0.93, 0.85) * (fres * rim_strength + (1.0 - fres) * 0.03);
 }

@@ -1520,6 +1520,105 @@ def _prompt_api_key(kara, loop) -> None:
     prompt_and_apply(kara, loop)
 
 
+def _build_avatar_tab(frame, kara, loop) -> None:
+    """Вкладка «Аватар»: яркость, бледность, размер окна и андроид-стиль.
+
+    Просьба владельца 18.12.2026: вывести оформление аватара в «Настройки…»
+    вкладкой «Аватар» (масштаб, яркость и прочее). Раньше это жило только в
+    user://settings.cfg окна и менялось горячими клавишами, которые работали
+    лишь при фокусе на окне аватара — поэтому и казались «не работающими».
+    Теперь значения хранятся в settings.json, вкладка сохраняет их через ядро,
+    а окно применяет на лету (сообщение settings) и запоминает.
+    """
+    import tkinter as tk
+    from tkinter import ttk
+
+    from .config import apply_settings
+
+    cur = dict(getattr(kara, "settings", None) or {})
+    brightness_var = tk.DoubleVar(value=round(float(cur.get("avatar_brightness", 0.49)) * 100))
+    pale_var = tk.DoubleVar(value=round(float(cur.get("avatar_pale", 0.0)) * 100))
+    scale_var = tk.DoubleVar(value=round(float(cur.get("avatar_scale", 1.0)) * 100))
+    android_var = tk.BooleanVar(value=bool(cur.get("avatar_android", True)))
+
+    def _send(patch: dict, message: str) -> None:
+        _merged, errors = apply_settings(patch, kara.settings)
+        if errors:
+            _log.warning("Оформление аватара не сохранено: %s", errors)
+            return
+        handler = getattr(kara, "handle_gui", None)
+        if callable(handler) and loop is not None:
+            # save_settings — внутренний вызов окна настроек: ядро сохранит
+            # settings.json и разошлёт settings окну, которое применит аватар.
+            asyncio.run_coroutine_threadsafe(
+                handler({"type": "save_settings", "settings": patch}), loop
+            )
+        note(kara, loop, message)
+
+    def _apply_all(*_args) -> None:
+        patch = {
+            "avatar_brightness": round(float(brightness_var.get()) / 100.0, 2),
+            "avatar_pale": round(float(pale_var.get()) / 100.0, 2),
+            "avatar_scale": round(float(scale_var.get()) / 100.0, 2),
+            "avatar_android": bool(android_var.get()),
+        }
+        _send(
+            patch,
+            "Оформление аватара: яркость %d%%, бледность %d%%, размер %d%%."
+            % (round(brightness_var.get()), round(pale_var.get()), round(scale_var.get())),
+        )
+
+    def _slider(row: int, title: str, var, from_: int, to: int, hint: str) -> None:
+        ttk.Label(frame, text=title).grid(row=row, column=0, sticky="w", pady=(8, 0))
+        value_lbl = ttk.Label(frame, text="%d%%" % round(float(var.get())), width=5)
+        value_lbl.grid(row=row, column=2, sticky="w", padx=(8, 0), pady=(8, 0))
+        scale = ttk.Scale(
+            frame, from_=from_, to=to, variable=var, orient="horizontal", length=280
+        )
+
+        def _moving(value, _lbl=value_lbl) -> None:
+            _lbl.configure(text="%d%%" % round(float(value)))
+
+        scale.configure(command=_moving)
+        scale.grid(row=row, column=1, sticky="w", pady=(8, 0))
+        # Отпустили ползунок — сразу сохранить и отдать окну (как галочки в
+        # других вкладках; отдельная кнопка тоже есть — на случай клавиатуры).
+        scale.bind("<ButtonRelease-1>", _apply_all)
+        ttk.Label(
+            frame, text=hint, foreground="#666666", justify="left", wraplength=560
+        ).grid(row=row + 1, column=0, columnspan=3, sticky="w")
+
+    _slider(
+        0, "Яркость:", brightness_var, 25, 120,
+        "25–120%: весь свет окна разом (ключевой, заполняющий, контровой); по умолчанию 49%",
+    )
+    _slider(
+        2, "Бледность:", pale_var, 0, 100,
+        "0–100%: осветление и обесцвечивание кожи; 0 — естественный тон",
+    )
+    _slider(
+        4, "Размер аватара:", scale_var, 80, 150,
+        "80–150%: размер окна аватара (600×900 × процент), визуальный масштаб",
+    )
+    ttk.Checkbutton(
+        frame,
+        text="Андроид-стиль кожи (клавиша G в окне)",
+        variable=android_var,
+        command=_apply_all,
+    ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
+    ttk.Button(frame, text="Применить", command=_apply_all).grid(
+        row=7, column=0, sticky="w", pady=(10, 4)
+    )
+    ttk.Label(
+        frame,
+        text="Окно применяет настройки на лету — перезапуск не нужен.\n"
+        "В окне аватара те же значения меняются клавишами: -/= — бледность, [/] — яркость, G — стиль\n"
+        "(клавиши работают, когда фокус на окне аватара).",
+        foreground="#666666",
+        justify="left",
+    ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+
 def _build_access_tab(frame, kara, loop) -> None:
     """Вкладка «Доступ»: три ступени и разрешение выхода из папки."""
     import tkinter as tk
@@ -1881,6 +1980,7 @@ def _build_tasks_tab(frame, kara, loop) -> None:
 #: Вкладки окна: подпись → построитель.
 TABS = (
     ("Общие", _build_general_tab),
+    ("Аватар", _build_avatar_tab),
     ("Доступ", _build_access_tab),
     ("Голос", _build_voice_tab),
     ("Память и журналы", _build_memory_tab),

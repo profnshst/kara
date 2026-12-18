@@ -270,6 +270,10 @@ FIELD_NAMES = {
     "uia_mode": "Чтение интерфейсов окон",
     "browser_attach_user_edge": "Работать в Edge владельца (с перезапуском)",
     "avatar_mode": "Поведение окна Кары",
+    "avatar_android": "Андроид-стиль аватара",
+    "avatar_brightness": "Яркость аватара",
+    "avatar_pale": "Бледность аватара",
+    "avatar_scale": "Размер аватара",
     "model": "Модель Кары",
     "local_voice": "Локальный голос (клон)",
     "local_voice_dir": "Папка локального голоса",
@@ -450,6 +454,15 @@ DEFAULTS = {
     # (жалоба владельца 17.11.2026). Теперь значение видно и меняется в
     # «Настройки…», а окно его слушается.
     "avatar_mode": "dialog",
+    # Оформление окна аватара (просьба владельца 18.12.2026: вывести в «Настройки…»
+    # вкладку «Аватар» — масштаб, яркость и прочее). Раньше это жило только в
+    # user://settings.cfg окна и менялось клавишами, которые работали лишь при
+    # фокусе на окне аватара; теперь одна правда в settings.json, вкладка
+    # «Аватар» и живое применение через мост.
+    "avatar_brightness": 0.49,   # множитель света (light_scale), 0.25–1.2
+    "avatar_pale": 0.0,          # бледность кожи (pale_mix), 0–1
+    "avatar_scale": 1.0,         # размер окна аватара: 600×900 × 0.8–1.5
+    "avatar_android": True,      # андроид-стиль кожи (клавиша G в окне)
     # Модель Кары: выбор владельца в «Настройки…». Пусто — берём значение из
     # окружения (ZVENOAI_MODEL в .env), как было до появления настройки.
     # Список и подписи — MODEL_CHOICES; чужое значение не принимаем.
@@ -599,6 +612,23 @@ def apply_settings(patch, base=None):
                     s[field] = v
                 else:
                     errors[field] = "%s: целое число дней от 1 до 365" % FIELD_NAMES[field]
+        elif field in ("avatar_brightness", "avatar_pale", "avatar_scale"):
+            # Оформление аватара: числа с границами; мусор не применяем и говорим.
+            limits = {
+                "avatar_brightness": (0.25, 1.2),
+                "avatar_pale": (0.0, 1.0),
+                "avatar_scale": (0.8, 1.5),
+            }
+            low, high = limits[field]
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                errors[field] = "%s: число от %.2f до %.2f" % (FIELD_NAMES[field], low, high)
+            else:
+                if low <= v <= high:
+                    s[field] = round(v, 2)
+                else:
+                    errors[field] = "%s: число от %.2f до %.2f" % (FIELD_NAMES[field], low, high)
         elif field == "avatar_mode":
             # Как ведёт себя окно: само уходит в покое или висит, пока не скроют.
             # Непонятное значение не применяем — остаётся прежнее поведение.
@@ -654,7 +684,7 @@ def apply_settings(patch, base=None):
                 # Пустая строка — это «папка по умолчанию», а не ошибка;
                 # а вот число или список в файле настроек — уже мусор.
                 _log.warning("Рабочая папка в настройках не строка — оставляю прежнюю")
-        elif field in ("allow_outside_paths", "confirm_live_edit", "harness_enabled", "auto_update"):
+        elif field in ("allow_outside_paths", "confirm_live_edit", "harness_enabled", "auto_update", "avatar_android"):
             v = _as_flag(raw)
             if v is None:
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]

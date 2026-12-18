@@ -2691,6 +2691,11 @@ class Kara:
             # Окно переключили клавишей M: следуем за ним, чтобы настройка
             # «Настройки…» осталась правдой (жалоба владельца 17.11.2026).
             self.note_avatar_mode(str(payload.get("mode", "")))
+        elif kind == "avatar_view":
+            # Окно меняло оформление клавишами (-/= бледность, [/] яркость, G —
+            # стиль): сохраняем в settings.json, чтобы вкладка «Аватар» в
+            # «Настройки…» показывала правду и не возвращала старое.
+            self.note_avatar_view(payload)
         elif kind == "emergency_stop":
             # Двойной Esc в окне: глушим выполнение немедленно.
             await self.do_emergency_stop()
@@ -2880,6 +2885,45 @@ class Kara:
         except Exception as e:  # noqa: BLE001 — настройка не важнее работы
             _log.warning("Режим окна не сохранился: %s", e.__class__.__name__)
         _log.info("Режим окна: %s (переключено в окне клавишей M)", mode)
+
+    def note_avatar_view(self, payload: dict) -> None:
+        """Окно сменило яркость/бледность/размер/стиль само (клавиши окна).
+
+        Ключи окно шлёт короткими именами: brightness, pale, scale, android —
+        это те же поля settings.json, что хранит вкладка «Аватар». Мусор
+        игнорируем: apply_settings проверит границы, а при ошибке настройка не
+        меняется (как и в «Настройки…»).
+        """
+        if not isinstance(payload, dict):
+            return
+        raw = payload.get("view") if isinstance(payload.get("view"), dict) else payload
+        mapping = {
+            "brightness": "avatar_brightness",
+            "pale": "avatar_pale",
+            "scale": "avatar_scale",
+            "android": "avatar_android",
+        }
+        patch = {field: raw[key] for key, field in mapping.items() if key in raw}
+        if not patch:
+            return
+        merged, errors = apply_settings(patch, self.settings)
+        if errors:
+            _log.warning("Оформление окна не сохранено: %s", errors)
+            return
+        if all(self.settings.get(k) == merged.get(k) for k in patch):
+            return
+        self.settings = merged
+        try:
+            save_settings(self.settings)
+        except Exception as e:  # noqa: BLE001 — настройка не важнее работы
+            _log.warning("Оформление окна не сохранилось: %s", e.__class__.__name__)
+        _log.info(
+            "Оформление окна: яркость %.2f, бледность %.2f, размер %.2f, стиль %s",
+            merged.get("avatar_brightness", 0.49),
+            merged.get("avatar_pale", 0.0),
+            merged.get("avatar_scale", 1.0),
+            "андроид" if merged.get("avatar_android", True) else "обычный",
+        )
 
     # --- подтверждения пользователя -----------------------------------------
     #: Виды действий, для которых просьба пользователя считается согласием:

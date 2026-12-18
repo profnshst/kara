@@ -149,6 +149,16 @@ var bob_time := 0.0
 var android_mode := true
 var pale_mix := 0.0
 var light_scale := 0.36
+#: Размер окна аватара (масштаб): 600×900 × 0.8–1.5 (настройка «Аватар»).
+var window_scale := 1.0
+#: Ставили ли окно по сохранённой позиции (иначе центрируем в _ready).
+var _placed_from_settings := false
+#: Заглушки для шейдеров: белая (albedo), нейтральная нормаль (0.5,0.5,1) и
+#: чёрная (spec=0). Раньше вместо нормали стоял white_tex — (1,1,1) как
+#: нормаль заваливает её и даёт белые блики там, где своих карт нет (волосы,
+#: ресницы) — замечание владельца 18.12.2026: «белые блики в волосах».
+var neutral_normal_tex: ImageTexture
+var black_tex: ImageTexture
 var surface_cache: Array = []
 var led_ring: MeshInstance3D
 var led_mat: StandardMaterial3D
@@ -437,9 +447,15 @@ func _ready() -> void:
 	var img := Image.create(1, 1, false, Image.FORMAT_RGBA8)
 	img.fill(Color.WHITE)
 	white_tex = ImageTexture.create_from_image(img)
-	DisplayServer.window_set_size(Vector2i(600, 900))
-	get_window().move_to_center()
+	var nimg := Image.create(1, 1, false, Image.FORMAT_RGBA8)
+	nimg.fill(Color(0.5, 0.5, 1.0, 1.0))
+	neutral_normal_tex = ImageTexture.create_from_image(nimg)
+	var bimg := Image.create(1, 1, false, Image.FORMAT_RGBA8)
+	bimg.fill(Color(0, 0, 0, 1))
+	black_tex = ImageTexture.create_from_image(bimg)
 	_load_settings()
+	if not _placed_from_settings:
+		get_window().move_to_center()
 	_apply_light_scale()
 	_setup_glow()
 	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_ALWAYS_ON_TOP, true)
@@ -477,38 +493,13 @@ func _unhandled_input(event: InputEvent) -> void:
 		if chat_code != KEY_NONE and (ev.keycode == chat_code or ev.physical_keycode == chat_code):
 			_chat_toggle()
 		else:
+			# Оформление аватара: G, -/=, [/] — общий обработчик с окном чата.
+			if _handle_view_hotkey(ev):
+				return
 			match ev.keycode:
 				KEY_B:
 					backdrop.visible = not backdrop.visible
 					passthrough_dirty = true
-				KEY_G:
-					android_mode = not android_mode
-					_refresh_look()
-				KEY_MINUS:
-					if ev.ctrl_pressed:
-						# В окне чата Ctrl+- меняет шрифт (_chat_window_input);
-						# бледность здесь трогать нельзя — было двойное срабатывание.
-						return
-					pale_mix = maxf(pale_mix - 0.05, 0.0)
-					_refresh_look()
-					_save_settings()
-					_update_hint()
-				KEY_EQUAL:
-					if ev.ctrl_pressed:
-						# Ctrl+= — шрифт чата, а не бледность.
-						return
-					pale_mix = minf(pale_mix + 0.05, 1.0)
-					_refresh_look()
-					_save_settings()
-					_update_hint()
-				KEY_BRACKETLEFT:
-					light_scale = maxf(light_scale - 0.08, 0.25)
-					_apply_light_scale()
-					_save_settings()
-				KEY_BRACKETRIGHT:
-					light_scale = minf(light_scale + 0.08, 1.2)
-					_apply_light_scale()
-					_save_settings()
 				KEY_M:
 					set_ui_mode("manual" if ui_mode == "dialog" else "dialog")
 				KEY_H:
@@ -716,6 +707,90 @@ func _apply_camera(index: int) -> void:
 	cam_min_zoom = rng.x
 	camera.position = CAM_DEFAULT
 
+func _apply_window_scale(center: bool = true) -> void:
+	"""Ставит размер окна аватара по масштабу (600×900 × window_scale).
+
+	center=false — при загрузке (позицию потом задаст _place_window/центр);
+	center=true — при смене на лету: держим центр окна на месте и клампим в экран.
+	"""
+	if DisplayServer.get_screen_count() == 0:
+		return
+	var base := Vector2i(600, 900)
+	var target := Vector2i(
+		int(round(base.x * window_scale)), int(round(base.y * window_scale))
+	)
+	if DisplayServer.window_get_size() == target:
+		return
+	var pos := DisplayServer.window_get_position()
+	DisplayServer.window_set_size(target)
+	if center:
+		_place_window(Vector2(pos) + (Vector2(base) * window_scale - Vector2(target)) / 2.0)
+	passthrough_dirty = true
+	_schedule_content_measure(true)
+
+func _handle_view_hotkey(ev: InputEventKey) -> bool:
+	"""Оформление аватара с клавиатуры: G — стиль, -/= — бледность, [/] — яркость.
+
+	Одна функция на оба окна: зовётся из _unhandled_input окна аватара и из
+	окна чата (когда поле ввода не в фокусе) — раньше клавиши жили только в
+	окне аватара и «не работали», пока фокус в другом окне (жалоба 18.12.2026).
+	После изменения окно сообщает ядру (avatar_view), чтобы settings.json и
+	вкладка «Аватар» в «Настройках…» видели правду.
+	"""
+	match ev.keycode:
+		KEY_G:
+			android_mode = not android_mode
+			_refresh_look()
+			_save_settings()
+			_push_view_to_core()
+			return true
+		KEY_MINUS:
+			if ev.ctrl_pressed:
+				# В окне чата Ctrl+- меняет шрифт (_chat_window_input);
+				# бледность здесь трогать нельзя — было двойное срабатывание.
+				return false
+			pale_mix = maxf(pale_mix - 0.05, 0.0)
+			_refresh_look()
+			_save_settings()
+			_update_hint()
+			_push_view_to_core()
+			return true
+		KEY_EQUAL:
+			if ev.ctrl_pressed:
+				# Ctrl+= — шрифт чата, а не бледность.
+				return false
+			pale_mix = minf(pale_mix + 0.05, 1.0)
+			_refresh_look()
+			_save_settings()
+			_update_hint()
+			_push_view_to_core()
+			return true
+		KEY_BRACKETLEFT:
+			light_scale = maxf(light_scale - 0.08, 0.25)
+			_apply_light_scale()
+			_save_settings()
+			_push_view_to_core()
+			return true
+		KEY_BRACKETRIGHT:
+			light_scale = minf(light_scale + 0.08, 1.2)
+			_apply_light_scale()
+			_save_settings()
+			_push_view_to_core()
+			return true
+	return false
+
+func _push_view_to_core() -> void:
+	"""Окно изменило оформление — сказать ядру: settings.json и вкладка «Аватар»."""
+	_send_to_core({
+		"type": "avatar_view",
+		"view": {
+			"brightness": light_scale,
+			"pale": pale_mix,
+			"scale": window_scale,
+			"android": android_mode,
+		},
+	})
+
 func _apply_light_scale() -> void:
 	key_light.light_energy = 1.4 * light_scale
 	fill_light.light_energy = 0.55 * light_scale
@@ -745,6 +820,11 @@ func _load_settings() -> void:
 				cfg.set_value(section, key, user.get_value(section, key))
 	light_scale = clampf(float(cfg.get_value("view", "light_scale", light_scale)), 0.25, 1.2)
 	pale_mix = clampf(float(cfg.get_value("view", "pale_mix", pale_mix)), 0.0, 1.0)
+	# Масштаб окна аватара — ДО _place_window, чтобы клампинг позиции считался
+	# по настоящему размеру окна.
+	window_scale = clampf(float(cfg.get_value("view", "window_scale", window_scale)), 0.8, 1.5)
+	android_mode = bool(cfg.get_value("view", "android_mode", android_mode))
+	_apply_window_scale(false)
 	if str(cfg.get_value("view", "ui_mode", ui_mode)) == "manual":
 		ui_mode = "manual"
 	var m := int(cfg.get_value("view", "model", saved_model))
@@ -770,6 +850,8 @@ func _save_settings() -> void:
 	# res:// в экспортированной сборке только для чтения — пишем в user://.
 	cfg.set_value("view", "light_scale", light_scale)
 	cfg.set_value("view", "pale_mix", pale_mix)
+	cfg.set_value("view", "window_scale", window_scale)
+	cfg.set_value("view", "android_mode", android_mode)
 	cfg.set_value("view", "ui_mode", ui_mode)
 	cfg.set_value("view", "model", model_index)
 	cfg.set_value("view", "chat_font_size", chat_font_size)
@@ -785,6 +867,7 @@ func _save_settings() -> void:
 func _place_window(pos: Vector2) -> void:
 	if DisplayServer.get_screen_count() == 0:
 		return
+	_placed_from_settings = true
 	var size := Vector2(DisplayServer.window_get_size())
 	# Экран по умолчанию — тот, на котором окно сейчас, а не всегда нулевой.
 	var target := DisplayServer.window_get_current_screen()
@@ -1263,7 +1346,10 @@ func _build_surface_cache(root_node: Node3D) -> void:
 				var use_alpha := src_std.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED or opacity_mask
 				var sm := ShaderMaterial.new()
 				sm.shader = ANDROID_ALPHA_SHADER if use_alpha else ANDROID_SHADER
-				sm.set_shader_parameter("base_tex", tex if tex != null else white_tex)
+				# Mipmap'ы для albedo: у TGA-импорта их нет, а рендер идёт в 2× и
+				# опускается в окно — без мипов кожа и волосы шиммерят (18.12.2026).
+				var base_tex := _mipmapped(tex)
+				sm.set_shader_parameter("base_tex", base_tex if base_tex != null else white_tex)
 				sm.set_shader_parameter("base_tint", src_std.albedo_color)
 				sm.set_shader_parameter("pale_mix", pale_mix)
 				# Рельеф и блеск из соседних карт модели: f001_head_normal +
@@ -1271,8 +1357,8 @@ func _build_surface_cache(root_node: Node3D) -> void:
 				# текстуры лежат рядом с fbx и именуются префиксом поверхности.
 				var norm_tex := _sibling_texture(tex, "normal")
 				var spec_tex := _sibling_texture(tex, "specular")
-				sm.set_shader_parameter("normal_tex", norm_tex if norm_tex != null else white_tex)
-				sm.set_shader_parameter("spec_tex", spec_tex if spec_tex != null else white_tex)
+				sm.set_shader_parameter("normal_tex", norm_tex if norm_tex != null else neutral_normal_tex)
+				sm.set_shader_parameter("spec_tex", spec_tex if spec_tex != null else black_tex)
 				surface_cache.append([mi, s, sm])
 
 func _sibling_texture(albedo: Texture2D, suffix: String) -> Texture2D:
@@ -1290,18 +1376,34 @@ func _sibling_texture(albedo: Texture2D, suffix: String) -> Texture2D:
 		if ResourceLoader.exists(candidate, "Texture2D"):
 			var loaded := load(candidate) as Texture2D
 			if loaded is ImageTexture or loaded is CompressedTexture2D:
-				# У TGA-нормалей mipmaps не генерируются при импорте по умолчанию:
-				# вблизи без них карта «шумит» и свет мерцает между мипами.
-				# Пересобираем с mipmap'ами и нормализуем диапазон.
-				var img := loaded.get_image()
-				if img != null and not img.is_empty() and suffix == "normal":
-					img.convert(Image.FORMAT_RGBA8)
-					img.generate_mipmaps()
-					var fixed := ImageTexture.create_from_image(img)
-					fixed.resource_name = loaded.resource_name
+				var fixed := _mipmapped(loaded)
+				if fixed != null:
 					return fixed
 			return loaded
 	return null
+
+func _mipmapped(tex: Texture2D) -> Texture2D:
+	"""Копия текстуры с mipmap'ами (у TGA-импорта их нет: mipmaps/generate=false).
+
+	Нужна для albedo, normal и specular: при рендере 2× и отдалении без мипов
+	кожа и волосы «кипят» мелким шиммером, а нормаль шумит между отсчётами.
+	Текстуры с мипами уже — возвращаем как есть; null/битую — тоже (шёфер
+	подставит white_tex / сам решит).
+	"""
+	if tex == null:
+		return null
+	if not (tex is ImageTexture or tex is CompressedTexture2D):
+		return tex
+	var img := tex.get_image()
+	if img == null or img.is_empty():
+		return tex
+	if img.has_mipmaps():
+		return tex
+	img.convert(Image.FORMAT_RGBA8)
+	img.generate_mipmaps()
+	var fixed := ImageTexture.create_from_image(img)
+	fixed.resource_name = tex.resource_name
+	return fixed
 
 func _suffix_candidates(base: String, suffix: String) -> Array[String]:
 	# Префикс albedo может называться _color, _diffuse, _albedo — все варианты.
@@ -2145,6 +2247,29 @@ func _apply_settings_msg(msg: Dictionary) -> void:
 			see_hotkey = str(d["see_hotkey"]).to_lower()
 		if d.has("clip_hotkey"):
 			clip_hotkey = str(d["clip_hotkey"]).to_lower()
+		# Оформление аватара из «Настройки…» → вкладка «Аватар» (18.12.2026):
+		# ядро — одна правда; окно применяет на лету и запоминает у себя.
+		var view_changed := false
+		if d.has("avatar_brightness"):
+			light_scale = clampf(float(d["avatar_brightness"]), 0.25, 1.2)
+			_apply_light_scale()
+			view_changed = true
+		if d.has("avatar_pale"):
+			pale_mix = clampf(float(d["avatar_pale"]), 0.0, 1.0)
+			_refresh_look()
+			view_changed = true
+		if d.has("avatar_scale"):
+			var ws_new := clampf(float(d["avatar_scale"]), 0.8, 1.5)
+			if not is_equal_approx(ws_new, window_scale):
+				window_scale = ws_new
+				_apply_window_scale()
+			view_changed = true
+		if d.has("avatar_android"):
+			android_mode = bool(d["avatar_android"])
+			_refresh_look()
+			view_changed = true
+		if view_changed:
+			_save_settings()
 	print("[bridge] settings: chat=%s see=%s clip=%s" % [chat_key, see_hotkey, clip_hotkey])
 	_update_hint()
 
@@ -2515,6 +2640,11 @@ func _chat_window_input(event: InputEvent) -> void:
 			if chat_log != null:
 				chat_log.select_all()
 			get_viewport().set_input_as_handled()
+		elif not key_event.ctrl_pressed and not _chat_input_focused():
+			# Оформление аватара и при открытом чате: раньше G/-/=/[/] жили только
+			# в _unhandled_input окна аватара и «не работали», пока фокус в чате.
+			# Поле ввода не трогаем: когда курсор в нём, эти клавиши печатают текст.
+			_handle_view_hotkey(key_event)
 
 func _chat_input_focused() -> bool:
 	return chat_input != null and chat_input.has_focus()

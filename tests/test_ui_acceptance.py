@@ -388,13 +388,14 @@ class SettingsWindowTests(UiCase, unittest.TestCase):
         return [item for item in FakeWidget.made if isinstance(item, FakeNotebook)]
 
     def test_window_builds_with_five_tabs(self):
-        """Окно собирается (mainloop подменён), вкладок ровно пять."""
+        """Окно собирается (mainloop подменён); вкладок шесть (18.12.2026: + «Аватар»)."""
         root = self.open_window()
         self.assertEqual(root.loops, 1, "mainloop не подменённый?")
         notebooks = self.notebooks()
         self.assertEqual(len(notebooks), 1)
         self.assertEqual(notebooks[0].tabs,
-                         ["Общие", "Доступ", "Голос", "Память и журналы", "Задачи и плагины"])
+                         ["Общие", "Аватар", "Доступ", "Голос", "Память и журналы",
+                          "Задачи и плагины"])
         self.assertEqual([title for title, _builder in settings_ui.TABS],
                          notebooks[0].tabs)
 

@@ -302,7 +302,7 @@ class SettingsWindowTests(SettingsUiTestCase, unittest.TestCase):
         titles = [notebook.tab(tab, "text") for tab in notebook.tabs()]
         self.assertEqual(titles, [title for title, _ in settings_ui.TABS])
         self.assertEqual(
-            titles, ["Общие", "Доступ", "Голос", "Память и журналы", "Задачи и плагины"]
+            titles, ["Общие", "Аватар", "Доступ", "Голос", "Память и журналы", "Задачи и плагины"]
         )
 
     def test_window_builds_without_bridge_or_llm(self):
@@ -319,6 +319,14 @@ class SettingsWindowTests(SettingsUiTestCase, unittest.TestCase):
             self.assertIn(expected, texts, "нет поля «%s»" % expected)
         self.assertIn("Запускать Кару вместе с Windows", texts)
         self.assertIn("API-ключ…", texts)
+
+    def test_avatar_tab_has_controls(self):
+        """Вкладка «Аватар»: яркость, бледность, размер и стиль (просьба 18.12.2026)."""
+        root = self.build_window()
+        texts = self.widget_texts(root)
+        for expected in ("Яркость:", "Бледность:", "Размер аватара:",
+                         "Андроид-стиль кожи (клавиша G в окне)", "Применить"):
+            self.assertIn(expected, texts, "во вкладке «Аватар» нет «%s»" % expected)
 
     def test_general_tab_has_avatar_autohide_toggle(self):
         """Режим окна виден в «Настройках…», а не только в окне.

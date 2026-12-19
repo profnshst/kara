@@ -1,9 +1,6 @@
 # Kara — a voice assistant for Windows
 
-An android avatar on your desktop: she listens to your voice and answers aloud, looks at
-your screen, searches the web, reads files, links and the clipboard, sets reminders and
-holds a text conversation. The interface and the assistant are **bilingual — Russian and
-English** (choose the language in Settings or when installing).
+**What it is:** an android avatar on your desktop that listens to your voice and answers aloud, looks at your screen, searches the web, reads files, links and the clipboard, sets reminders and holds a text conversation (Russian and English). **What you need:** Windows 10/11 and a **ZvenoAI API key** — get one at https://zveno.ai; **without the key she will not speak**. **Install:** ~300 MB (~1.5 GB with the local voice clone), a few minutes.
 
 The project consists of two parts linked by a local WebSocket bridge (`127.0.0.1:9876`):
 

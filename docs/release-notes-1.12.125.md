@@ -1,5 +1,11 @@
 ## Kara 1.12.125 — a bigger avatar, a white badge and catchlights
 
+> **⚠ Для работы нужен ключ ZvenoAI API — без него ассистент не заговорит.**
+> Получить ключ: https://zveno.ai
+>
+> **⚠ A ZvenoAI API key is required — without it the assistant will not speak.**
+> Get a key at https://zveno.ai.
+
 A voice assistant for Windows: local speech recognition (Whisper), a local F5-TTS voice
 clone, memory, Word/Excel/browser tools and a desktop avatar.
 

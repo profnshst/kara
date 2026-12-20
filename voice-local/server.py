@@ -192,6 +192,76 @@ def save_idle_to_config(seconds: int) -> None:
         log("Не удалось записать порог простоя в config.json (%s)" % e.__class__.__name__)
 
 
+
+# --- точность вычислений ------------------------------------------------------
+# Замер 20.12.2026 (RTX 3060, Ampere): F5-модель и так идёт в float16 (f5_tts
+# выбирает fp16 на CUDA с compute ≥ 7), поэтому TF32 для неё даёт ~2 %
+# (1,73 → 1,68 с — в пределах шума), а звук чуть меняется (тот же seed:
+# корреляция 0,913). Для fp32-частей (вокодер Vocos, движок XTTS) TF32 —
+# штатный ускоритель Ampere+. Поэтому режим выбираем по видеокарте:
+#   sm ≥ 8.0 (Ampere+)        → tf32: fp32-матмулы/свёртки через тензорные ядра;
+#   sm 7.x (Volta/Turing)     → fp16: fp16-ядра быстрые, TF32 в железе нет;
+#   sm < 7 (Pascal и старше)  → fp32: fp16 там медленный и портит звук;
+#   CUDA нет                  → cpu.
+# Переопределить: KARA_VOICE_PRECISION=tf32|fp16|fp32|cpu (по умолчанию auto).
+
+_PRECISION_TEXT = {
+    "tf32": "TF32 (Ampere+): fp32-части через тензорные ядра; F5 — float16",
+    "fp16": "FP16 (Volta/Turing): fp16-ядра, TF32 нет — fp32 без TF32; F5 — float16",
+    "fp32": "FP32 (Pascal и старше): только float32, без TF32",
+    "cpu": "CPU: float32 на процессоре (CUDA недоступна)",
+}
+
+
+def precision_policy(capability, override=None) -> str:
+    """Режим точности по compute capability видеокарты: tf32 | fp16 | fp32 | cpu.
+
+    ``capability`` — пара (major, minor) от torch.cuda.get_device_capability()
+    или None, если CUDA недоступна. Непонятное значение → безопасный fp32.
+    """
+    forced = str(override if override is not None
+                 else os.environ.get("KARA_VOICE_PRECISION", "")).strip().lower()
+    if forced in ("tf32", "fp16", "fp32", "cpu"):
+        return forced
+    if capability is None:
+        return "cpu"
+    try:
+        major = int(capability[0])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return "fp32"
+    if major >= 8:
+        return "tf32"
+    if major >= 7:
+        return "fp16"
+    return "fp32"
+
+
+def apply_precision(torch_mod=None, capability=None, override=None) -> dict:
+    """Выставляет точность matmul/conv под видеокарту (перед загрузкой модели).
+
+    Возвращает {"mode", "tf32", "capability"}. Ошибка настройки не мешает
+    работе: флаги остаются как есть. Повторный вызов безопасен.
+    """
+    if torch_mod is None:
+        import torch as torch_mod
+    if capability is None:
+        try:
+            capability = (tuple(torch_mod.cuda.get_device_capability(0))
+                          if torch_mod.cuda.is_available() else None)
+        except Exception:  # noqa: BLE001 — нет CUDA/драйвера — работаем без неё
+            capability = None
+    mode = precision_policy(capability, override)
+    tf32 = mode == "tf32"
+    try:
+        torch_mod.backends.cuda.matmul.allow_tf32 = tf32
+        torch_mod.backends.cudnn.allow_tf32 = tf32
+        torch_mod.set_float32_matmul_precision("high" if tf32 else "highest")
+    except Exception as e:  # noqa: BLE001 — точность не важнее ответа
+        log("Точность: не удалось выставить (%s) — оставляю по умолчанию" % e.__class__.__name__)
+    log("Точность: %s — %s" % (mode, _PRECISION_TEXT.get(mode, mode)))
+    return {"mode": mode, "tf32": tf32, "capability": capability}
+
+
 class XttsEngine:
     """Модель XTTS v2 в памяти: загрузка, выгрузка, синтез.
 
@@ -203,6 +273,7 @@ class XttsEngine:
         self._lock = threading.RLock()
         self._tts = None
         self._device = "cuda" if self._cuda_ready() else "cpu"
+        self._precision = {}
         self.last_used = 0.0
         self.last_load_seconds = None
         self.last_synth_seconds = None
@@ -291,10 +362,8 @@ class XttsEngine:
                 log("ВНИМАНИЕ: COQUI_TOS_AGREED не задан — ставлю 1 (личное использование CPML)")
                 os.environ["COQUI_TOS_AGREED"] = "1"
             self._patch_audio_loader()
-            torch.set_float32_matmul_precision("highest")
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
             self._maybe_upgrade_to_cuda("XTTS")
+            self._precision = apply_precision(torch)
             started = time.perf_counter()
             tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to(self._device)
             # FP32: на Pascal (compute 6.1) FP16 идёт 1/64 и портит звук.
@@ -389,6 +458,7 @@ class XttsEngine:
             "spoken": getattr(self, "last_spoken_text", "") or "",
             "voice": self.voice_name,
             "device": self._device,
+            "precision": getattr(self, "_precision", {}).get("mode"),
             "loaded": self.loaded,
             "sample_rate": SAMPLE_RATE,
             "idle_seconds": round(time.monotonic() - self.last_used, 1) if self.last_used else None,
@@ -429,6 +499,7 @@ class F5Engine:
         self._lock = threading.RLock()
         self._f5 = None
         self._device = "cuda" if self._cuda_ready() else "cpu"
+        self._precision = {}
 
         def _resolve(value) -> Path:
             """Относительные пути в конфиге считаем от папки компонента.
@@ -589,10 +660,8 @@ class F5Engine:
             import torch
             from f5_tts.api import F5TTS
 
-            torch.set_float32_matmul_precision("highest")
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
             self._maybe_upgrade_to_cuda("F5")
+            self._precision = apply_precision(torch)
             started = time.perf_counter()
             self._f5 = F5TTS(model="F5TTS_v1_Base", ckpt_file=str(self.checkpoint),
                              vocab_file=str(self.vocab), device=self._device)
@@ -796,6 +865,7 @@ class F5Engine:
             "model": self.NAME,
             "voice": self.voice_name,
             "device": self._device,
+            "precision": getattr(self, "_precision", {}).get("mode"),
             "loaded": self.loaded,
             "sample_rate": SAMPLE_RATE,
             "nfe": self.nfe,

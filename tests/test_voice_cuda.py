@@ -84,5 +84,79 @@ class CudaSelfHealTests(unittest.TestCase):
         self.assertNotIn("SERVICE.device()", text, "device — property, не метод")
 
 
+class PrecisionPolicyTests(unittest.TestCase):
+    """Автовыбор точности по видеокарте (20.12.2026).
+
+    F5-модель f5_tts сам грузит в float16 на CUDA с compute ≥ 7; TF32 — для
+    fp32-частей (вокодер, XTTS) и только на Ampere+. На старых картах —
+    безопасные fp16/fp32; без CUDA — cpu.
+    """
+
+    def test_no_cuda_is_cpu(self):
+        self.assertEqual(service.precision_policy(None), "cpu")
+
+    def test_pascal_and_older_is_fp32(self):
+        for cap in ((5, 2), (6, 0), (6, 1)):
+            self.assertEqual(service.precision_policy(cap), "fp32", cap)
+
+    def test_volta_turing_is_fp16(self):
+        for cap in ((7, 0), (7, 5)):
+            self.assertEqual(service.precision_policy(cap), "fp16", cap)
+
+    def test_ampere_and_newer_is_tf32(self):
+        for cap in ((8, 0), (8, 6), (8, 9), (12, 0)):
+            self.assertEqual(service.precision_policy(cap), "tf32", cap)
+
+    def test_unknown_capability_is_safe(self):
+        self.assertEqual(service.precision_policy(("x",)), "fp32")
+        self.assertEqual(service.precision_policy(()), "fp32")
+
+    def test_override(self):
+        self.assertEqual(service.precision_policy((8, 6), "fp16"), "fp16")
+        self.assertEqual(service.precision_policy((6, 1), "tf32"), "tf32")
+        self.assertEqual(service.precision_policy(None, "fp32"), "fp32")
+
+    @staticmethod
+    def _fake():
+        from types import SimpleNamespace
+
+        calls = []
+        ft = SimpleNamespace(
+            backends=SimpleNamespace(
+                cuda=SimpleNamespace(matmul=SimpleNamespace(allow_tf32=None)),
+                cudnn=SimpleNamespace(allow_tf32=None),
+            )
+        )
+        ft.set_float32_matmul_precision = lambda p: calls.append(p)
+        return ft, calls
+
+    def test_apply_tf32_on_ampere(self):
+        ft, calls = self._fake()
+        res = service.apply_precision(ft, capability=(8, 6))
+        self.assertEqual(res["mode"], "tf32")
+        self.assertTrue(ft.backends.cuda.matmul.allow_tf32)
+        self.assertTrue(ft.backends.cudnn.allow_tf32)
+        self.assertEqual(calls, ["high"])
+
+    def test_apply_no_tf32_older(self):
+        for cap, mode in (((7, 5), "fp16"), ((6, 1), "fp32"), (None, "cpu")):
+            ft, calls = self._fake()
+            res = service.apply_precision(ft, capability=cap)
+            self.assertEqual(res["mode"], mode)
+            self.assertFalse(ft.backends.cuda.matmul.allow_tf32, cap)
+            self.assertFalse(ft.backends.cudnn.allow_tf32, cap)
+            self.assertEqual(calls, ["highest"])
+
+    def test_source_contract(self):
+        text = (_LOCAL_DIR / "server.py").read_text(encoding="utf-8")
+        self.assertEqual(text.count("apply_precision(torch)"), 2, "оба движка (F5, XTTS)")
+        self.assertNotIn(
+            "torch.backends.cuda.matmul.allow_tf32 = False", text,
+            "жёсткого выключения TF32 в load() больше нет — решает политика",
+        )
+        self.assertIn('"precision"', text)
+        self.assertIn("KARA_VOICE_PRECISION", text)
+
+
 if __name__ == "__main__":
     unittest.main()

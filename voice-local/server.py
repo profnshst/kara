@@ -294,6 +294,7 @@ class XttsEngine:
             torch.set_float32_matmul_precision("highest")
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
+            self._maybe_upgrade_to_cuda("XTTS")
             started = time.perf_counter()
             tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to(self._device)
             # FP32: на Pascal (compute 6.1) FP16 идёт 1/64 и портит звук.
@@ -302,6 +303,24 @@ class XttsEngine:
             self.last_load_seconds = round(time.perf_counter() - started, 2)
             self.last_used = time.monotonic()
             log("Модель загружена за %.1f с (устройство: %s)" % (self.last_load_seconds, self._device))
+
+
+    def _maybe_upgrade_to_cuda(self, label: str) -> None:
+        """Перед загрузкой модели перепроверяем видеокарту.
+
+        20.12.2026: после замены видеокарты служба стартовала через ~80 с после
+        загрузки Windows, когда CUDA ещё не поднялась, — torch.cuda.is_available()
+        вернул False, и F5 остался на CPU: 26–44 с на фразу вместо 1,5 с («голос
+        не поднимается»). Устройство выбиралось один раз в __init__ и больше не
+        проверялось. Теперь перед КАЖДОЙ загрузкой модели смотрим снова: если
+        CUDA уже доступна — переключаемся на неё (и пишем в журнал).
+        """
+        try:
+            if self._device != "cuda" and self._cuda_ready():
+                self._device = "cuda"
+                log("%s: CUDA стала доступна — переключаюсь с CPU на видеокарту" % label)
+        except Exception as e:  # noqa: BLE001 — перепроверка не важнее загрузки
+            log("%s: перепроверка CUDA не удалась: %s" % (label, e.__class__.__name__))
 
     def unload(self, reason: str = "") -> bool:
         """Выгружает модель, освобождает видеопамять. Процесс остаётся жить."""
@@ -573,12 +592,31 @@ class F5Engine:
             torch.set_float32_matmul_precision("highest")
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
+            self._maybe_upgrade_to_cuda("F5")
             started = time.perf_counter()
             self._f5 = F5TTS(model="F5TTS_v1_Base", ckpt_file=str(self.checkpoint),
                              vocab_file=str(self.vocab), device=self._device)
             self.last_load_seconds = round(time.perf_counter() - started, 2)
             log("F5: модель загружена за %.1f с (nfe %d, эталон %s)"
                 % (self.last_load_seconds, self.nfe, self.reference_audio.name))
+
+
+    def _maybe_upgrade_to_cuda(self, label: str) -> None:
+        """Перед загрузкой модели перепроверяем видеокарту.
+
+        20.12.2026: после замены видеокарты служба стартовала через ~80 с после
+        загрузки Windows, когда CUDA ещё не поднялась, — torch.cuda.is_available()
+        вернул False, и F5 остался на CPU: 26–44 с на фразу вместо 1,5 с («голос
+        не поднимается»). Устройство выбиралось один раз в __init__ и больше не
+        проверялось. Теперь перед КАЖДОЙ загрузкой модели смотрим снова: если
+        CUDA уже доступна — переключаемся на неё (и пишем в журнал).
+        """
+        try:
+            if self._device != "cuda" and self._cuda_ready():
+                self._device = "cuda"
+                log("%s: CUDA стала доступна — переключаюсь с CPU на видеокарту" % label)
+        except Exception as e:  # noqa: BLE001 — перепроверка не важнее загрузки
+            log("%s: перепроверка CUDA не удалась: %s" % (label, e.__class__.__name__))
 
     def unload(self, reason: str = "") -> bool:
         with self._lock:
@@ -1297,8 +1335,8 @@ def main() -> int:
         return 2
     server.daemon_threads = True
     threading.Thread(target=SERVICE.idle_watch, daemon=True).start()
-    log("Служба запущена: http://%s:%d, движок %s, выгрузка по простою %.0f с, токен: %s"
-        % (HOST, PORT, SERVICE.current, SERVICE.idle_seconds, TOKEN_FILE))
+    log("Служба запущена: http://%s:%d, движок %s, устройство %s, выгрузка по простою %.0f с, токен: %s"
+        % (HOST, PORT, SERVICE.current, SERVICE.device, SERVICE.idle_seconds, TOKEN_FILE))
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

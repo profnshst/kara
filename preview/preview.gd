@@ -295,11 +295,6 @@ var chat_font_size := CHAT_FONT_DEFAULT
 var chat_font_display: Font = null
 var chat_font_text: Font = null
 var chat_fonts_ready := false
-#: Область лога (Control) и слой-подложка «пузырей» под RichTextLabel.
-var chat_area: Control
-var chat_bubbles
-#: Границы сообщений для пузырей: [{start, end, kind}] — абзацы RichTextLabel.
-var chat_bubble_marks: Array = []
 #: Строка статуса «Кара думает… N с» с пульсирующей точкой.
 var chat_status_row: HBoxContainer
 var chat_status_dot: ChatPulseDot
@@ -317,6 +312,8 @@ var chat_light_theme: Theme
 var chat_theme_btn: Button
 #: Кнопка «Добавить файл» и диалог выбора (нативный, системный).
 var chat_file_btn: Button
+#: Кнопка «Очистить» — акцентная, как «Отправить» (см. _chat_style_accent_buttons).
+var chat_clear_btn: Button
 var chat_file_dialog: FileDialog
 #: Панель подтверждения («Разрешить»/«Отмена») и её состояние.
 #: Всплывающее окно вопроса (отдельное от чата и аватара).
@@ -401,11 +398,6 @@ const CHAT_THEMES := {
 		"title": "ffd350",
 		"stop": "ff9e4a",
 		"error": "ff7a7a",
-		# Пузыри сообщений (chat_bubble_layer.gd): «Ты» — цветной, «Кара» — как
-		# карточка на чуть светлом фоне, заметки — почти прозрачные.
-		"bubble_user": Color(0.36, 0.42, 0.80, 0.55),
-		"bubble_assistant": Color(1, 1, 1, 0.10),
-		"bubble_note": Color(1, 1, 1, 0.035),
 	},
 	"light": {
 		"panel_bg": Color(0.94, 0.95, 0.97),
@@ -419,9 +411,6 @@ const CHAT_THEMES := {
 		"title": "8a6a00",
 		"stop": "b05a1a",
 		"error": "b83232",
-		"bubble_user": Color(0.42, 0.46, 0.86, 0.20),
-		"bubble_assistant": Color(1, 1, 1, 0.88),
-		"bubble_note": Color(0.72, 0.76, 0.84, 0.35),
 	},
 }
 const CHAT_MAX_FILES := 8
@@ -450,8 +439,6 @@ const CHAT_FONT_DEFAULT := 15
 # кнопки (жирный), Manrope — основной текст. Файлов нет — штатный шрифт Godot.
 const CHAT_FONT_DISPLAY_PATH := "res://preview/fonts/unbounded-var.ttf"
 const CHAT_FONT_TEXT_PATH := "res://preview/fonts/manrope-var.ttf"
-#: Слой «пузырей» под логом (см. preview/chat_bubble_layer.gd).
-const CHAT_BUBBLE_LAYER := preload("res://preview/chat_bubble_layer.gd")
 # Разметка вызова инструмента, пришедшая от модели ОБЫЧНЫМ текстом. Набор
 # разделителей — как в ядре (core/speech.py::_TOOL_TAG_RE): кроме ASCII «|» и «_»
 # модель выдаёт полноширинные «｜» (U+FF5C) и «▁» (U+2581), а в форме
@@ -2571,33 +2558,7 @@ func _build_chat_window() -> void:
 	chat_menu.add_item("Очистить окно", 3)
 	chat_menu.id_pressed.connect(_chat_menu_pick)
 	chat_win.add_child(chat_menu)
-	# --- область лога: слой «пузырей» под RichTextLabel ----------------------
-	# Плашки рисует chat_bubble_layer.gd — отдельный Control ПОЗАДИ текста;
-	# сам RichTextLabel не меняем: выделение, ссылки, прокрутка — как раньше.
-	# Область клипует содержимое, чтобы пузыри не вылезали на соседние строки.
-	var log_sb := StyleBoxEmpty.new()
-	log_sb.content_margin_left = 18.0
-	log_sb.content_margin_right = 18.0
-	log_sb.content_margin_top = 8.0
-	log_sb.content_margin_bottom = 8.0
-	chat_log.add_theme_stylebox_override("normal", log_sb)
-	chat_area = Control.new()
-	chat_area.clip_contents = true
-	chat_area.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	chat_area.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	chat_log.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	chat_bubbles = CHAT_BUBBLE_LAYER.new()
-	chat_bubbles.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	chat_area.add_child(chat_bubbles)
-	chat_area.add_child(chat_log)
-	vbox.add_child(chat_area)
-	# Текст едет при прокрутке/ресайзе — плашки едут вместе с ним (координаты
-	# абзацев у RichTextLabel — в контенте, не в экране).
-	var vsb: VScrollBar = chat_log.get_v_scroll_bar()
-	if vsb != null:
-		vsb.value_changed.connect(func(_v: float) -> void: _chat_bubbles_redraw())
-	chat_log.resized.connect(_chat_bubbles_redraw)
-	chat_area.resized.connect(_chat_bubbles_redraw)
+	vbox.add_child(chat_log)
 	# --- строка статуса: пульсирующая точка + таймер ожидания ответа ----------
 	chat_status_row = HBoxContainer.new()
 	chat_status_row.add_theme_constant_override("separation", 8)
@@ -2690,12 +2651,13 @@ func _build_chat_window() -> void:
 	chat_voice.tooltip_text = "Произносить ответы чата вслух"
 	chat_voice.add_theme_font_size_override("font_size", 13)
 	row.add_child(chat_voice)
-	var clear_btn := Button.new()
-	clear_btn.text = "Очистить"
-	clear_btn.flat = true
-	clear_btn.add_theme_font_size_override("font_size", 13)
-	clear_btn.pressed.connect(_chat_clear)
-	row.add_child(clear_btn)
+	# «Очистить» и «Добавить файл» — в том же акцентном оформлении, что и
+	# «Отправить» (просьба владельца 20.12.2026): см. _chat_style_accent_buttons.
+	chat_clear_btn = Button.new()
+	chat_clear_btn.text = "Очистить"
+	chat_clear_btn.add_theme_font_size_override("font_size", 13)
+	chat_clear_btn.pressed.connect(_chat_clear)
+	row.add_child(chat_clear_btn)
 	# «Добавить файл»: раньше файлы можно было только перетащить в окно, и о такой
 	# возможности никто не догадывался. Кнопка открывает системный диалог Windows.
 	chat_file_btn = Button.new()
@@ -2962,8 +2924,6 @@ func _apply_chat_font() -> void:
 		chat_log.add_theme_font_override("bold_font", chat_font_display)
 	if chat_status_label != null:
 		chat_status_label.add_theme_font_size_override("font_size", maxi(11, size - 2))
-	# Ширины строк изменились — пузыри пересчитываем.
-	_chat_bubbles_redraw()
 
 # --- тема окна диалога (светлая/тёмная) --------------------------------------
 
@@ -3008,10 +2968,10 @@ func _build_light_theme() -> Theme:
 	t.set_color("default_color", "RichTextLabel", text)
 	return t
 
-func _chat_style_send_button() -> void:
-	# «Отправить» — акцентная кнопка, как в мессенджерах: заливка цветом accent
-	# (в светлой теме он темнее — текст остаётся белым), скругление 9, отступы.
-	if chat_send_btn == null:
+func _chat_style_accent_button(btn: Button) -> void:
+	# Акцентная кнопка в стиле «Отправить»: заливка цветом accent (в светлой
+	# теме он темнее — текст остаётся белым), скругление 9, отступы.
+	if btn == null:
 		return
 	var accent := Color.from_string(_chat_hex("accent"), Color(0.48, 0.57, 0.9))
 	var sb := StyleBoxFlat.new()
@@ -3021,19 +2981,25 @@ func _chat_style_send_button() -> void:
 	sb.content_margin_right = 14.0
 	sb.content_margin_top = 6.0
 	sb.content_margin_bottom = 6.0
-	chat_send_btn.add_theme_stylebox_override("normal", sb)
+	btn.add_theme_stylebox_override("normal", sb)
 	var hover := sb.duplicate() as StyleBoxFlat
 	hover.bg_color = accent.lightened(0.12)
-	chat_send_btn.add_theme_stylebox_override("hover", hover)
+	btn.add_theme_stylebox_override("hover", hover)
 	var pr := sb.duplicate() as StyleBoxFlat
 	pr.bg_color = accent.darkened(0.12)
-	chat_send_btn.add_theme_stylebox_override("pressed", pr)
+	btn.add_theme_stylebox_override("pressed", pr)
 	var dis := sb.duplicate() as StyleBoxFlat
 	dis.bg_color = Color(accent, 0.35)
-	chat_send_btn.add_theme_stylebox_override("disabled", dis)
+	btn.add_theme_stylebox_override("disabled", dis)
 	for st in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
-		chat_send_btn.add_theme_color_override(st, Color(1, 1, 1))
-	chat_send_btn.add_theme_color_override("font_disabled_color", Color(1, 1, 1, 0.6))
+		btn.add_theme_color_override(st, Color(1, 1, 1))
+	btn.add_theme_color_override("font_disabled_color", Color(1, 1, 1, 0.6))
+
+func _chat_style_accent_buttons() -> void:
+	# «Отправить», «Очистить», «Добавить файл» — одно оформление (владелец 20.12.2026).
+	_chat_style_accent_button(chat_send_btn)
+	_chat_style_accent_button(chat_clear_btn)
+	_chat_style_accent_button(chat_file_btn)
 
 func _apply_chat_theme() -> void:
 	var t := _chat_theme()
@@ -3060,9 +3026,7 @@ func _apply_chat_theme() -> void:
 		chat_theme_btn.tooltip_text = "Сменить тему окна — сейчас %s" % (
 			"тёмная" if chat_theme == "dark" else "светлая"
 		)
-	if chat_bubbles != null:
-		_chat_bubbles_refresh()
-	_chat_style_send_button()
+	_chat_style_accent_buttons()
 	if chat_status_label != null:
 		chat_status_label.add_theme_color_override(
 			"font_color", Color.from_string(_chat_hex("muted"), Color(1, 1, 1))
@@ -3091,7 +3055,7 @@ func _chat_send() -> void:
 	var files := chat_files.duplicate()
 	if text.is_empty() and files.is_empty():
 		return
-	_chat_append("[right][b][color=#%s]Ты:[/color][/b] " % _chat_hex("accent") + _chat_esc(text) + "[/right]", "user")
+	_chat_append("[b][color=#%s]Ты:[/color][/b] " % _chat_hex("accent") + _chat_esc(text))
 	if files.size() > 0:
 		var names: Array[String] = []
 		for p in files:
@@ -3480,50 +3444,11 @@ func _chat_refresh_attach() -> void:
 	if chat_attach_clear != null:
 		chat_attach_clear.visible = true
 
-func _chat_kind_of(line: String) -> String:
-	# Роль сообщения по ярлыку в начале строки. Жирный цветной «Ты:» — пользователь,
-	# «Кара:» — ассистент; всё остальное (заметки, напоминания, эхо агента) — note.
-	if line.contains("]Ты:[/color][/b]"):
-		return "user"
-	if line.contains("]Кара:[/color][/b]"):
-		return "assistant"
-	return "note"
-
-func _chat_shift_marks(extra: int) -> void:
-	# После remove_paragraph(0, extra) номера абзацев сдвигаются на extra;
-	# сообщения, у которых начало ушло в удалённое, выбрасываем.
-	var kept: Array = []
-	for m in chat_bubble_marks:
-		var e := int(m["end"]) - extra
-		if e <= 0:
-			continue
-		kept.append({"start": maxi(int(m["start"]) - extra, 0), "end": e, "kind": m["kind"]})
-	chat_bubble_marks = kept
-
 func _chat_clear() -> void:
-	# «Очистить»/контекстное меню: лог, сырой хвост и границы пузырей — разом.
+	# «Очистить»/контекстное меню: лог и сырой хвост — разом.
 	if chat_log != null:
 		chat_log.clear()
 	chat_log_raw = ""
-	chat_bubble_marks.clear()
-	_chat_bubbles_redraw()
-
-func _chat_bubbles_refresh() -> void:
-	if chat_bubbles == null:
-		return
-	chat_bubbles.log = chat_log
-	chat_bubbles.marks = chat_bubble_marks
-	var t := _chat_theme()
-	chat_bubbles.colors = {
-		"user": t["bubble_user"],
-		"assistant": t["bubble_assistant"],
-		"note": t["bubble_note"],
-	}
-	chat_bubbles.refresh()
-
-func _chat_bubbles_redraw() -> void:
-	if chat_bubbles != null:
-		chat_bubbles.refresh()
 
 func _chat_status_tick() -> void:
 	# Таймер ожидания: «Кара думает… 3 с» + пульсирующая точка (сама точка
@@ -3545,7 +3470,7 @@ func _chat_status_hide() -> void:
 	if chat_status_row != null and chat_status_row.visible:
 		chat_status_row.visible = false
 
-func _chat_append(line: String, kind: String = "") -> void:
+func _chat_append(line: String) -> void:
 	if chat_log == null:
 		return
 	# Сырой BBCode последних строк: RichTextLabel.text его не хранит, а по нему
@@ -3553,23 +3478,13 @@ func _chat_append(line: String, kind: String = "") -> void:
 	chat_log_raw += line + "\n"
 	if chat_log_raw.length() > CHAT_RAW_MAX:
 		chat_log_raw = chat_log_raw.right(CHAT_RAW_KEEP)
-	# Границы сообщения для слоя пузырей: append_text дописывает в «хвостовой»
-	# пустой абзац, поэтому сообщение начинается с before-1 и заканчивается
-	# границей after-1 (проверено на 4.7.2: 1 абзац → 0..1, 3 абзаца → 3..6).
-	var before := maxi(chat_log.get_paragraph_count(), 1)
 	chat_log.append_text(line + "\n")
-	var after := chat_log.get_paragraph_count()
-	if kind == "":
-		kind = _chat_kind_of(line)
-	chat_bubble_marks.append({"start": before - 1, "end": after - 1, "kind": kind})
 	# Старые абзацы выкидываем: иначе за долгую сессию лог растёт без предела.
 	# remove_paragraph(p, count) снимает ровно count абзацев: с прежним «extra - 1»
 	# в логе оставалась одна строка сверх лимита (лог замирал на 401).
 	var extra := chat_log.get_paragraph_count() - CHAT_MAX_LINES
 	if extra > 0:
 		chat_log.remove_paragraph(0, extra)
-		_chat_shift_marks(extra)
-	_chat_bubbles_redraw()
 
 func _chat_esc(s: String) -> String:
 	# Литеральные скобки: в BBCode Godot это [lb]/[rb]. Форма «[[» НЕ работает —
@@ -3730,13 +3645,13 @@ func _chat_show(msg: Dictionary) -> void:
 	# Типы полей проверяем: null/число/объект вместо строки просто игнорируются.
 	var title: Variant = msg.get("title", "")
 	if title is String and not (title as String).strip_edges().is_empty():
-		_chat_append("[b][color=#%s]%s[/color][/b]" % [_chat_hex("title"), _chat_esc((title as String).strip_edges())], "assistant")
+		_chat_append("[b][color=#%s]%s[/color][/b]" % [_chat_hex("title"), _chat_esc((title as String).strip_edges())])
 	var text: Variant = msg.get("text", "")
 	if text is String and not (text as String).strip_edges().is_empty():
 		# Обычный текст → BBCode: абзацы отделяются пустой строкой, списки и
 		# заголовки показываются структурой, а не звёздочками (жалоба владельца
 		# на «сплошное полотно»).
-		_chat_append(_chat_bbcode(text as String), "assistant")
+		_chat_append(_chat_bbcode(text as String))
 	var links: Variant = msg.get("links")
 	if links is Array:
 		for item: Variant in (links as Array):
@@ -3751,10 +3666,10 @@ func _chat_show(msg: Dictionary) -> void:
 			var link_title := raw_title as String if raw_title is String else ""
 			if (raw_url as String).strip_edges().is_empty() and link_title.strip_edges().is_empty():
 				continue
-			_chat_append("• " + _chat_link_markup(raw_url as String, link_title), "assistant")
+			_chat_append("• " + _chat_link_markup(raw_url as String, link_title))
 	var note: Variant = msg.get("note", "")
 	if note is String and not (note as String).strip_edges().is_empty():
-		_chat_append("[color=#%s][i]%s[/i][/color]" % [_chat_hex("muted"), _chat_esc((note as String).strip_edges())], "note")
+		_chat_append("[color=#%s][i]%s[/i][/color]" % [_chat_hex("muted"), _chat_esc((note as String).strip_edges())])
 	# Показ по команде обязан быть виден немедленно: снимаем выделение и листаем
 	# к концу даже если владелец держал текст выделенным («текст не доехал»).
 	_chat_scroll_end(true)

@@ -302,6 +302,15 @@ var chat_status_label: Label
 var chat_status_since := 0
 #: Тема окна диалога: ключ CHAT_THEMES («dark»/«light»), хранится в settings.cfg.
 var chat_theme := "dark"
+#: Размер окна диалога. По умолчанию 432×560; выбранный владельцем размер
+#: (view/chat_size) запоминается и в следующий раз окно поднимается таким же
+#: (просьба 20.12.2026: «размер окна должен подниматься такой, какой я сделал»).
+var chat_size := Vector2i(432, 560)
+#: Защита от записи размера, который выставили мы сами (сборка/подгонка под экран).
+var chat_size_guard := false
+#: Когда (мс) записать отложенный размер: при перетаскивании рамки size_changed
+#: приходит десятки раз, settings.cfg пишем один раз — через 0.4 с после последнего.
+var chat_size_save_at := 0
 #: Стильбоксы панели и поля ввода: их перекрашивает _apply_chat_theme.
 var chat_panel_sb: StyleBoxFlat
 var chat_input_sb: StyleBoxFlat
@@ -593,6 +602,7 @@ func _process(delta: float) -> void:
 		if _want_shown():
 			_ensure_on_top()
 	_chat_status_tick()
+	_chat_size_save_tick()
 	if win_alpha <= 0.001:
 		# «Спящий» режим: окно скрыто. Анимации и лицо не считаем, но мост
 		# всё равно опрашиваем редко — иначе напоминания от ядра не дойдут.
@@ -885,6 +895,14 @@ func _load_settings() -> void:
 	var th := str(cfg.get_value("view", "chat_theme", chat_theme))
 	if CHAT_THEMES.has(th):
 		chat_theme = th
+	# Размер окна диалога, выбранный владельцем. Мусор/меньше минимума — дефолт
+	# (432×560), больше 4000 — обрезаем: окно всё равно подгонится под экран.
+	var cs: Variant = cfg.get_value("view", "chat_size", chat_size)
+	if cs is Vector2i:
+		chat_size = Vector2i(
+			clampi((cs as Vector2i).x, 360, 4000),
+			clampi((cs as Vector2i).y, 420, 4000)
+		)
 	_apply_chat_font()
 	_apply_chat_theme()
 	if cfg.has_section_key("view", "window_pos"):
@@ -903,6 +921,7 @@ func _save_settings() -> void:
 	cfg.set_value("view", "model", model_index)
 	cfg.set_value("view", "chat_font_size", chat_font_size)
 	cfg.set_value("view", "chat_theme", chat_theme)
+	cfg.set_value("view", "chat_size", chat_size)
 	# В headless-прогоне (оконные проверки запускают сцену без экрана) позиции у
 	# окна нет: писать туда (0,0) нельзя — это затирает настоящее место Кары.
 	if DisplayServer.get_screen_count() > 0:
@@ -2504,8 +2523,12 @@ func _build_chat_window() -> void:
 	get_tree().root.gui_embed_subwindows = false
 	chat_win = Window.new()
 	chat_win.title = "Кара — диалог"
-	chat_win.size = Vector2i(432, 560)
+	chat_size_guard = true
+	chat_win.size = chat_size
+	chat_size_guard = false
 	chat_win.min_size = Vector2i(360, 420)
+	# Владелец потянул за рамку — запомнить размер (при следующем открытии тот же).
+	chat_win.size_changed.connect(_chat_size_changed)
 	# Диалог должен быть поверх остальных окон всё время своей жизни. Кроме
 	# паузы «поверх всех»: она держится, пока открыто меню трея, — иначе чат
 	# перекроет это меню (см. topmost_paused и _set_topmost_enabled).
@@ -2748,7 +2771,10 @@ func _place_chat_window() -> void:
 			mini(chat_win.size.y, bounds.size.y - 2 * margin)
 		)
 		if fit != chat_win.size:
+			# Подгонка под маленький экран — не выбор владельца: не сохраняем.
+			chat_size_guard = true
 			chat_win.size = fit
+			chat_size_guard = false
 		var pos := chat_win.position
 		if not chat_placed:
 			chat_placed = true
@@ -2766,6 +2792,30 @@ func _place_chat_window() -> void:
 func _chat_hide() -> void:
 	if chat_win != null:
 		chat_win.hide()
+	# Окно закрыли раньше, чем истекла задержка, — размер всё равно не теряем.
+	if chat_size_save_at > 0:
+		chat_size_save_at = 0
+		_save_settings()
+
+func _chat_size_changed() -> void:
+	# Владелец изменил размер окна диалога — запоминаем (отложенно, см. _process).
+	# Свои изменения (сборка окна, подгонка под экран) закрыты chat_size_guard.
+	if chat_win == null or chat_size_guard or not chat_win.visible:
+		return
+	var sz := chat_win.size
+	if sz.x < 1 or sz.y < 1:
+		return
+	var next := Vector2i(maxi(sz.x, 360), maxi(sz.y, 420))
+	if next == chat_size:
+		return
+	chat_size = next
+	chat_size_save_at = Time.get_ticks_msec() + 400
+
+func _chat_size_save_tick() -> void:
+	# Записать размер после того, как владелец закончил тянуть рамку.
+	if chat_size_save_at > 0 and Time.get_ticks_msec() >= chat_size_save_at:
+		chat_size_save_at = 0
+		_save_settings()
 
 func _chat_window_input(event: InputEvent) -> void:
 	if event is InputEventKey and (event as InputEventKey).pressed and not (event as InputEventKey).echo:

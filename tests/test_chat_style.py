@@ -84,6 +84,30 @@ class ChatStyleContractTests(KaraTestCase, unittest.TestCase):
         self.assertIn('chat_log.add_theme_font_override("bold_font", chat_font_display)', self.src)
         self.assertIn('chat_input.add_theme_font_override("font", chat_font_text)', self.src)
 
+    # --- размер окна помнится (просьба владельца 20.12.2026) ---------------
+    def test_window_size_persisted(self):
+        # Дефолт 432×560; выбранный размер — view/chat_size в settings.cfg.
+        self.assertIn("var chat_size := Vector2i(432, 560)", self.src)
+        self.assertIn('cfg.get_value("view", "chat_size", chat_size)', self.src)
+        self.assertIn('cfg.set_value("view", "chat_size", chat_size)', self.src)
+        self.assertIn("chat_win.size = chat_size", self.src)
+        self.assertIn("chat_win.size_changed.connect(_chat_size_changed)", self.src)
+        self.assertIn("func _chat_size_changed() -> void:", self.src)
+        self.assertIn("func _chat_size_save_tick() -> void:", self.src)
+        self.assertIn("chat_size_guard", self.src)
+        self.assertIn("chat_size = next", self.src)
+        # Сохранение — отложенное (рамку тянут десятки раз), но при закрытии — сразу.
+        self.assertIn("chat_size_save_at = Time.get_ticks_msec() + 400", self.src)
+        self.assertIn("_chat_size_save_tick()", self.src)
+        hide = self.src[self.src.index("func _chat_hide() -> void:"):][:420]
+        self.assertIn("chat_size_save_at = 0", hide)
+        self.assertIn("_save_settings()", hide)
+        # Подгонка под маленький экран не должна затирать выбор владельца.
+        block = self.src[self.src.index("func _place_chat_window()"):]
+        block = block[:block.index("func _chat_hide()")]
+        self.assertIn("chat_size_guard = true", block)
+        self.assertIn("chat_size_guard = false", block)
+
     # --- акцентные кнопки: «Отправить», «Очистить», «Добавить файл» -------
     def test_three_accent_buttons(self):
         self.assertIn("func _chat_style_accent_button(btn: Button)", self.src)

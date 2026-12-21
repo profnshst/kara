@@ -56,7 +56,7 @@ class ContractTests(KaraTestCase, unittest.TestCase):
         self.assertEqual(bg.MAX_TASKS, 3)
         self.assertEqual(bg.MAX_PER_10MIN, 10)
         self.assertEqual(bg.MAX_LIFETIME, 20 * 3600)
-        self.assertEqual(bg.TASK_TIMEOUT, 600.0)
+        self.assertEqual(bg.TASK_TIMEOUT, 1800.0)
 
     def test_plugin_dir_name_is_frozen(self):
         self.assertEqual(plugins.PLUGIN_DIR_NAME, "plugins")

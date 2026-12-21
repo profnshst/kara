@@ -17,7 +17,8 @@ from .registry import MODE_SANDBOX, REGISTRY, ToolSpec, register
 _log = log.get("kara.tools.harness")
 
 #: Потолок времени прогона, который разрешаем запросить из инструмента.
-MAX_TIMEOUT = 3600.0
+#: ×3 (было 3600) — владелец 21.12.2026. Дальше всё равно режет TURN_TIMEOUT.
+MAX_TIMEOUT = 10800.0
 
 
 def harness_task(args: dict, ctx) -> str:
@@ -112,7 +113,7 @@ def register_harness() -> None:
                     },
                     "timeout": {
                         "type": "number",
-                        "description": "Потолок времени в секундах (по умолчанию 900, максимум 3600)",
+                        "description": "Потолок времени в секундах (по умолчанию 2700, максимум 10800)",
                     },
                     "session": {
                         "type": "string",

@@ -155,6 +155,7 @@ def patch_text() -> str:
         "    provider: zvenoai\n"
         "    model: %s\n" % (BASE_URL, MODEL, MODEL)
         + mcp_patch_text()
+        + cua_patch_text()
     )
 
 
@@ -190,6 +191,60 @@ def mcp_patch_text() -> str:
         "        toolCallTimeoutMs: 120000\n"
         "        failOnStartupError: false\n"
         % (MCP_SERVER_NAME, python, folder)
+    )
+
+
+def cua_cli() -> str:
+    """CLI DeepSeek Harness 0.3+ (приложения DSH): в нём есть профиль cua-mcp.
+
+    Старый dsh 0.2 (он у Кары в PATH) профиля cua-mcp не знает — Computer Use
+    запускаем CLI приложения DSH, если оно установлено.
+    """
+    env = os.environ.get("KARA_DSH_CUA_CLI", "")
+    if env and os.path.isfile(env):
+        return env
+    candidates = []
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        candidates.append(os.path.join(local, "Programs", "DeepSeek Harness", "resources",
+                                       "runtime", "cli", "bin", "dsh.cmd"))
+    for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
+        if base:
+            candidates.append(os.path.join(base, "DeepSeek Harness", "resources",
+                                           "runtime", "cli", "bin", "dsh.cmd"))
+    for item in candidates:
+        if item and os.path.isfile(item):
+            return item
+    return ""
+
+
+def cua_patch_text() -> str:
+    """MCP-строка патча: Computer Use (cua) — MCP-сервер dsh_cua.
+
+    Владелец 21.12.2026: «по итогу делай» — V4.1-Flash-1214 обучен Computer Use,
+    и у DSH он есть (профиль cua-mcp: cua_get_api_reference, cua_run_code,
+    cua_reset). Подключаем его к Harness Кары как MCP-клиент: тогда Кара может
+    отдать Харнессу «сделай в окне» — тот сам посмотрит на экран и нажмёт.
+    Только когда CLI 0.3+ найден; иначе строку не добавляем (старый dsh не знает
+    профиля cua-mcp и ругался бы на неизвестный бандл).
+    """
+    cli = cua_cli()
+    if not cli:
+        return ""
+    return (
+        "- insert:\n"
+        "    - id: mcp-dsh-cua\n"
+        "      name: '@deepseek-ai/dsh-mcp-client'\n"
+        "      config:\n"
+        "        serverName: dsh_cua\n"
+        "        transport: stdio\n"
+        "        command: cmd\n"
+        "        args: ['/c', '%s', '--profile', 'cua-mcp']\n"
+        "        env:\n"
+        "          DSH_CUA_CONSENT: allow\n"
+        "        toolCallTimeoutMs: 600000\n"
+        "        startupTimeoutMs: 60000\n"
+        "        failOnStartupError: false\n" % cli
     )
 
 

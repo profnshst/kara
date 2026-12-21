@@ -165,5 +165,16 @@
 * **Тесты:** новый `tests/test_tool_choice.py` (17: таблица, регулярка обещаний, цикл ask с фейковой
   моделью — переспрос, разрешённое обещание после вызова, вырезание упёртой, фоновый harness_task,
   «Харнесс не подключён» не ловится, выключенный Harness; лимиты ×3). `tests/test_tools_stage2.py` —
-  фон 1800. Полный набор: 3999 OK (skipped 12).
+  фон 1800. Полный набор: 4003 OK (skipped 12).
+* **Computer Use (cua) у Harness — по итогу разговора («по итогу делай»):** `core/harness.py` —
+  `cua_cli()` (ищет CLI приложения DSH 0.3+: `%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`,
+  env `KARA_DSH_CUA_CLI`) и `cua_patch_text()` — в патч добавлена MCP-строка `mcp-dsh-cua`
+  (`@deepseek-ai/dsh-mcp-client`, serverName `dsh_cua`, `cmd /c <cli> --profile cua-mcp`,
+  `DSH_CUA_CONSENT: allow`, toolCallTimeoutMs 600000, startupTimeoutMs 60000, failOnStartupError false).
+  Старый dsh 0.2.0-rc.2 (PATH) профиля cua-mcp не знает — сервер CUA запускается CLI приложения; без
+  найденного CLI строка не добавляется. В таблицу инструкции — строка «долгий сценарий в незнакомой
+  программе → harness_task: у Харнесса есть Computer Use (cua_run_code)».
+  **Живая проверка 21.12.2026:** `harness.run(«Посмотри на экран… ничего не нажимай»)` → 82 с, 4 шага,
+  инструменты `mcp__dsh_cua__cua_get_api_reference`, 2× `mcp__dsh_cua__cua_run_code`, `pwsh` — верно
+  назвал открытые окна (DeepSeek Harness, Kara, Edge) и активное (DeepSeek Harness). Успех.
 

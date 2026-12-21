@@ -290,5 +290,48 @@ class HarnessLimitTests(KaraTestCase, unittest.TestCase):
         self.assertLessEqual(limits.STEPS_PER_TURN, 40, "шаги не трогали — они не про Harness")
 
 
+class CuaHarnessPatchTests(KaraTestCase, unittest.TestCase):
+    """Computer Use (cua) у Харнесса: MCP-сервер dsh_cua в патче, если CLI 0.3+ есть."""
+
+    def _patch_with_cli(self, cli):
+        from core import harness
+
+        original = harness.cua_cli
+        harness.cua_cli = lambda: cli
+        try:
+            return harness.patch_text()
+        finally:
+            harness.cua_cli = original
+
+    def test_cua_row_is_added_when_cli_available(self):
+        text = self._patch_with_cli(r"C:\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd")
+        self.assertIn("mcp-dsh-cua", text)
+        self.assertIn("serverName: dsh_cua", text)
+        self.assertIn("'--profile', 'cua-mcp'", text)
+        self.assertIn("DSH_CUA_CONSENT: allow", text)
+        self.assertIn("toolCallTimeoutMs: 600000", text)
+        self.assertIn("failOnStartupError: false", text)
+
+    def test_no_cua_row_without_cli(self):
+        text = self._patch_with_cli("")
+        self.assertNotIn("cua-mcp", text, "cua-mcp добавлен, хотя CLI 0.3+ нет")
+        self.assertNotIn("mcp-dsh-cua", text)
+
+    def test_cua_cli_points_to_dsh_app_cli(self):
+        from core import harness
+
+        path = harness.cua_cli()
+        if path:  # на машине без приложения DSH — пусто; это нормально
+            self.assertTrue(path.lower().endswith("dsh.cmd"))
+            self.assertIn("deepseek harness", path.lower())
+
+    def test_prompt_knows_harness_can_do_computer_use(self):
+        from core import llm
+
+        text = llm.SYSTEM_PROMPT
+        self.assertIn("Computer Use", text)
+        self.assertIn("cua_run_code", text)
+
+
 if __name__ == "__main__":
     unittest.main()

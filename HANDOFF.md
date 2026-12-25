@@ -176,7 +176,7 @@
   `preview/preview.gd`: `led_snowflake` (по умолчанию **false** — у всех прежнее кольцо с «К»),
   `led_snow` (Sprite3D-billboard, pixel_size 0.000125, ~6.4 см), `led_torus` — вернуть кольцо;
   `_apply_led_look()` переключает вид (торус off, белая подложка off, буква меньше), `_animate_led`
-  красит снежинку тем же цветом состояния и пульсом; на снежинке буква светлее (`c.lerp(white, 0.72)`) —
+  красит снежинку тем же цветом состояния и пульсом; на снежинке буква светлее (`c.lerp(white, 0.82)`) —
   диск тёмный (#112a42). `_apply_settings_msg` принимает `avatar_led`.
 * **Только для нашей Кары:** `core/config.py` — `avatar_led` в DEFAULTS = **"ring"** (дефолт у всех),
   валидация ring|snowflake, FIELD_NAMES; в settings.json владельца — `"avatar_led": "snowflake"`

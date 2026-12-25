@@ -28,7 +28,7 @@ const BADGE_LETTER_OUTLINE := Color(0.05, 0.08, 0.14, 1.0)
 const LED_SNOW_SRC := "res://preview/assets/led_snowflake.svg"
 const LED_SNOW_PIXEL_SIZE := 0.000125
 const LED_LABEL_PIXEL_SIZE := 0.00016
-const LED_LABEL_PIXEL_SIZE_SNOW := 0.000072
+const LED_LABEL_PIXEL_SIZE_SNOW := 0.00008
 const BRIDGE_HOST_DEFAULT := "127.0.0.1"
 const BRIDGE_PORT_DEFAULT := "9876"
 # Дефолты настроек — только чтение: в экспортированной сборке res:// недоступен для записи.
@@ -2563,7 +2563,7 @@ func _animate_led() -> void:
 	# бейдж читается как одно целое и повторяет цвет состояния. На снежинке фон
 	# тёмный — там буква светлее (как в макете #a8e4ff), иначе «К» сливается.
 	if led_label != null:
-		led_label.modulate = c.lerp(Color.WHITE, 0.72) if led_snowflake else c
+		led_label.modulate = c.lerp(Color.WHITE, 0.82) if led_snowflake else c
 	# Снежинка (личный вид индикатора) — тот же цвет состояния и тот же пульс.
 	if led_snow != null:
 		led_snow.modulate = c

@@ -35,8 +35,10 @@ class SnowflakeAssetTests(KaraTestCase, unittest.TestCase):
         text = SVG.read_text(encoding="utf-8")
         self.assertIn("<svg", text)
         self.assertIn("#ffffff", text, "штрихи должны быть белыми — их красит modulate")
-        self.assertIn("#112a42", text, "тёмные ушки из макета")
+        self.assertNotIn("#112a42", text, "тёмных заливок нет: ушки и кружок — цветом индикации")
         self.assertIn('<circle r="60" fill="#ffffff"/>', text, "кружок белый — его красит цвет индикации")
+        self.assertIn('M6,-58 L34,-96 L43,-47 Z" fill="#ffffff"', text, "ушки тоже красит цвет индикации")
+        self.assertIn('M-6,-58 L-34,-96 L-43,-47 Z" fill="#ffffff"', text, "ушки тоже красит цвет индикации")
         self.assertNotIn("<rect width=\"512\"", text, "фон-прямоугольник макета не нужен")
         self.assertNotIn("<text", text, "букву «К» рисует Label3D, а не текстура")
 

@@ -18,7 +18,7 @@
 
 | Что | Процесс | Примечание |
 |---|---|---|
-| 1.12.136 | снежинка — личный LED-индикатор (только для нашей Кары: `avatar_led=snowflake` в settings.json; дефолт `ring` у всех): `led_snowflake`, Sprite3D-billboard из `preview/assets/led_snowflake.svg`, цвет состояния/пульс как у кольца, кружок залит цветом индикации, «К» белая; макет владельца `снежинка_Кара.svg` — HANDOFF §181 |
+| 1.12.137 | снежинка — личный LED-индикатор (только для нашей Кары: `avatar_led=snowflake` в settings.json; дефолт `ring` у всех): `led_snowflake`, Sprite3D-billboard из `preview/assets/led_snowflake.svg`, цвет состояния/пульс как у кольца, кружок и ушки залиты цветом индикации, «К» белая; макет владельца `снежинка_Кара.svg` — HANDOFF §181 |
 | 1.12.133 | разговорные ответы развёрнутее: `CONVERSATION_DETAIL_LAYER` в промпте ПОСЛЕ души (4–7 предложений на живой вопрос; коротко — для подтверждений/команд); душу не трогали — HANDOFF §180 |
 | 1.12.132 | таблица выбора инструментов в SYSTEM_PROMPT (ui_text/ui_click/look_screen+cursor/live_document+read_document/harness_task); «отдам Харнессу» только с вызовом — ловит ядро (переспрос → вырезка); лимиты Harness ×3; Computer Use (cua) у Harness — MCP dsh_cua (живой прогон 82 с — ок) — HANDOFF §179 |
 | 1.12.130 | окно чата помнит выбранный размер (`view/chat_size`, у владельца 580×560; отложенная запись, guard от подгонки под экран); релиз на GitHub: шрифты Manrope/Unbounded, пульс-точка + таймер, 3 акцентные кнопки — HANDOFF §178 |

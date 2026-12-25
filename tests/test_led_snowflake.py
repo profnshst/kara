@@ -35,7 +35,8 @@ class SnowflakeAssetTests(KaraTestCase, unittest.TestCase):
         text = SVG.read_text(encoding="utf-8")
         self.assertIn("<svg", text)
         self.assertIn("#ffffff", text, "штрихи должны быть белыми — их красит modulate")
-        self.assertIn("#112a42", text, "тёмный диск/ушки (чуть светлее макетного #0a1420 для контраста)")
+        self.assertIn("#112a42", text, "тёмные ушки из макета")
+        self.assertIn('<circle r="60" fill="#ffffff"/>', text, "кружок белый — его красит цвет индикации")
         self.assertNotIn("<rect width=\"512\"", text, "фон-прямоугольник макета не нужен")
         self.assertNotIn("<text", text, "букву «К» рисует Label3D, а не текстура")
 
@@ -67,6 +68,8 @@ class SnowflakePreviewTests(KaraTestCase, unittest.TestCase):
         self.assertIn("led_snow.billboard = BaseMaterial3D.BILLBOARD_ENABLED", self.src)
         self.assertIn("led_snow.pixel_size = LED_SNOW_PIXEL_SIZE", self.src)
         self.assertIn("led_snow.modulate = c", self.src, "снежинка должна брать цвет состояния")
+        self.assertIn("led_label.modulate = Color(1.0, 1.0, 1.0, c.a)", self.src,
+                      "на цветной заливке кружка буква белая")
         self.assertIn("led_ring.add_child(led_snow)", self.src)
 
     def test_toggle_switches_between_ring_and_snowflake(self):

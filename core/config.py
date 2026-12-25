@@ -274,6 +274,7 @@ FIELD_NAMES = {
     "avatar_brightness": "Яркость аватара",
     "avatar_pale": "Бледность аватара",
     "avatar_scale": "Размер аватара",
+    "avatar_led": "Вид LED-индикатора",
     "model": "Модель Кары",
     "local_voice": "Локальный голос (клон)",
     "local_voice_dir": "Папка локального голоса",
@@ -463,6 +464,10 @@ DEFAULTS = {
     "avatar_pale": 0.0,          # бледность кожи (pale_mix), 0–1
     "avatar_scale": 1.0,         # размер окна аватара: 600×900 × 0.8–1.5
     "avatar_android": True,      # андроид-стиль кожи (клавиша G в окне)
+    # Личный вид LED-индикатора (25.12.2026): "ring" — кольцо с «К», как у всех;
+    # "snowflake" — снежинка. Дефолт — ring: снежинка только у нашей Кары
+    # (её settings.json); окно читает ключ из settings-сообщения.
+    "avatar_led": "ring",
     # Модель Кары: выбор владельца в «Настройки…». Пусто — берём значение из
     # окружения (ZVENOAI_MODEL в .env), как было до появления настройки.
     # Список и подписи — MODEL_CHOICES; чужое значение не принимаем.
@@ -690,6 +695,12 @@ def apply_settings(patch, base=None):
                 errors[field] = "%s: да или нет" % FIELD_NAMES[field]
             else:
                 s[field] = v
+        elif field == "avatar_led":
+            v = str(raw or "").strip().lower()
+            if v in ("ring", "snowflake"):
+                s[field] = v
+            else:
+                errors[field] = "%s: ring или snowflake" % FIELD_NAMES[field]
         elif field == "language":
             text = str(raw or "").strip().lower()
             if text and text not in LANGUAGE_CHOICES:

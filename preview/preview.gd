@@ -22,6 +22,13 @@ const ANDROID_ALPHA_SHADER := preload("res://preview/android_skin_alpha.gdshader
 #: состояния (просьба владельца: «букву сделай того же цвета, что и кольцо»).
 const BADGE_LETTER := "К"
 const BADGE_LETTER_OUTLINE := Color(0.05, 0.08, 0.14, 1.0)
+#: Личный вид LED-индикатора «только для нашей Кары» (25.12.2026): снежинка из
+#: preview/assets/led_snowflake.svg вместо кольца. 512 px текстуры → ~8 см
+#: (pixel_size); буква «К» в центре меньше — под тёмный диск снежинки.
+const LED_SNOW_SRC := "res://preview/assets/led_snowflake.svg"
+const LED_SNOW_PIXEL_SIZE := 0.000125
+const LED_LABEL_PIXEL_SIZE := 0.00016
+const LED_LABEL_PIXEL_SIZE_SNOW := 0.000072
 const BRIDGE_HOST_DEFAULT := "127.0.0.1"
 const BRIDGE_PORT_DEFAULT := "9876"
 # Дефолты настроек — только чтение: в экспортированной сборке res:// недоступен для записи.
@@ -167,6 +174,13 @@ var led_label: Label3D
 #: Белая подложка внутри кольца бейджа (владелец 18.12.2026: «внутри кольца
 #: розовую рубашку закрасить белым цветом»).
 var led_disc: MeshInstance3D
+#: Снежинка вместо кольца — личный вид LED-индикатора «только для нашей Кары»
+#: (25.12.2026). По умолчанию выключен: у всех остальных кольцо и «К».
+#: Включается в settings.json ключом «avatar_led»: "snowflake" (дефолт "ring").
+var led_snowflake := false
+#: Спрайт снежинки (billboard) и торус кольца — чтобы вернуть прежний вид.
+var led_snow: Sprite3D
+var led_torus: TorusMesh
 var face_mesh: MeshInstance3D
 #: Блики в глазах (catchlight): два маленьких билборд-квадрика у костей глаз.
 var catchlights: Array[MeshInstance3D] = []
@@ -648,6 +662,8 @@ func _load_model(index: int) -> void:
 	led_mat = null
 	led_label = null
 	led_disc = null
+	led_snow = null
+	led_torus = null
 	for q: MeshInstance3D in catchlights:
 		if is_instance_valid(q):
 			q.queue_free()
@@ -710,6 +726,8 @@ func _model_error(text: String) -> void:
 	led_ring = null
 	led_mat = null
 	led_label = null
+	led_snow = null
+	led_torus = null
 	win_visible = true
 	win_alpha = 1.0
 	_apply_window_alpha()
@@ -2059,6 +2077,7 @@ func _attach_led(root_node: Node3D) -> void:
 	torus.outer_radius = 0.026
 	torus.rings = 64
 	torus.ring_segments = 16
+	led_torus = torus
 	led_ring.mesh = torus
 	led_mat = StandardMaterial3D.new()
 	led_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -2104,6 +2123,19 @@ func _attach_led(root_node: Node3D) -> void:
 	led_label.double_sided = true
 	led_label.position = Vector3(0.0, -0.003, 0.0)
 	led_ring.add_child(led_label)
+	# --- снежинка (личный вид LED-индикатора для нашей Кары) -----------------
+	# Белая SVG-текстура (preview/assets/led_snowflake.svg): лучи, кошачьи ушки,
+	# тёмный диск. Цвет состояния и пульс даёт modulate в _animate_led — как у
+	# кольца. Billboard — снежинка всегда смотрит на камеру.
+	led_snow = Sprite3D.new()
+	led_snow.texture = load(LED_SNOW_SRC)
+	led_snow.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	led_snow.pixel_size = LED_SNOW_PIXEL_SIZE
+	led_snow.modulate = Color.WHITE
+	led_snow.position = Vector3(0.0, -0.002, 0.0)
+	led_snow.visible = false
+	led_snow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	led_ring.add_child(led_snow)
 	if on_chest:
 		var bone_global: Transform3D = sk.global_transform * sk.get_bone_global_pose(bone_idx)
 		var target: Transform3D = Transform3D(Basis(Vector3(1, 0, 0), -PI / 2), bone_global.origin + Vector3(0.07, 0.06, 0.1))
@@ -2111,7 +2143,31 @@ func _attach_led(root_node: Node3D) -> void:
 	else:
 		led_ring.rotation_degrees = Vector3(-90, 0, 0)
 		led_ring.position = Vector3(0.0946, -0.0101, 0.079)
+	_apply_led_look()
 	_apply_state(bridge_state)
+
+func _apply_led_look() -> void:
+	# Личный вид LED-индикатора (снежинка): включён ли. По умолчанию — кольцо.
+	if led_ring == null:
+		return
+	if led_snowflake:
+		if led_torus != null:
+			led_ring.mesh = null          # торус-кольцо прячем; led_ring — точка крепления
+		if led_disc != null:
+			led_disc.visible = false      # у снежинки свой тёмный диск, белая подложка не нужна
+		if led_label != null:
+			led_label.pixel_size = LED_LABEL_PIXEL_SIZE_SNOW
+		if led_snow != null:
+			led_snow.visible = true
+	else:
+		if led_torus != null:
+			led_ring.mesh = led_torus
+		if led_disc != null:
+			led_disc.visible = true
+		if led_label != null:
+			led_label.pixel_size = LED_LABEL_PIXEL_SIZE
+		if led_snow != null:
+			led_snow.visible = false
 
 func _bridge_url() -> String:
 	return "ws://%s:%s" % [bridge_host, bridge_port]
@@ -2424,6 +2480,12 @@ func _apply_settings_msg(msg: Dictionary) -> void:
 			android_mode = bool(d["avatar_android"])
 			_refresh_look()
 			view_changed = true
+		# Личный вид LED-индикатора (25.12.2026): «snowflake» — снежинка,
+		# «ring» (дефолт) — прежнее кольцо с «К». Ключ avatar_led в settings.json.
+		if d.has("avatar_led"):
+			led_snowflake = str(d["avatar_led"]).strip_edges().to_lower() == "snowflake"
+			_apply_led_look()
+			view_changed = true
 		if view_changed:
 			_save_settings()
 	print("[bridge] settings: chat=%s see=%s clip=%s" % [chat_key, see_hotkey, clip_hotkey])
@@ -2498,9 +2560,13 @@ func _animate_led() -> void:
 	led_mat.albedo_color = c
 	led_mat.emission = c
 	# Буква бейджа — ТОГО ЖЕ цвета, что кольцо (просьба владельца 29.11.2026):
-	# бейдж читается как одно целое и повторяет цвет состояния.
+	# бейдж читается как одно целое и повторяет цвет состояния. На снежинке фон
+	# тёмный — там буква светлее (как в макете #a8e4ff), иначе «К» сливается.
 	if led_label != null:
-		led_label.modulate = c
+		led_label.modulate = c.lerp(Color.WHITE, 0.72) if led_snowflake else c
+	# Снежинка (личный вид индикатора) — тот же цвет состояния и тот же пульс.
+	if led_snow != null:
+		led_snow.modulate = c
 
 func _update_hint() -> void:
 	if not model_error.is_empty():

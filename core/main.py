@@ -901,6 +901,7 @@ class Kara:
             # с GigaAM»). Модели (~200 МБ) — по требованию, не в поставке.
             from .tools import audio_transcribe as audio_tools
 
+            audio_tools.set_core(self)
             audio_tools.register_audio_transcribe()
             # Скрипты (Code Mode): один сценарий вместо десятка вызовов модели.
             # Мост уже создан — передаём ему адрес и токен для дочернего процесса.

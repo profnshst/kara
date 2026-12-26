@@ -182,6 +182,8 @@ class GigaamIntegrationTests(KaraTestCase, unittest.TestCase):
             self.assertIn(needle, self.src, needle)
 
     def test_main_registers_tool_and_builds_stt(self):
+        self.assertIn("audio_tools.set_core(self)", self.main,
+                      "инструменту нужно ядро — иначе имена спикеров не узнать")
         self.assertIn("audio_tools.register_audio_transcribe()", self.main)
         self.assertIn("def _build_stt(self)", self.main)
         self.assertIn("gigaam_mod.GigaamStt()", self.main)
@@ -234,6 +236,107 @@ class GigaamIntegrationTests(KaraTestCase, unittest.TestCase):
         st = gigaam.status()
         self.assertIn("models_dir", st)
         self.assertIsInstance(st["ready"], bool)
+
+
+
+class _FakeMatch:
+    def __init__(self, verdict, name="", score=0.0):
+        self.verdict = verdict
+        self.name = name
+        self.score = score
+
+
+class GigaamNamingTests(KaraTestCase, unittest.TestCase):
+    """Диаризация → имена из голосовых профилей (вариант А, 26.12.2026)."""
+
+    def setUp(self):
+        super().setUp()
+        from core.tools import audio_transcribe as at
+        from core import gigaam
+
+        self.at = at
+        self.g = gigaam
+        self._orig_core = at._CORE
+        self.addCleanup(lambda: at.set_core(self._orig_core))
+
+    def test_cluster_samples_joins_each_speaker(self):
+        import numpy as np
+
+        s = np.arange(16000 * 3, dtype="float32")
+        turns = [
+            {"start": 0.0, "end": 1.0, "speaker": 0},
+            {"start": 1.5, "end": 2.5, "speaker": 1},
+            {"start": 2.6, "end": 3.0, "speaker": 0},
+        ]
+        out = self.g.cluster_samples(s, turns)
+        self.assertEqual(sorted(out), [0, 1])
+        self.assertEqual(len(out[0]), 16000 + 6400)
+        self.assertEqual(len(out[1]), 16000)
+
+    def test_format_diarized_with_labels(self):
+        turns = [
+            {"start": 0.0, "end": 2.0, "speaker": 0, "text": "Привет"},
+            {"start": 3.0, "end": 5.0, "speaker": 1, "text": "Здравствуй"},
+        ]
+        anon = self.g.format_diarized(turns)
+        self.assertIn("[00:00] Спикер 1: Привет", anon)
+        self.assertIn("[00:03] Спикер 2: Здравствуй", anon)
+        named = self.g.format_diarized(turns, {1: "Владимир"})
+        self.assertIn("[00:03] Владимир: Здравствуй", named)
+        self.assertIn("[00:00] Спикер 1: Привет", named)
+
+    def _run_tool(self, verdict="owner", name="Владимир", score=0.73, enabled=True,
+                  use_core=True):
+        import numpy as np
+        from unittest import mock
+
+        g = self.g
+        turns = [
+            {"start": 0.0, "end": 1.3, "speaker": 0, "text": "Привет"},
+            {"start": 1.4, "end": 2.4, "speaker": 1, "text": "Здравствуй"},
+        ]
+        samples = np.zeros(16000 * 3, dtype="float32")
+
+        class V:
+            def profiles(self):
+                return [{"name": "Владимир"}]
+
+            def identify(self, audio, rate):
+                # спикер 0: 1.3 с → спрашиваем профиль; спикер 1: 1.0 с → мимо
+                if len(audio) >= int(1.25 * rate):
+                    return _FakeMatch(verdict, name, score)
+                return _FakeMatch("other", "", 0.2)
+
+        class C:
+            settings = {"voice_id_enabled": enabled}
+
+            def voice_id_instance(self):
+                return V()
+
+        self.at.set_core(C() if use_core else None)
+        res = {"text": g.format_diarized(turns), "speakers": 2, "turns": turns,
+               "duration": 3.0, "seconds": 0.1, "file": "x.wav"}
+        with mock.patch.object(g, "available", lambda: True), \
+             mock.patch.object(g, "transcribe_diarized", lambda *a, **k: res), \
+             mock.patch.object(g, "read_audio", lambda path: (samples, 3.0)):
+            return self.at.transcribe_audio_tool({"path": "x.wav"}, None)
+
+    def test_owner_verdict_gives_profile_name(self):
+        out = self._run_tool(verdict="owner", name="Владимир", score=0.73)
+        self.assertIn("[00:00] Владимир: Привет", out)
+        self.assertIn("[00:01] Спикер 2: Здравствуй", out, "чужой голос остаётся анонимным")
+        self.assertIn("Узнаны по сохранённым профилям: Владимир (сходство 0.73)", out)
+
+    def test_unsure_verdict_is_a_hypothesis(self):
+        out = self._run_tool(verdict="unsure", name="Владимир", score=0.53)
+        self.assertIn("[00:00] Владимир (неуверенно): Привет", out)
+        self.assertIn("— неуверенно", out)
+
+    def test_without_core_or_disabled_voice_id_is_anonymous(self):
+        out = self._run_tool(verdict="owner", use_core=False)
+        self.assertNotIn("Владимир", out)
+        out = self._run_tool(verdict="owner", enabled=False)
+        self.assertNotIn("Владимир", out)
 
 
 if __name__ == "__main__":

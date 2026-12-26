@@ -584,12 +584,50 @@ def _ts(seconds: float) -> str:
     return "%02d:%02d" % (total // 60, total % 60)
 
 
+def cluster_samples(samples, turns) -> dict:
+    """Звук каждого спикера из его реплик: {speaker: float32-массив}.
+
+    Нужен, чтобы спросить голосовые профили «кто это» — по всему, что сказал
+    спикер (а не по одной короткой реплике).
+    """
+    s = numpy.asarray(samples, dtype="float32")
+    buckets = {}
+    for turn in turns or ():
+        a = max(0, int(turn["start"] * SAMPLE_RATE))
+        b = min(len(s), int(turn["end"] * SAMPLE_RATE))
+        if b > a:
+            buckets.setdefault(int(turn["speaker"]), []).append(s[a:b])
+    return {k: numpy.concatenate(v) for k, v in buckets.items()}
+
+
+def format_diarized(turns, labels=None) -> str:
+    """Текст «кто что сказал»: [мм:сс] Имя / Спикер N: реплика.
+
+    ``labels`` — имена из голосовых профилей ({speaker: "Владимир"}); без них
+    спикеры анонимные — «Спикер 1», «Спикер 2»… по порядку появления.
+    """
+    order = {}
+    lines = []
+    for turn in turns or ():
+        sp = turn["speaker"]
+        if sp not in order:
+            order[sp] = len(order) + 1
+        who = (labels or {}).get(sp) or ("Спикер %d" % order[sp])
+        lines.append("[%s] %s: %s" % (_ts(turn["start"]), who, turn["text"]))
+    text = "\n".join(lines)
+    if len(text) > MAX_TEXT_CHARS:
+        text = text[:MAX_TEXT_CHARS] + "\n… (обрезано)"
+    return text
+
+
 def transcribe_diarized(path: str, num_speakers: int = -1,
-                        threshold: float = DEFAULT_THRESHOLD) -> dict:
+                        threshold: float = DEFAULT_THRESHOLD, labels=None) -> dict:
     """Расшифровка «кто что сказал»: GigaAM + диаризация.
 
-    Возвращает {"text": готовый текст с подписями, "speakers": n, "turns": [...],
-    "duration": сек, "seconds": сколько шло, "file": имя}.
+    ``labels`` — имена спикеров из профилей ({speaker: "Владимир"}, см.
+    format_diarized). Возвращает {"text": готовый текст с подписями,
+    "speakers": n, "turns": [...], "duration": сек, "seconds": сколько шло,
+    "file": имя}.
     """
     t0 = time.monotonic()
     samples, duration = read_audio(path)
@@ -614,20 +652,12 @@ def transcribe_diarized(path: str, num_speakers: int = -1,
                 "speaker": int(seg["speaker"]),
                 "text": text,
             })
-    # Номера спикеров — по порядку первого появления: «Спикер 1», «Спикер 2»…
-    order = {}
-    lines = []
-    for turn in turns:
-        sp = turn["speaker"]
-        if sp not in order:
-            order[sp] = len(order) + 1
-        lines.append("[%s] Спикер %d: %s" % (_ts(turn["start"]), order[sp], turn["text"]))
-    text = "\n".join(lines)
-    if len(text) > MAX_TEXT_CHARS:
-        text = text[:MAX_TEXT_CHARS] + "\n… (обрезано)"
+    # Номера спикеров — по порядку первого появления: «Спикер 1», «Спикер 2»…;
+    # если инструмент узнал кого-то по профилю — вместо номера имя (labels).
+    text = format_diarized(turns, labels)
     return {
         "text": text,
-        "speakers": len(order),
+        "speakers": len({t["speaker"] for t in turns}),
         "turns": turns,
         "duration": round(duration, 1),
         "seconds": round(time.monotonic() - t0, 1),
@@ -639,4 +669,5 @@ __all__ = [
     "GigaamStt", "GigaamError", "MODELS", "DEFAULT_THRESHOLD", "available", "status", "missing",
     "models_dir", "ensure_models", "read_audio", "transcribe", "transcribe_samples",
     "diarize", "diarize_samples", "transcribe_diarized", "embed_samples",
+    "cluster_samples", "format_diarized",
 ]

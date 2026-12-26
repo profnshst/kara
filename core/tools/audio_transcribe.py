@@ -27,6 +27,63 @@ _NAMES = {
     "vad": "поиск речи (Silero VAD)",
 }
 
+#: Ядро Кары (main.Kara) — из него берём голосовые профили: кто из спикеров кто.
+_CORE = None
+
+
+def set_core(core) -> None:
+    """Отдать инструменту ядро (голосовые профили, настройки)."""
+    global _CORE
+    _CORE = core
+
+
+def _speaker_labels(turns, path):
+    """Кто из спикеров — кто: сверяем голос каждого кластера с профилями Кары.
+
+    Тот же VoiceId, что и в живом диалоге (ECAPA + пороги из настроек): verdict
+    "owner" → имя; "unsure" → «Имя (неуверенно)»; иначе остаётся «Спикер N».
+    Нет ядра / профилей / voice_id выключен → анонимно, как раньше. Никогда не
+    роняет ход. Возвращает ({speaker: подпись}, [детали по спикерам]).
+    """
+    core = _CORE
+    if core is None:
+        return {}, []
+    try:
+        settings = getattr(core, "settings", None) or {}
+        if not bool(settings.get("voice_id_enabled", True)):
+            return {}, []
+        instance = core.voice_id_instance()
+        if not instance.profiles():
+            return {}, []
+    except Exception as exc:  # noqa: BLE001 — без профилей просто анонимно
+        _log.debug("Имена спикеров: профили недоступны (%s)", type(exc).__name__)
+        return {}, []
+    try:
+        samples, _sec = gigaam.read_audio(path)
+        clusters = gigaam.cluster_samples(samples, turns)
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("Имена спикеров: звук не разобрать (%s)", type(exc).__name__)
+        return {}, []
+    labels = {}
+    details = []
+    for sp, audio in sorted(clusters.items()):
+        secs = len(audio) / float(gigaam.SAMPLE_RATE)
+        item = {"speaker": int(sp), "seconds": round(secs, 1),
+                "verdict": "", "name": "", "score": 0.0}
+        if secs >= 1.0:
+            try:
+                m = instance.identify(audio, gigaam.SAMPLE_RATE)
+                item.update(verdict=str(m.verdict), name=str(m.name or ""),
+                            score=float(m.score or 0.0))
+                if m.verdict == "owner" and m.name:
+                    labels[int(sp)] = str(m.name)
+                elif m.verdict == "unsure" and m.name:
+                    labels[int(sp)] = "%s (неуверенно)" % m.name
+            except Exception as exc:  # noqa: BLE001
+                _log.debug("Имена спикеров: identify не удался (%s)", type(exc).__name__)
+        details.append(item)
+    return labels, details
+
 
 def _status_text() -> str:
     st = gigaam.status()
@@ -88,10 +145,26 @@ def transcribe_audio_tool(args, ctx) -> str:
         return "Не получилось расшифровать (%s)." % type(exc).__name__
     if not res["turns"]:
         return "В записи «%s» не нашлось речи." % res["file"]
-    head = "Запись «%s»: %.0f с, спикеров — %d, реплик — %d.\n\n" % (
+    labels, details = _speaker_labels(res["turns"], path)
+    text = gigaam.format_diarized(res["turns"], labels) if labels else res["text"]
+    head = "Запись «%s»: %.0f с, спикеров — %d, реплик — %d.\n" % (
         res["file"], res["duration"], res["speakers"], len(res["turns"]),
     )
-    return head + res["text"]
+    named = {}
+    for d in details:
+        nm = d.get("name") if d.get("verdict") in ("owner", "unsure") else ""
+        if not nm:
+            continue
+        best = named.get(nm)
+        if best is None or d["score"] > best["score"]:
+            named[nm] = d
+    if named:
+        bits = []
+        for d in named.values():
+            mark = "" if d["verdict"] == "owner" else " — неуверенно"
+            bits.append("%s (сходство %.2f%s)" % (d["name"], d["score"], mark))
+        head += "Узнаны по сохранённым профилям: " + "; ".join(bits) + ".\n"
+    return head + "\n" + text
 
 
 def register_audio_transcribe() -> None:

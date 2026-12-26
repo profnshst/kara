@@ -896,6 +896,12 @@ class Kara:
             from .tools import harness_tool
 
             harness_tool.register_harness()
+            # Расшифровка аудио с разделением по голосам: transcribe_audio
+            # (GigaAM + диаризация; владелец 26.12.2026: «подключить диаризацию
+            # с GigaAM»). Модели (~200 МБ) — по требованию, не в поставке.
+            from .tools import audio_transcribe as audio_tools
+
+            audio_tools.register_audio_transcribe()
             # Скрипты (Code Mode): один сценарий вместо десятка вызовов модели.
             # Мост уже создан — передаём ему адрес и токен для дочернего процесса.
             from .tools import script as script_tools
@@ -2036,18 +2042,40 @@ class Kara:
         lock = getattr(self, "_stt_lock", None)
         if lock is None:
             # Лёгкая заглушка в проверках: замка нет, создаём разово.
-            model, device, compute = stt_mod.resolve(getattr(self, "settings", None))
-            stt_lang = resolve_language(getattr(self, "settings", None))
-            _log.info("Загружаю Whisper (%s, %s/%s, язык %s)…", model, device, compute, stt_lang)
-            self.stt = Stt(model, device, compute, language=stt_lang)
+            self.stt = self._build_stt()
             return self.stt
         with lock:
             if self.stt is None:
-                model, device, compute = stt_mod.resolve(getattr(self, "settings", None))
-                stt_lang = resolve_language(getattr(self, "settings", None))
-                _log.info("Загружаю Whisper (%s, %s/%s, язык %s)…", model, device, compute, stt_lang)
-                self.stt = Stt(model, device, compute, language=stt_lang)
+                self.stt = self._build_stt()
         return self.stt
+
+    def _build_stt(self):
+        """Создать движок распознавания: GigaAM (если включён и установлен) или Whisper.
+
+        Владелец 26.12.2026: «подключить диаризацию с GigaAM». Выбор — настройка
+        stt_engine: "gigaam" — GigaAM v3 (русская речь); "whisper" — прежний
+        faster-whisper (дефолт для всех). Моделей GigaAM нет — честно пишем в
+        журнал и работаем на Whisper: у других людей всё как раньше.
+        """
+        values = getattr(self, "settings", None) or {}
+        engine = str(values.get("stt_engine") or "whisper").strip().lower()
+        if engine == "gigaam":
+            try:
+                from . import gigaam as gigaam_mod
+
+                if gigaam_mod.available():
+                    _log.info("Загружаю GigaAM v3 (распознавание речи)…")
+                    return gigaam_mod.GigaamStt()
+                _log.warning(
+                    "GigaAM выбрана, но модели не установлены (%s) — работаю на Whisper",
+                    ", ".join(gigaam_mod.missing()) or "нет sherpa-onnx",
+                )
+            except Exception as e:  # noqa: BLE001 — без GigaAM голос работает как прежде
+                _log.warning("GigaAM недоступна (%s) — работаю на Whisper", type(e).__name__)
+        model, device, compute = stt_mod.resolve(values)
+        stt_lang = resolve_language(values)
+        _log.info("Загружаю Whisper (%s, %s/%s, язык %s)…", model, device, compute, stt_lang)
+        return Stt(model, device, compute, language=stt_lang)
 
     async def transcribe(self, path: str) -> str:
         loop = asyncio.get_running_loop()

@@ -18,6 +18,7 @@
 
 | Что | Процесс | Примечание |
 |---|---|---|
+| 1.12.138 | GigaAM + диаризация (`core/gigaam.py`, инструмент `transcribe_audio`): русское распознавание v3, pyannote seg + CAM++, «кто что сказал»; `stt_engine` дефолт whisper, модели ~200 МБ по требованию, без них — откат; HANDOFF §182 |
 | 1.12.137 | снежинка — личный LED-индикатор (только для нашей Кары: `avatar_led=snowflake` в settings.json; дефолт `ring` у всех): `led_snowflake`, Sprite3D-billboard из `preview/assets/led_snowflake.svg`, цвет состояния/пульс как у кольца, кружок и ушки залиты цветом индикации, «К» белая; макет владельца `снежинка_Кара.svg` — HANDOFF §181 |
 | 1.12.133 | разговорные ответы развёрнутее: `CONVERSATION_DETAIL_LAYER` в промпте ПОСЛЕ души (4–7 предложений на живой вопрос; коротко — для подтверждений/команд); душу не трогали — HANDOFF §180 |
 | 1.12.132 | таблица выбора инструментов в SYSTEM_PROMPT (ui_text/ui_click/look_screen+cursor/live_document+read_document/harness_task); «отдам Харнессу» только с вызовом — ловит ядро (переспрос → вырезка); лимиты Harness ×3; Computer Use (cua) у Harness — MCP dsh_cua (живой прогон 82 с — ок) — HANDOFF §179 |
@@ -120,7 +121,6 @@ dist\KaraSetup-<версия>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 | 1.12.116 | reasoning_effort в настройках + автообновление с GitHub (SHA256, помощник, галочка `auto_update`); разобрана причина «Кара упала» — Job Object моей сессии — HANDOFF §164 |
 | 1.12.115 | по разбору 1214: явный потолок ответа 16000 (без него пустой ответ), Harness переведён на снимок 1214 (Computer Use обучен на нём) — HANDOFF §163 |
 | 1.12.114 | публичный релиз: санитизация исходников, -PublicRelease в сборке (без биометрии/личного словаря/файнтюна), открытая модель F5 в install.ps1 — HANDOFF §162 |
-| 1.12.113 | повтор при лимите скорости провайдера (429): до двух повторов с паузой, только на лимит — HANDOFF §161 |
 
 Версии 1.1.x – 1.12.15 — в архиве: `docs/history/VERSIONS.md`.
 

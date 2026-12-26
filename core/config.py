@@ -258,6 +258,7 @@ FIELD_NAMES = {
     "stt_model": "Модель распознавания",
     "stt_device": "Считать распознавание",
     "stt_compute": "Точность распознавания",
+    "stt_engine": "Движок распознавания речи",
     "voice_threshold_high": "Порог «свой»",
     "access_mode": "Доступ Кары",
     "workdir": "Рабочая папка",
@@ -380,6 +381,7 @@ STT_CHOICES = {
     "stt_model": ("", "small", "medium", "large-v3"),
     "stt_device": ("auto", "cpu", "cuda"),
     "stt_compute": ("auto", "int8", "int8_float16", "float32"),
+    "stt_engine": ("whisper", "gigaam"),
 }
 
 DEFAULTS = {
@@ -410,6 +412,10 @@ DEFAULTS = {
     "stt_model": "",
     "stt_device": "auto",
     "stt_compute": "auto",
+    # Движок распознавания: "whisper" — faster-whisper (как у всех), "gigaam" —
+    # GigaAM v3 (русская речь; модели ~200 МБ скачиваются отдельно). Если выбран
+    # gigaam, а моделей нет — ядро тихо работает на Whisper.
+    "stt_engine": "whisper",
     "voice_threshold_low": VOICE_THRESHOLD_LOW,
     "voice_threshold_high": VOICE_THRESHOLD_HIGH,
     # Доступ инструментов (команды и файлы). Режим переключает ТОЛЬКО пользователь
@@ -713,7 +719,7 @@ def apply_settings(patch, base=None):
                 _log.warning("Уровень рассуждений: незнакомое «%s» — беру как в .env", raw)
                 text = ""
             s[field] = text
-        elif field in ("stt_model", "stt_device", "stt_compute"):
+        elif field in ("stt_model", "stt_device", "stt_compute", "stt_engine"):
             #: Строка из известного набора. Незнакомое значение — не отказ, а «авто»:
             #: опечатка в файле настроек не должна лишать человека распознавания.
             text = str(raw or "").strip()

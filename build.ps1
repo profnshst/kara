@@ -364,7 +364,7 @@ if ($RefreshPython) {
     $orphans | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
   }
 }
-& $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice, docx, openpyxl, pypdf, pypdfium2, onnxruntime, numpy, soundfile, uiautomation, deepseek_harness; print('зависимости ок')"
+& $py -c "import PIL, pystray, edge_tts, faster_whisper, websockets, openai, sounddevice, docx, openpyxl, pypdf, pypdfium2, onnxruntime, sherpa_onnx, numpy, soundfile, uiautomation, deepseek_harness; print('зависимости ок')"
 if ($LASTEXITCODE -ne 0) { throw 'В комплектном Python не хватает зависимостей (запустите build.ps1 -RefreshPython)' }
 # Модель голоса — отдельная проверка: файл может отсутствовать (тогда модуль
 # распознавания говорящего просто выключен), но если он есть, движок обязан

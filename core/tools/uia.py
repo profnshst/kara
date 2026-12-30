@@ -757,6 +757,89 @@ def ui_click(args, ctx) -> str:
     )
 
 
+def ui_type(args, ctx) -> str:
+    """Вписать текст в поле окна: ValuePattern.SetValue → LegacyIAccessible.SetValue.
+
+    Мышь и клавиатура не нужны. Нет паттерна записи — честно говорим. После
+    записи перечитывает поле и показывает, что там теперь.
+    """
+    refuse = _gate(ctx)
+    if refuse:
+        return refuse
+    data = args if isinstance(args, dict) else {}
+    text = data.get("text")
+    if text is None:
+        return "Скажи, какой текст вписать: параметр text."
+    text = str(text)
+    name = str(data.get("name") or "").strip()
+    automation_id = str(data.get("automation_id") or "").strip()
+    role = str(data.get("role") or data.get("type") or "").strip()
+    window = str(data.get("window") or "").strip()
+    if not (name or role or automation_id):
+        return ("Скажи, в какое поле писать: name («Поле для ввода»), role («Edit») "
+                "или automation_id.")
+    try:
+        drv = driver()
+        control, title, hint = _find_window(drv, window)
+        if control is None:
+            if hint:
+                return "Окно с «%s» среди открытых не нашла. Открытые окна: %s." % (
+                    window, hint,
+                )
+            return "Активного окна не вижу — открой то, где нужно заполнить поле."
+        matches, names, before, timed_out = _find_elements(
+            drv, control, name, role, automation_id, ctx.cancelled
+        )
+    except UiaError as e:
+        _log.info("Ввод текста: окно не прочиталось: %s", e)
+        return "Окно прочитать не вышло: %s. Посмотри снимок look_screen." % e
+    where = title or window or "активное окно"
+    if not matches:
+        similar = ", ".join("«%s»" % item for item in _similar_names(names, name))
+        slow = " Окно отвечает медленно — обход прерван." if timed_out else ""
+        if similar:
+            return (
+                "Поле «%s» в окне «%s» не нашла (текст не вписан). Похожие: %s. "
+                "Уточни name или role, либо посмотри ui_tree.%s"
+                % (name or automation_id, where, similar, slow)
+            )
+        return (
+            "Поле «%s» в окне «%s» не нашла, и похожих названий нет (текст не вписан). "
+            "Скорее всего, окно не отдаёт содержимое: посмотри снимок look_screen.%s"
+            % (name or automation_id, where, slow)
+        )
+    target, info = matches[0]
+    label = str(info.get("name") or name or automation_id)
+    if _cancelled(ctx):
+        return STOPPED_BEFORE_TEXT
+    try:
+        via = str(drv.set_value(target, text) or "")
+    except UiaError as e:
+        return "Поле «%s» нашла, но вписать не вышло: %s." % (label, e)
+    if not via:
+        return (
+            "Поле «%s» в окне «%s» нашла, но оно не принимает запись текста "
+            "(ни ValuePattern, ни LegacyIAccessible) — вписать не могу. Можно нажать "
+            "поле (ui_click) и попробовать ввод с клавиатуры." % (label, where)
+        )
+    _action_settle(ctx)
+    done = "Вписала текст в поле «%s» в окне «%s» (паттерн %s)" % (label, where, via)
+    if _cancelled(ctx):
+        return STOPPED_AFTER_TEXT % done
+    now = ""
+    try:
+        now = str(drv.text(target) or "")
+    except Exception:  # noqa: BLE001 — перечитать поле не обязаны
+        now = ""
+    if now == text:
+        done += ": теперь там «%s»" % now
+    return "%s. %s" % (
+        done,
+        _change_suffix(drv, control, before, _bool_arg(data.get("check_change"), True),
+                       ctx.cancelled, "Запись прошла"),
+    )
+
+
 def _similar_names(names: list, wanted: str) -> list:
     """Похожие названия для честной подсказки: по общим буквам, без дублей."""
     needle = (wanted or "").casefold()
@@ -1228,6 +1311,53 @@ def register_uia_actions() -> None:
                 "required": [],
             },
             handler=ui_scroll,
+            mode=MODE_READ,
+            timeout=20.0,
+            max_output=2000,
+            category="windows",
+        )
+    )
+    register(
+        ToolSpec(
+            name="ui_type",
+            description=(
+                "Вписать текст в поле окна: ValuePattern.SetValue (без клавиатуры), "
+                "если паттерна нет — LegacyIAccessible.SetValue. Укажи поле: name "
+                "(«Поле для ввода»), role («Edit») или automation_id, и text. "
+                "Отвечает, что вписала и что теперь в поле; нет паттерна записи — "
+                "честно скажет. Так заполняют поля форм в обычных окнах Windows."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Что вписать в поле",
+                    },
+                    "window": {
+                        "type": "string",
+                        "description": "Часть названия окна (пусто — активное)",
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Часть названия поля, например «Поле для ввода»",
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Тип элемента: Edit, ComboBox…",
+                    },
+                    "automation_id": {
+                        "type": "string",
+                        "description": "Автоматический id поля, необязательно",
+                    },
+                    "check_change": {
+                        "type": "boolean",
+                        "description": "Проверять ли, что дерево окна изменилось (по умолчанию да)",
+                    },
+                },
+                "required": ["text"],
+            },
+            handler=ui_type,
             mode=MODE_READ,
             timeout=20.0,
             max_output=2000,

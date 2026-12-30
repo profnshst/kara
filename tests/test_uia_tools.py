@@ -322,7 +322,7 @@ class UiaWiringTests(UiaTestCase):
         uia_tools.register_uia_actions()
         self.assertEqual(
             [name for name in REGISTRY.names() if name.startswith("ui_")],
-            ["ui_click", "ui_focus", "ui_scroll", "ui_text", "ui_tree", "ui_wait"],
+            ["ui_click", "ui_focus", "ui_scroll", "ui_text", "ui_tree", "ui_type", "ui_wait"],
         )
 
     def test_not_delegated_and_in_registry_schemas(self):

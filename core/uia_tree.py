@@ -381,6 +381,32 @@ class Driver:
             _log.info("ScrollPattern не сработал: %s", e.__class__.__name__)
             return False
 
+    def set_value(self, control, text: str) -> str:
+        """Вписать текст в поле: ValuePattern.SetValue → LegacyIAccessible.SetValue.
+
+        Пустая строка — ни один паттерн записи не сработал (поле только для чтения
+        либо не отдаёт паттерн). Клавиатуру не трогаем: мышь и фокус не нужны.
+        """
+        return run_with_timeout(self._set_value, control, text)
+
+    def _set_value(self, control, text: str) -> str:
+        for label in ("Value", "Legacy"):
+            pattern = self._pattern_raw(control, label)
+            if pattern is None:
+                continue
+            action = getattr(pattern, "SetValue", None)
+            if action is None:
+                continue
+            try:
+                if action(text) is False:
+                    _log.info("Паттерн %s.SetValue ответил «не сработало»", label)
+                    continue
+                return label
+            except Exception as e:
+                _log.info("Паттерн %s.SetValue не сработал: %s", label, e.__class__.__name__)
+                continue
+        return ""
+
     def focus(self, control) -> bool:
         """Поднимает окно и отдаёт ему фокус; True — если система приняла."""
         return run_with_timeout(self._focus, control)
@@ -452,6 +478,7 @@ class FakeDriver:
         self.scrolled = []
         self.on_invoke = None
         self.text_error = False
+        self.set_values = []
 
     def active_window(self):
         self.calls.append(("active_window",))
@@ -508,6 +535,15 @@ class FakeDriver:
         if self.text_error:
             raise UiaError("текст окна не читается")
         return getattr(control, "text", "") or getattr(control, "name", "")
+
+    def set_value(self, control, text: str) -> str:
+        """Двойник записи: пишем в text узла; no_value — «паттерна записи нет»."""
+        self.calls.append(("set_value", getattr(control, "name", ""), text))
+        if getattr(control, "no_value", False):
+            return ""
+        control.text = text
+        self.set_values.append((getattr(control, "name", ""), text))
+        return "Value"
 
     def scroll(self, control, vertical: int = 0, horizontal: int = 0) -> bool:
         self.calls.append(("scroll", vertical, horizontal))

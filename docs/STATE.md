@@ -18,7 +18,7 @@
 
 | Что | Процесс | Примечание |
 |---|---|---|
-| 1.12.140 | почин оконных кликов: `dispatch` разворачивал «name» в путь у всех инструментов — ui_click/ui_text/ui_scroll искали «…\Documents\Кара\Проверить»; теперь name→путь только у файловых (read_document/edit_document/format_document/excel/office), у оконных — название элемента (экзамен UIA); HANDOFF §184 |
+| 1.12.141 | `ui_type` — вписать текст в поле окна (ValuePattern.SetValue → Legacy SetValue), перечитывает поле; плюс `ui_type` в промпте/MUTATING_TOOLS; после почина §184 ui_click снова находит кнопки; HANDOFF §185 |
 | 1.12.137 | снежинка — личный LED-индикатор (только для нашей Кары: `avatar_led=snowflake` в settings.json; дефолт `ring` у всех): `led_snowflake`, Sprite3D-billboard из `preview/assets/led_snowflake.svg`, цвет состояния/пульс как у кольца, кружок и ушки залиты цветом индикации, «К» белая; макет владельца `снежинка_Кара.svg` — HANDOFF §181 |
 | 1.12.133 | разговорные ответы развёрнутее: `CONVERSATION_DETAIL_LAYER` в промпте ПОСЛЕ души (4–7 предложений на живой вопрос; коротко — для подтверждений/команд); душу не трогали — HANDOFF §180 |
 | 1.12.132 | таблица выбора инструментов в SYSTEM_PROMPT (ui_text/ui_click/look_screen+cursor/live_document+read_document/harness_task); «отдам Харнессу» только с вызовом — ловит ядро (переспрос → вырезка); лимиты Harness ×3; Computer Use (cua) у Harness — MCP dsh_cua (живой прогон 82 с — ок) — HANDOFF §179 |

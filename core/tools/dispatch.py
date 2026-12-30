@@ -37,6 +37,16 @@ _log = log.get("kara.tools")
 #: всегда. Совпадение с ядром проверяет tests/test_journal_confirm.py.
 _CONSENT_KINDS = frozenset({"file_write", "form_submit"})
 
+#: Инструменты, у которых аргумент «name» — это имя ФАЙЛА (путь), а не что-то ещё.
+#: Живой баг 30.12.2026: диспетчер разворачивал «name» в путь у ВСЕХ инструментов —
+#: ui_click(name="Проверить") искал «C:\...\Documents\Кара\Проверить» и не находил
+#: кнопку; так же ломались ui_text/ui_scroll (название элемента), find_files (маска)
+#: и voice_profile (имя человека). Теперь «name» — путь только там, где это
+#: действительно файл; у оконных инструментов это название кнопки/элемента.
+_NAME_AS_PATH_TOOLS = frozenset({
+    "read_document", "edit_document", "format_document", "excel", "office",
+})
+
 
 class ToolRefused(ToolError):
     """Отказ диспетчера: режим, лимит, подтверждение, аварийный стоп."""
@@ -223,7 +233,12 @@ class Dispatcher:
                 except TypeError:
                     prepared["command"] = guard.check_command(command, workdir=self.ctx.workdir)
                 outside.extend(self._outside_paths(prepared["command"]))
-            for key in ("path", "name", "file"):
+            # «name» — путь только у файловых инструментов (см. _NAME_AS_PATH_TOOLS);
+            # у оконных ui_click/ui_text/ui_scroll это название элемента, у find_files —
+            # маска, у voice_profile — имя человека: в путь их превращать нельзя.
+            name_as_path = getattr(spec, "name", "") in _NAME_AS_PATH_TOOLS
+            path_keys = ("path", "name", "file") if name_as_path else ("path", "file")
+            for key in path_keys:
                 value = prepared.get(key)
                 if not isinstance(value, str) or not value.strip():
                     continue

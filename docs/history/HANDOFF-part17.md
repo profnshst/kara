@@ -1,4 +1,4 @@
-# Кара — передача: разделы 171–175 (архив)
+# Кара — передача: разделы 171–176 (архив)
 
 Это архив: разделы перенесены из `HANDOFF.md` 20.12.2026, когда файл упёрся в бюджет
 200 строк. Свежие разделы — в `HANDOFF.md`, точка входа — `docs/STATE.md`.
@@ -161,3 +161,40 @@
   6,63 с речи; в `tests/test_voice_cuda.py` — 15 тестов (добавлены на политику).
   У других людей: Turing/Volta — fp16, Pascal — fp32, без CUDA — CPU; вручную ничего
   настраивать не нужно.
+
+---
+
+## 176. 20.12.2026, 1.12.128: окно чата — пузыри, пульс-точка/таймер, шрифты (по мотивам Лиры)
+
+* **Задача владельца:** посмотреть видео «Лира думает образами» и код Лиры (`dwr-git/dewiar-app`;
+  лицензия source-available — смотреть можно, копировать нельзя) → «Начни с малого: переделать
+  окно чата Кары под пузыри + пульс-точку/таймер + шрифт». **На GitHub пока НЕ выкладывать** —
+  владелец сначала проверит.
+* **Пузыри.** Текст/выделение/ссылки/прокрутка остались за `RichTextLabel chat_log` — пузыри
+  рисует новый слой-подложка `preview/chat_bubble_layer.gd` (Control позади текста в `chat_area`
+  с `clip_contents`; `chat_log` — anchors full rect; поля содержимого 18/18/8/8). Геометрия —
+  у самого RichTextLabel: `get_paragraph_offset` (границы сообщения), `get_line_offset` /
+  `get_line_range` + `get_string_size` (ширина по самой длинной строке), `get_v_scroll_bar().value`
+  (прокрутка). Плашки — StyleBoxFlat, radius 16, нижний угол 5 (у user — справа, у остальных —
+  слева). `[right]` для «Ты:» → сообщения пользователя справа, «Кара:» слева. Цвета — новые роли
+  CHAT_THEMES `bubble_user` / `bubble_assistant` / `bubble_note` в обеих темах. Границы сообщений —
+  `chat_bubble_marks` [{start,end,kind}] по абзацам: `append_text` дописывает в «хвостовой» пустой
+  абзац → start=before−1, end=after−1; при `remove_paragraph(0, extra)` — сдвиг
+  `_chat_shift_marks(extra)`; `_chat_clear()` чистит лог+хвост+метки (кнопка и меню). Роль — по
+  ярлыку (`_chat_kind_of`), у `_chat_show` явно assistant/note.
+* **Статус: пульс-точка + таймер.** Строка `chat_status_row` (HBox) между логом и вложениями:
+  `ChatPulseDot` (внутренний класс Control, «дышащая» точка, `draw_circle`), `chat_status_label`
+  «Кара думает… N с» (секунды от `chat_status_since`; тик — в `_process` до раннего выхода, чтобы
+  работало и при скрытом окне аватара). Показывается при `chat_pending` (после отправки), прячется
+  в `_chat_unlock` / по завершении.
+* **Шрифты (OFL):** `preview/fonts/unbounded-var.ttf` (Unbounded — заголовки/имена/кнопки,
+  FontVariation wght 650), `manrope-var.ttf` (Manrope — текст, wght 450) + `OFL-*.txt`. Применены:
+  chat_log normal→Manrope, bold→Unbounded, chat_input, подписи, кнопки/лейблы окна; размеры чата
+  (11–20 pt, дефолт 15) не менялись.
+* **Мелочи:** «Отправить» — акцентная кнопка (StyleBoxFlat accent, hover/pressed, белый текст);
+  рамка поля ввода (1 px, text 14%).
+* **Проверено:** dev-прогон с образцами сообщений + vision (пузыри скруглены, отступ от края,
+  user справа / Кара слева, статус с точкой и таймером, шрифты отличаются, кнопка акцентная;
+  светлая тема читаема). Headless-тесты чата: theme 20/20, font/markup/files OK;
+  test_chat_text/test_chat_shown падают и на базе (clipboard/always_on_top в headless — среда).
+  Новый `tests/test_chat_bubbles.py` — 12. Полный набор — см. ниже.
